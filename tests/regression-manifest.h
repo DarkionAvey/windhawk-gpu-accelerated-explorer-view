@@ -11,10 +11,22 @@
 #pragma once
 #define PARALLEL 0u
 #define SERIAL(resources) (static_cast<unsigned>(resources))
-#define REGRESSION(name, concurrency, ...) {L"" name, concurrency, Regression::Gate::Release, \
-    [](const std::wstring& fixture) { (void)fixture; __VA_ARGS__; }}
-#define FOCUSED(name, concurrency, ...) {L"" name, concurrency, Regression::Gate::Focused, \
-    [](const std::wstring& fixture) { (void)fixture; __VA_ARGS__; }}
+// A build can be split into REGRESSION_SHARDS executables compiled in
+// parallel (run-regressions.ps1 does). Each entry belongs to one shard by its
+// position; in the others its body is a discarded statement, so its test
+// functions are never generated there. One build (the default) has them all.
+#ifndef REGRESSION_SHARDS
+#define REGRESSION_SHARDS 1
+#define REGRESSION_SHARD 0
+#endif
+namespace Regression { constexpr bool InShard(unsigned index) { return index % REGRESSION_SHARDS == REGRESSION_SHARD; } }
+#define REGRESSION_ENTRY(index, gate, name, concurrency, ...) {L"" name, concurrency, gate, \
+    [](const std::wstring& fixture) { (void)fixture; if constexpr (Regression::InShard(index)) { __VA_ARGS__; } }, \
+    nullptr, Regression::InShard(index)}
+#define REGRESSION(name, concurrency, ...) REGRESSION_ENTRY(__COUNTER__, Regression::Gate::Release, name, concurrency, __VA_ARGS__)
+// Focused entries are in every shard: release tests launch some of them as
+// child processes of their own executable (private-desktop cores).
+#define FOCUSED(name, concurrency, ...) REGRESSION_ENTRY(REGRESSION_SHARD, Regression::Gate::Focused, name, concurrency, __VA_ARGS__)
 
 namespace RegressionManifest {
 // Private offscreen frame for probes that draw into a caller-owned window.
@@ -187,7 +199,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("details-metadata-middle-ellipsis", PARALLEL, TestDetailsMetadataMiddleEllipsis(fixture)),
     REGRESSION("inline-dirs-live-native-selection", PARALLEL, TestInlineDirsLiveNativeSelection(fixture)),
     REGRESSION("inline-dirs-live-shell-objects", PARALLEL, TestInlineDirsLiveShellObjects(fixture)),
-    REGRESSION("inline-dirs-live-delete", PARALLEL, TestInlineDirsLiveDelete(fixture)),
+    REGRESSION("inline-dirs-live-delete", SERIAL(Regression::RecycleBin), TestInlineDirsLiveDelete(fixture)),
     REGRESSION("inline-dirs-live-outside-changes", PARALLEL, TestInlineDirsLiveOutsideChanges(fixture)),
     REGRESSION("inline-dirs-live-drop", PARALLEL, TestInlineDirsLiveDrop(fixture)),
     REGRESSION("inline-dirs-live-return", PARALLEL, TestInlineDirsLiveReturn(fixture)),
@@ -201,6 +213,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("inline-dirs-live-selection-objects", PARALLEL, TestInlineDirsLiveSelectionObjects(fixture)),
     REGRESSION("inline-dirs-live-menu-view-owner", PARALLEL, TestInlineDirsLiveMenuViewOwner(fixture)),
     REGRESSION("inline-dirs-live-selection-notice", PARALLEL, TestInlineDirsLiveSelectionNotice(fixture)),
+    REGRESSION("inline-dirs-live-select-all-notice", PARALLEL, TestInlineDirsLiveSelectAllNotice(fixture)),
     REGRESSION("inline-dirs-live-delete-immediate", PARALLEL, TestInlineDirsLiveDeleteImmediate(fixture)),
     REGRESSION("inline-dirs-live-folder-refresh", PARALLEL, TestInlineDirsLiveFolderRefresh(fixture)),
     REGRESSION("inline-dirs-live-rename-bridge-target", PARALLEL, TestInlineDirsLiveRenameBridgeTarget(fixture)),
@@ -303,10 +316,23 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("rename-text-weight", PARALLEL, TestRenameTextWeight(fixture)),
     REGRESSION("rename-text-metrics", PARALLEL, TestRenameTextMetrics(fixture)),
     REGRESSION("created-item-rename", PARALLEL, TestCreatedItemRename(fixture)),
+    REGRESSION("new-item-folder-rule", PARALLEL, TestNewItemFolderRule(fixture)),
+    REGRESSION("new-item-folder-menu", PARALLEL, TestNewItemFolderMenu(fixture, false)),
+    REGRESSION("new-item-folder-menu-nested", PARALLEL, TestNewItemFolderMenu(fixture, true)),
+    REGRESSION("new-item-invoke-target", PARALLEL, TestNewItemInvokeTarget(fixture)),
+    REGRESSION("new-item-edit-request", PARALLEL, TestNewItemEditRequest(fixture, false)),
+    REGRESSION("new-item-edit-request-nested", PARALLEL, TestNewItemEditRequest(fixture, true)),
+    REGRESSION("inline-dirs-live-rename-expanded", PARALLEL, TestInlineDirsLiveRenameExpanded(fixture)),
+    REGRESSION("inline-dirs-live-rebuild-keeps-place", PARALLEL, TestInlineDirsLiveRebuildKeepsPlace(fixture)),
+    REGRESSION("inline-dirs-live-expand-motion", PARALLEL, TestInlineDirsLiveExpandMotion(fixture, false)),
+    REGRESSION("inline-dirs-live-expand-motion-grouped", PARALLEL, TestInlineDirsLiveExpandMotion(fixture, true)),
     REGRESSION("rename-edited-item-removed", PARALLEL, TestRenameEditedItemRemoved(fixture)),
     REGRESSION("rename-typing", PARALLEL, TestRenameTyping(fixture)),
+    REGRESSION("rename-typing-nested", PARALLEL, TestRenameTyping(fixture, true)),
     REGRESSION("rename-editing-shortcuts", PARALLEL, TestRenameEditingShortcuts(fixture)),
+    REGRESSION("rename-editing-shortcuts-nested", PARALLEL, TestRenameEditingShortcuts(fixture, true)),
     REGRESSION("rename-click-end", PARALLEL, TestRenameClickEnd(fixture)),
+    REGRESSION("rename-click-end-nested", PARALLEL, TestRenameClickEnd(fixture, true)),
     REGRESSION("rename-vacated-surface", PARALLEL, TestRenameVacatedSurface(fixture)),
     REGRESSION("burst-row-continuity", PARALLEL, TestBurstRowContinuity(fixture)),
     REGRESSION("sort-details", PARALLEL, TestSortDetails(fixture)),
@@ -349,7 +375,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("cloud-item-tip", PARALLEL, TestCloudItemTip(fixture)),
     // Graphics and native view integration.
     REGRESSION("native-viewport-resize", PARALLEL, TestNativeViewportResize(fixture)),
-    REGRESSION("real-native-viewport", PARALLEL, TestRealNativeViewport(fixture)),
+    REGRESSION("real-native-viewport", SERIAL(Regression::RecycleBin), TestRealNativeViewport(fixture)),
     REGRESSION("native-return-routes", PARALLEL, TestNativeReturnRoutes(fixture)),
     REGRESSION("native-return-unload", PARALLEL, TestNativeReturnUnload(fixture)),
     FOCUSED("native-return-routes-core", PARALLEL, TestNativeReturnRoutesCore(fixture)),

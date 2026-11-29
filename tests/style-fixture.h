@@ -28,7 +28,20 @@ inline thread_local bool singleClick=false;
 inline thread_local DWORD iconUnderline=2;
 inline thread_local std::wstring browserUnderline=L"yes";
 inline thread_local unsigned clickQueries=0;
+// Live Shell fixtures pin only Explorer's click policy (double-click, the
+// Windows default) so the user's "single-click to open" cannot change what a
+// click means; every other setting stays real. A Session overrides it.
+inline thread_local unsigned doubleClickPins=0;
+struct DoubleClickPin {
+    DoubleClickPin() {++doubleClickPins;}
+    ~DoubleClickPin() {--doubleClickPins;}
+    DoubleClickPin(const DoubleClickPin&)=delete; DoubleClickPin& operator=(const DoubleClickPin&)=delete;
+};
 inline void WINAPI ShellSettings(LPSHELLSTATE value,DWORD mask,BOOL set) {
+    if(!enabled && !set && doubleClickPins && (mask & SSF_DOUBLECLICKINWEBVIEW)) {
+        ::SHGetSetSettings(value,mask & ~SSF_DOUBLECLICKINWEBVIEW,FALSE);
+        value->fDoubleClickInWebView=-1; return;
+    }
     if(!enabled || set) {::SHGetSetSettings(value,mask,set); return;}
     if(mask & (SSF_SHOWALLOBJECTS|SSF_SHOWSUPERHIDDEN)) ++visibilityQueries;
     if(mask & SSF_DOUBLECLICKINWEBVIEW) {++clickQueries; value->fDoubleClickInWebView=singleClick ? 0:-1;}

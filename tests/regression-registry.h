@@ -30,11 +30,16 @@ enum Resource : unsigned {
     // Benchmarks whose purpose is an uncontended timing figure. Correctness
     // assertions must never depend on elapsed time.
     QuietCpu = 1u << 3,
+    // The user's real Recycle Bin: the Shell's delete verb recycles (it reads
+    // the physical Shift key, never CMIC_MASK_SHIFT_DOWN), and probes that
+    // enumerate the bin see every concurrent recycle.
+    RecycleBin = 1u << 4,
 };
 struct ResourceInfo { Resource bit; const char* name; };
 inline constexpr ResourceInfo kResources[] = {
     {InputDesktop, "input-desktop"}, {Clipboard, "clipboard"},
     {SystemSettings, "system-settings"}, {QuietCpu, "quiet-cpu"},
+    {RecycleBin, "recycle-bin"},
 };
 inline std::string ResourceNames(unsigned mask) {
     std::string names;
@@ -52,6 +57,9 @@ struct Test {
     Gate gate;
     void (*run)(const std::wstring& fixture);
     const char* source;
+    // Built into this executable: a sharded build (REGRESSION_SHARDS) compiles
+    // only its share of the manifest; the others are listed nowhere here.
+    bool present = true;
 };
 
 inline const Test* current = nullptr;

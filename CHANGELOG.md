@@ -1,5 +1,24 @@
  # Changelog
 
+## 1.1.23
+- **ADDED** Right-clicking a folder now offers New, which creates the new folder or file inside that folder, also for folders inside expanded folders. The new item opens for renaming in place; a closed folder opens to show it.
+- **ADDED** Folders inside expanded folders can be renamed while they are open, and keep their contents shown under the new name.
+
+- **IMPROVED** With auto-fit on, the Name column makes room for the deepest expanded folder level, and dates and sizes are no longer shortened: the horizontal scrollbar appears instead. Once the scrollbar is shown, columns widen to show names, and notices such as "This folder is empty", in full.
+- **IMPROVED** A folder that is still loading shows its spinner as soon as its arrow finishes turning, instead of after a second, and its contents appear the moment they're ready instead of waiting for the spinner.
+- **IMPROVED** Items inside expanded folders no longer all slide around when a folder's contents change: only the items that really appeared or left animate.
+- **IMPROVED** When an expanded folder above the visible part of the list gains or loses items, what you're looking at stays in place, and a Shift selection keeps its starting item.
+
+- **FIXED** Refreshing (F5, Ctrl+R or Explorer's Refresh) also updates expanded folders. Changed items slide in or out; if nothing changed, nothing moves.
+- **FIXED** Deeply nested items no longer draw their icon and arrow over the Date modified column; they stay inside the Name column.
+- **FIXED** A new item opens for renaming from every New route: the command bar, Ctrl+Shift+N, the background menu (Windows 11 and classic, by mouse or keyboard), a folder's own menu, and Send to > Compressed (zipped) folder, also inside expanded folders.
+- **FIXED** Ctrl+A with expanded folders now counts their items in the status bar, the same as drag-selecting everything.
+- **FIXED** In grouped folders, expanding a folder moves the group headings smoothly instead of making them blink, and its items unfold from under it instead of sliding in from the bottom.
+- **FIXED** A folder renamed in another window or program while expanded stays expanded, without its contents animating out and back in.
+- **FIXED** After making the text smaller in the mod's settings, columns that had grown for larger text shrink back.
+- **FIXED** A folder opening for the first time no longer briefly switches to Explorer's own list before its first frame is drawn, which could also close a rename that had just started.
+- **FIXED** Translucent arrows (for example on hidden items) no longer show a brighter spot at their tip.
+
 ## 1.1.22
 - **FIXED** Renaming items from several expanded folders at once no longer loses part of the selection when Windows reports the changes late.
 

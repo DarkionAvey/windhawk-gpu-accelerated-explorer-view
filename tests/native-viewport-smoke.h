@@ -66,6 +66,8 @@ public:
 
 static void TestRealNativeViewport(const std::wstring& directory) {
     LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency);
+    // Its expected counts are the real bin's: a concurrent recycle changes them.
+    Regression::Claim(Regression::RecycleBin,"enumerates the user's Recycle Bin as a live namespace");
     for(const bool recycle : {false,true}) {
         OwnedPidl root;
         PIDLIST_ABSOLUTE raw=nullptr;

@@ -235,7 +235,10 @@ and the default gate stops at the first failure.
 **Serial is only for machine-wide state no process can isolate**, declared as
 `SERIAL(Regression::Resource)`: `InputDesktop` (real foreground, SendInput,
 cursor), `Clipboard` (real clipboard), `SystemSettings` (SPI_SET*, broadcasts,
-HKCU writes), `QuietCpu` (benchmarks whose output is an uncontended timing).
+HKCU writes), `QuietCpu` (benchmarks whose output is an uncontended timing),
+`RecycleBin` (the Shell's delete verb recycles whatever `CMIC_MASK_SHIFT_DOWN`
+says, so a test that deletes through it, and any probe that enumerates the
+bin, shares it; a recycling test removes exactly its own items afterwards).
 This is enforced, not advisory. In test code these APIs claim their resource
 (`tests/regression-guards.h`); fixtures call `Regression::Claim`. A Parallel
 test that claims fails with `CONCURRENCY: ... is not declared Serial(...)`,

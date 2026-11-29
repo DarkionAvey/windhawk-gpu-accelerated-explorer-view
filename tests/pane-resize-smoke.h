@@ -116,7 +116,40 @@ static void TestPaneResizePresentation(const std::wstring& directory,bool grid) 
     Check(shown("frame shrink was not shown")->swapchain==grown->swapchain,"on-screen shrink replaced the displayed chain");
     // Off screen, the chain returns to the frame width and list height and is published before
     // standby completes, so the hidden tab keeps exactly one image.
+    // Evidence for a parallel-only failure: whatever shows the overlay again
+    // after this hide is recorded with its return addresses (module+offset).
+    static thread_local std::vector<std::string> reshown;
+    reshown.clear();
+    const SUBCLASSPROC recorder=+[](HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR)->LRESULT {
+        if(msg==WM_WINDOWPOSCHANGED && (reinterpret_cast<const WINDOWPOS*>(lp)->flags&SWP_SHOWWINDOW)) {
+            void* frames[24]{}; const USHORT count=CaptureStackBackTrace(1,24,frames,nullptr);
+            std::string trace;
+            for(USHORT i=0;i<count;++i) {
+                HMODULE module=nullptr; char name[MAX_PATH]{};
+                GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    static_cast<LPCSTR>(frames[i]),&module);
+                GetModuleFileNameA(module,name,MAX_PATH);
+                char line[MAX_PATH+40]; sprintf_s(line," %s+0x%llx",PathFindFileNameA(name),
+                    static_cast<unsigned long long>(reinterpret_cast<BYTE*>(frames[i])-reinterpret_cast<BYTE*>(module)));
+                trace+=line;
+            }
+            reshown.push_back(trace);
+        }
+        return DefSubclassProc(hwnd,msg,wp,lp);
+    };
+    SetWindowSubclass(overlay,recorder,77,0);
     ShowWindow(overlay,SW_HIDE);
+    const bool hiddenNow=!(GetWindowLongPtrW(overlay,GWL_STYLE)&WS_VISIBLE);
+    const bool standbyReached=Eventually([&] {
+        {std::lock_guard lock(state->presenter->mutex); if(state->presenter->receipt) receipts.latest=state->presenter->receipt;}
+        ColumnBridgeFixture::Pump();
+        return receipts.latest && receipts.latest->standby;
+    });
+    if(!standbyReached) {
+        std::cout<<"PANE RESIZE hide: hidden-after-ShowWindow="<<hiddenNow<<" reshown="<<reshown.size()<<std::endl;
+        for(const auto& trace:reshown) std::cout<<"  reshown by"<<trace<<std::endl;
+    }
+    RemoveWindowSubclass(overlay,recorder,77);
     const auto hidden=shown("hidden tab did not reach standby",true);
     Check(hidden->swapchain!=grown->swapchain && extent(hidden->swapchain).cx==frameClient().cx &&
         extent(hidden->swapchain).cy==kListHeight,"hidden tab kept buffers beyond the frame width or list height");

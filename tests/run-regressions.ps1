@@ -143,20 +143,50 @@ try {
         Copy-Item -LiteralPath (Join-Path $compilerDirectory 'x86_64-w64-mingw32\bin\libc++.dll') -Destination (Join-Path $outputDirectory 'libc++.whl')
         Copy-Item -LiteralPath (Join-Path $compilerDirectory 'x86_64-w64-mingw32\bin\libunwind.dll') -Destination (Join-Path $outputDirectory 'libunwind.whl')
     }
+    # The test executable is built as shards compiled in parallel, each
+    # holding its share of the manifest (REGRESSION_SHARDS): the optimizer,
+    # most of its time, then only handles that share's tests. The mod itself is
+    # in every shard, so a few shards already reach that floor. -TestArguments
+    # (aliases, probes) need every test in one executable.
+    $shardCount = if ($TestArguments.Count) { 1 } else { [Math]::Max(1, [Math]::Min(4, [int][Math]::Floor($Jobs / 2))) }
+    $executables = @(for ($shard = 0; $shard -lt $shardCount; ++$shard) {
+        # Same file name in its own folder: MacType/Windhawk exclusions match it.
+        if ($shardCount -eq 1) { $executable } else {
+            $folder = Join-Path $outputDirectory "shard-$shard"
+            $null = New-Item -ItemType Directory -Force -Path $folder
+            Join-Path $folder 'background-regression.exe'
+        }
+    })
     if ($compilePipeline) {
-        $compileTasks += [pscustomobject]@{Name='compile-pipeline'; FilePath=$compiler; Serial=$false
-            Arguments=@($testFlags)+@((Join-Path $testDirectory 'background-regression.cpp'),'-o',$executable)+$libraries}
+        for ($shard = 0; $shard -lt $shardCount; ++$shard) {
+            # Tests of the other shards are deliberately unused here.
+            $shardFlags = if ($shardCount -eq 1) { @() } else { @("-DREGRESSION_SHARDS=$shardCount", "-DREGRESSION_SHARD=$shard", '-Wno-unused-function') }
+            $compileTasks += [pscustomobject]@{Name=$(if ($shardCount -eq 1) { 'compile-pipeline' } else { "compile-pipeline-$shard" })
+                FilePath=$compiler; Serial=$false
+                Arguments=@($testFlags)+$shardFlags+@((Join-Path $testDirectory 'background-regression.cpp'),'-o',$executables[$shard])+$libraries}
+        }
     }
-    # The large translation units are memory intensive; cap concurrent compilers
-    # at two while allowing the separately isolated test suites to use -Jobs.
-    # ARM64 is a mandatory compile/link gate, never executed on this x64 host.
-    # Fail before compiling/running the x64 suite or allowing release publication.
-    Invoke-RegressionTasks -Tasks $arm64CompileTasks -OutputDirectory $outputDirectory -Jobs ([Math]::Min(2,$Jobs)) -Phase compile-arm64 -ProgressAction $ProgressAction
-    Invoke-RegressionTasks -Tasks $compileTasks -OutputDirectory $outputDirectory -Jobs ([Math]::Min(2,$Jobs)) -Phase compile -ProgressAction $ProgressAction
+    # Preflight checks and probes use the first executable (every shard has them).
+    $executable = $executables[0]
+    # One compile phase. Compilers are memory heavy: up to -Jobs run at once
+    # while free physical memory, less 3 GB kept for the user, covers each
+    # one's measured peak (never paging). ARM64 is a mandatory compile/link
+    # gate, never executed on this x64 host; a failure stops before any test.
+    # A focused run (-Tests/-TestArguments) builds only what it executes: the
+    # release-only gates (ARM64, minified, mod DLL stack report) are skipped.
+    $releaseCompile = !$Tests.Count -and !$TestArguments.Count
+    $allCompiles = if ($releaseCompile) { @($arm64CompileTasks) + @($compileTasks) } else {
+        @($compileTasks | Where-Object { $_.Name -notin @('compile-mod','compile-minified') })
+    }
+    $peakCache = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'gpu-overlay-regressions\compiler-peaks.json'
+    Invoke-RegressionTasks -Tasks $allCompiles -OutputDirectory $outputDirectory -Jobs $Jobs -Phase compile `
+        -MemoryReserveBytes 3GB -PeakCachePath $peakCache -ProgressAction $ProgressAction
     if ($MinifiedSourceFile) {
         & (Join-Path $testDirectory 'minification-regression.ps1') -Compiler $compiler -OutputDirectory $outputDirectory
     }
     $stackReports = @(Get-ChildItem -LiteralPath $outputDirectory -Filter '*.su' -File)
+    # The stack budget is a release gate on the mod DLL builds (focused runs skip them).
+    if ($releaseCompile) {
     if (!$stackReports.Count) { throw 'Mod compiler did not produce stack-usage diagnostics' }
     $callbackStacks = foreach ($stackReport in $stackReports) {
         foreach ($stackLine in [IO.File]::ReadLines($stackReport.FullName)) {
@@ -171,6 +201,7 @@ try {
     if ($oversized.Count) { $oversized | Format-Table -AutoSize; throw 'Message/COM callback exceeds the 8 KiB stack budget' }
     Write-Output ('PASS: compiled message/COM callback stack frames stay within 8 KiB (maximum ' +
         ($callbackStacks | Measure-Object Bytes -Maximum).Maximum + ' bytes)')
+    }
     $previousPath = $env:PATH
     $previousProfile = $env:LLVM_PROFILE_FILE
     $testsPassed = $false
@@ -216,18 +247,25 @@ try {
             } else {
                 # One process per manifest entry. Parallel entries run first, then
                 # each Serial entry alone (see tests/README.md "Writing a regression").
-                $manifest = @(& $executable --list-tests)
-                if ($LASTEXITCODE -ne 0 -or !$manifest.Count) { throw 'Cannot read the regression manifest' }
                 $known = @{}
-                foreach ($line in $manifest) {
-                    if ($line -notmatch '^([a-z0-9-]+)\t(parallel|serial)\t(release|focused)\t([a-z,-]*)$') {
-                        throw "Invalid regression manifest line: $line"
-                    }
-                    $known[$Matches[1]] = $true
-                    $selected = if ($Tests.Count) { $Tests -contains $Matches[1] } else { $Matches[3] -eq 'release' }
-                    if ($selected) {
-                        $testTasks += [pscustomobject]@{Name=$Matches[1]; FilePath=$executable
-                            Arguments=@('--test',$Matches[1]); Serial=($Matches[2] -eq 'serial')}
+                foreach ($shardExecutable in $executables) {
+                    $manifest = @(& $shardExecutable --list-tests)
+                    if ($LASTEXITCODE -ne 0 -or !$manifest.Count) { throw "Cannot read the regression manifest of $shardExecutable" }
+                    foreach ($line in $manifest) {
+                        if ($line -notmatch '^([a-z0-9-]+)\t(parallel|serial)\t(release|focused)\t([a-z,-]*)$') {
+                            throw "Invalid regression manifest line: $line"
+                        }
+                        if ($known.ContainsKey($Matches[1])) {
+                            # Focused entries are built into every shard; release ones into exactly one.
+                            if ($Matches[3] -eq 'focused') { continue }
+                            throw "Regression $($Matches[1]) is built into two shards"
+                        }
+                        $known[$Matches[1]] = $true
+                        $selected = if ($Tests.Count) { $Tests -contains $Matches[1] } else { $Matches[3] -eq 'release' }
+                        if ($selected) {
+                            $testTasks += [pscustomobject]@{Name=$Matches[1]; FilePath=$shardExecutable
+                                Arguments=@('--test',$Matches[1]); Serial=($Matches[2] -eq 'serial')}
+                        }
                     }
                 }
                 $unknown = @($Tests | Where-Object { $_ -ne 'unload' -and !$known.ContainsKey($_) })
@@ -237,9 +275,10 @@ try {
         Invoke-RegressionGate -Tasks $testTasks -OutputDirectory $outputDirectory -Jobs $Jobs -TimeoutSeconds $TestTimeoutSeconds -ObserveInterference -Diagnostic:$Diagnostic -ProgressAction $ProgressAction
         $testsPassed = $true
         $runKind = if ($Diagnostic) { 'diagnostic sweep' } else { 'regression gate' }
-        Write-Output ('PASS: complete {0} in {1:N2}s (compile and execution)' -f $runKind,$totalClock.Elapsed.TotalSeconds)
+        Write-StatusHost ('PASS: complete {0} in {1:N2}s (compile and execution)' -f $runKind,$totalClock.Elapsed.TotalSeconds) 'Pass'
         if ($KeepArtifacts) { Write-Output "Artifacts retained at $outputDirectory" }
     } finally {
+        Write-RegressionTimings $outputDirectory
         # The hook check's report, whatever the tests did (waits for it).
         if ($hookCheck) {
             try {
@@ -259,7 +298,7 @@ try {
         try {
             if ($coverageStarted) {
                 $objects = @()
-                if ($compilePipeline) { $objects += $executable }
+                if ($compilePipeline) { $objects += $executables }
                 if ($compileUnload) { $objects += $unloadDll }
                 try { Write-RegressionCoverage $coverageRun $objects (Join-Path $outputDirectory 'regression-results.csv') $testsPassed }
                 catch {
@@ -271,10 +310,10 @@ try {
         # Delete only this script's known generated binary; no recursive deletion.
         $retried = Test-Path -LiteralPath (Join-Path $outputDirectory 'isolated-1')
         if ($testsPassed -and !$KeepArtifacts -and !$Coverage -and !$retried) {
-            if (Test-Path -LiteralPath $executable) { Remove-Item -LiteralPath $executable -Force }
+            foreach ($shardExecutable in $executables) { if (Test-Path -LiteralPath $shardExecutable) { Remove-Item -LiteralPath $shardExecutable -Force } }
             if (Test-Path -LiteralPath $modDll) { Remove-Item -LiteralPath $modDll -Force }
-            Remove-Item -LiteralPath $arm64ModDll -Force
-            if ($arm64MinifiedDll) { Remove-Item -LiteralPath $arm64MinifiedDll -Force }
+            if (Test-Path -LiteralPath $arm64ModDll) { Remove-Item -LiteralPath $arm64ModDll -Force }
+            if ($arm64MinifiedDll -and (Test-Path -LiteralPath $arm64MinifiedDll)) { Remove-Item -LiteralPath $arm64MinifiedDll -Force }
             if ($minifiedDll) { Remove-Item -LiteralPath $minifiedDll, $minifiedConfiguration -Force }
             foreach ($stackReport in $stackReports) { Remove-Item -LiteralPath $stackReport.FullName }
             Remove-Item -LiteralPath $configuration
@@ -292,6 +331,6 @@ try {
     $status = if ($_.Exception.Message -match '^PENDING:') { 'Pending' } else { 'Fail' }
     [pscustomobject]@{Status=$status; Diagnostic=[bool]$Diagnostic; Source=$sourcePath; Error=$_.Exception.Message; Seconds=$totalClock.Elapsed.TotalSeconds} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outputDirectory 'test-run-report.json') -Encoding UTF8
-    Write-Host "RESULT: $status. Reports retained at $outputDirectory"
+    Write-StatusHost "RESULT: $status. Reports retained at $outputDirectory" $status
     throw
 }

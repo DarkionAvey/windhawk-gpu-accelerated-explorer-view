@@ -340,11 +340,11 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
     // A locked session denies clipboard access (ERROR_ACCESS_DENIED): every
     // Copy then leaves nothing. Name that precondition instead of a false GAP.
     // The harness substitutes OpenClipboard/CloseClipboard; this needs user32's own.
+    const HMODULE user32=GetModuleHandleW(L"user32.dll");
+    const auto realOpen=reinterpret_cast<BOOL(WINAPI*)(HWND)>(GetProcAddress(user32,"OpenClipboard"));
+    const auto realClose=reinterpret_cast<BOOL(WINAPI*)()>(GetProcAddress(user32,"CloseClipboard"));
+    Check(realOpen && realClose,"user32's clipboard functions");
     {
-        const HMODULE user32=GetModuleHandleW(L"user32.dll");
-        const auto realOpen=reinterpret_cast<BOOL(WINAPI*)(HWND)>(GetProcAddress(user32,"OpenClipboard"));
-        const auto realClose=reinterpret_cast<BOOL(WINAPI*)()>(GetProcAddress(user32,"CloseClipboard"));
-        Check(realOpen && realClose,"user32's clipboard functions");
         const BOOL opened=realOpen(nullptr);
         const DWORD error=opened ? 0 : GetLastError();
         if(opened) realClose();
@@ -367,6 +367,15 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
     };
     const auto paste=[&](const wchar_t* target) {
         live.SelectOnly({target});
+        // PRECONDITION: the clipboard is free. Windows' clipboard history (and
+        // any clipboard manager) opens it right after each Copy/Cut to record
+        // the entry; a Paste then gets CLIPBRD_E_CANT_OPEN. Wait for that
+        // reader to close it; the Paste itself is judged once below.
+        const ULONGLONG since=GetTickCount64();
+        bool free=false;
+        while(!(free=realOpen(nullptr)!=FALSE) && GetTickCount64()-since<5000) Sleep(1);
+        if(free) realClose();
+        Check(free,"PRECONDITION: another program kept the clipboard open after Copy/Cut");
         if(InvokeInlineSelectionCommand(s,"paste",kQuiet)) return;
         // GAP report: Explorer's own menu object for the same target and verb.
         ComPtr<IContextMenu> menu;

@@ -65,6 +65,8 @@ struct Tab {
     }
     // Every expanded folder's listing arrives on the names lane; the busy
     // indicator's real timer is serviced if a listing is slow on this PC.
+    // Called after each listing is applied, before its motion is stopped.
+    std::function<void()> observe;
     void Settle() {
         Check(Eventually([&] {
             MSG message{};
@@ -77,7 +79,7 @@ struct Tab {
                 ExclusiveSrwLock lock(state.background->directoryLock);
                 pending=!state.background->treeResults.empty();
             }
-            if(pending) ReceiveInlineTreeResults(state);
+            if(pending) { ReceiveInlineTreeResults(state); if(observe) observe(); }
             for(const auto& node:state.inlineTree) if(!node.loaded) return false;
             return true;
         }),"inline folder listing did not arrive");
@@ -283,7 +285,18 @@ static void TestInlineDirsGrouped(const std::wstring& fixture) {
     const size_t groups=s.sections.size();
     Check(groups>=3,"grouped fixture has no groups");
     Check(InlineTreeActive(s),"inline folders unavailable in a grouped folder");
+    // Headings only move when a folder opens above them: none blinks out and
+    // back in (removed and re-added) for a change of position.
+    bool headingRemoved=false, headingEntered=false, headingMoved=false;
+    tab.observe=[&] {
+        headingRemoved |= !s.disappearingHeaders.empty();
+        for(const auto& m:s.groupHeaderMotion) headingEntered |= m.entering;
+        headingMoved |= !s.groupHeaderMotion.empty();
+    };
     tab.Toggle(L"alpha"); tab.Toggle(L"sub"); tab.Toggle(L"gamma");
+    tab.observe=nullptr;
+    Check(headingMoved,"expanding a folder did not animate the group headings below it");
+    Check(!headingRemoved && !headingEntered,"expanding a folder re-inserted group headings instead of moving them");
     Check(s.total==3+1+3+1+1 && s.sections.size()==groups,"expanded children created or lost groups");
     const auto groupOf=[&](const wchar_t* name) { return s.rowGroup[size_t(tab.Row(name))]; };
     for(const auto* child:{L"a.txt",L"b.txt",L"sub",L"deep.txt"})

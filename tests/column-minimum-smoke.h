@@ -85,16 +85,37 @@ static void TestColumnMinimumWidths() {
         const int floorSum=int(state.columnContentWidth);
         // Test exact-fit rounding and the vertical-scrollbar clearance sliver.
         // The latter used to quietly shrink the last column after fitting.
+        // Rows raise the floor: sampled dates and sizes are kept whole, so
+        // the narrowest fitting width is found per row set (the fitter yields
+        // to the horizontal bar below it). Around that exact width rounding
+        // must neither overflow nor quietly compress a column.
+        const auto fits=[&](int width) {
+            resize(width); fit();
+            return std::abs(state.columnContentWidth-ListViewportWidth(state))<=1.f && !HorizontalHeight(state);
+        };
         for(int rows:{0,200}) {
             state.total=rows;
+            int low=Scale96(100,dpi), high=Scale96(1800,dpi);
+            Check(!fits(low) && fits(high),"PRECONDITION: a width that overflows and one that fits");
+            while(high-low>1) { const int middle=(low+high)/2; (fits(middle) ? high : low)=middle; }
             for(int delta:{-2,0,2}) {
-                resize(floorSum+2*Scale96(10,dpi)+(rows ? VerticalScrollbarClearance(dpi) : 0)+delta);
-                fit();
-                if(delta<0) Check(state.columnContentWidth>ListViewportWidth(state)+1.f && HorizontalBar(state).usable,
+                const bool fitted=fits(high+delta);
+                if(delta<0) Check(!fitted && state.columnContentWidth>ListViewportWidth(state)+1.f && HorizontalBar(state).usable,
                     "scrollbar clearance silently compressed a readable minimum");
-                else Check(std::abs(state.columnContentWidth-ListViewportWidth(state))<=1.f && !HorizontalHeight(state),
-                    "rounding created unnecessary horizontal overflow when readable columns fit");
+                else Check(fitted,"rounding created unnecessary horizontal overflow when readable columns fit");
             }
+        }
+        // Overflowing columns sized whole for larger text give the width back
+        // when the text shrinks: nothing is clipped, yet a refit is due.
+        if(fontPercent==80) {
+            state.total=200; resize(Scale96(400,dpi)); fit();
+            Check(state.columnContentWidth>ListViewportWidth(state)+1.f,"PRECONDITION: large text overflows a narrow view");
+            const float large=state.columnContentWidth;
+            g_fontPercent=20; UpdateMetrics(state); Check(MakeTextFormats(state),"smaller text formats");
+            Check(AutoRefitWouldImproveClipping(state),"smaller text left overflowing columns at their large widths");
+            fit();
+            Check(state.columnContentWidth+1.f<large,"the refit for smaller text did not narrow the overflowing columns");
+            g_fontPercent=fontPercent; UpdateMetrics(state); Check(MakeTextFormats(state),"restore text formats");
         }
         resize(Scale96(1800,dpi)); fit();
         Check(!HorizontalHeight(state) && std::abs(state.columnContentWidth-ListViewportWidth(state))<=1.f,

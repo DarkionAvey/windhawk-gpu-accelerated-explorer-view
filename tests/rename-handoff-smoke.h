@@ -111,7 +111,7 @@ static void TestEditorSelectionOwnership(const std::wstring& directory) {
             state.pendingCreatedItemNative=native; state.pendingCreatedItemToken=state.token;
             TryStartCreatedItemRename(state);
         } else {
-            if(route==1) ArmInteractiveCreation(state,1,L"shortcut ownership fixture");
+            if(route==1) { state.expectedEditPath=state.entries[6].path; state.expectedEditToken=state.token; }
             HWND edit=CreateWindowExW(0,L"EDIT",L"item6",WS_CHILD,0,0,100,24,native,nullptr,GetModuleHandleW(nullptr),nullptr);
             SetWindowSubclass(edit,RenameHandoffFixture::NativeEdit,1,0); FocusFixture::focus=edit;
             RenameHandoffFixture::nativeCancel=[&] {
@@ -202,17 +202,20 @@ static void TestRenameHandoff(const std::wstring& directory) {
         std::wstring oldName=L"old folder";
         Check(SUCCEEDED(folder->ParseDisplayName(nullptr,nullptr,oldName.data(),&eaten,&child,nullptr)),"rename private PIDL");
         view->focused.reset(child);
-        // Each route shares the native-editor handoff. Only the shortcut and
-        // context menu have a pre-recorded intent; the ribbon has none.
+        // Each route shares the native-editor handoff. Two have Explorer's
+        // rename request (SelectAndEditItem) already accepted; one has none.
         for(unsigned route=0;route<3;++route) {
-            if(route<2) ArmInteractiveCreation(state,route==0 ? 1 : 3,L"private New route");
+            if(route<2) {
+                state.pendingCreatedItemPath=state.entries[0].path;
+                state.pendingCreatedItemNative=nativeHost; state.pendingCreatedItemToken=state.token;
+            }
             HWND editor=CreateWindowExW(0,L"EDIT",L"typed before names arrived",WS_CHILD|ES_AUTOHSCROLL,
                 10,10,180,24,nativeHost,nullptr,cls.hInstance,nullptr);
             Check(editor && !IsWindowVisible(editor),"native editor must actually be obscured");
             SetWindowSubclass(editor,RenameHandoffFixture::NativeEdit,1,0);
             SendMessageW(editor,EM_SETSEL,2,8); FocusFixture::focus=editor;
             RefreshInputFocusIndicators(state);
-            Check(route==2 || state.creationCommandMask,"native EDIT focus erased New intent");
+            Check(route==2 || !state.pendingCreatedItemPath.empty(),"native EDIT focus erased the pending New rename");
             state.loaded=false; state.directoryPending=true;
             Check(!AdoptNativeRenameEditor(state,editor) && IsWindow(editor),"late names lost native input");
             state.loaded=true; state.directoryPending=false;

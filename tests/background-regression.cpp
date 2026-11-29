@@ -150,7 +150,12 @@ static std::vector<std::wstring> ProcessHandlesUnder(const std::filesystem::path
         std::wstring_view name(path, length);
         if (name.starts_with(L"\\\\?\\")) name.remove_prefix(4);
         if (name.size() >= prefix.size() && !_wcsnicmp(name.data(), prefix.c_str(), prefix.size()) &&
-            (name.size() == prefix.size() || name[prefix.size()] == L'\\')) held.emplace_back(name);
+            (name.size() == prefix.size() || name[prefix.size()] == L'\\')) {
+            // The access mask tells a directory watch (FILE_LIST_DIRECTORY
+            // only) from an open enumeration or file.
+            wchar_t access[32]{}; swprintf_s(access, L" (access=0x%08lX)", entry.access);
+            held.emplace_back(std::wstring(name) + access);
+        }
     }
     return held;
 }
@@ -2034,6 +2039,7 @@ static void TestPreviewInput() {
 #include "private-desktop-fixture.h"
 #include "inline-dirs-live-input-smoke.h"
 #include "shell-rename-smoke.h"
+#include "new-item-smoke.h"
 #include "rename-appearance-smoke.h"
 #include "rename-vertical-alignment-smoke.h"
 #include "swipe-compositor-smoke.h"
@@ -2105,7 +2111,7 @@ static LONG WINAPI UnhandledCrash(EXCEPTION_POINTERS* exception) {
 }
 
 static const Regression::Test* FindRegression(const wchar_t* name) {
-    for (const auto& test : kRegressions) if (!wcscmp(name, test.name)) return &test;
+    for (const auto& test : kRegressions) if (test.present && !wcscmp(name, test.name)) return &test;
     return nullptr;
 }
 
@@ -2221,6 +2227,7 @@ int wmain(int argc,wchar_t** argv) {
         // name, concurrency, gate, resources: consumed by run-regressions.ps1.
         std::set<std::wstring> names;
         for (const auto& test : kRegressions) {
+            if (!test.present) continue;  // Built into another shard.
             if (!names.insert(test.name).second) { std::wcerr << L"FAIL: duplicate regression " << test.name << L'\n'; return 1; }
             std::wcout << test.name << L'\t' << (test.serial ? L"serial" : L"parallel") << L'\t'
                        << (test.gate == Regression::Gate::Release ? L"release" : L"focused") << L'\t'
@@ -2244,7 +2251,11 @@ int wmain(int argc,wchar_t** argv) {
         }
         bool aliased=false;
         for (const auto& alias : kRegressionAliases) if (!wcscmp(argv[i],alias.flag)) {
-            for (const auto* name : alias.tests) selected.push_back(FindRegression(name));
+            for (const auto* name : alias.tests) {
+                const auto* test=FindRegression(name);
+                if (!test) { std::wcerr << L"FAIL: " << argv[i] << L" needs " << name << L", which is in another shard\n"; return 2; }
+                selected.push_back(test);
+            }
             aliased=true;
         }
         if (!aliased) {

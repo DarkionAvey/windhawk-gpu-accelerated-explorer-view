@@ -258,3 +258,36 @@ static void TestInlineDirsLiveFolderRefresh(const std::wstring& fixture) {
     live.CheckConsistent("after folder refresh reports");
     std::cout<<"PASS: a folder refresh report lists that expanded folder again, and only it\n";
 }
+
+// Parity: Ctrl+A with a populated folder expanded selects its shown rows too,
+// and Explorer's readers (status bar, command bar) are told, so they count
+// them as they do after a marquee over everything. Collapsed, Explorer's own
+// count stands and nothing is announced.
+static void TestInlineDirsLiveSelectAllNotice(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=MakeTree(fixture,L"live-bridge-select-all");
+    Live live(root,4);
+    auto& s=live.state;
+    const auto selectAll=[&] {
+        live.NativeSelectAll();
+        live.Settled([&] {return !s.inlineSelectionNoticeQueued && live.NativeSelected()==4;},"Ctrl+A did not settle");
+        std::vector<OwnedPidl> items;
+        Check(InlineSelectionDetached(s) ? InlineSelectionPidls(s,items) : true,"the readers' selection");
+        return InlineSelectionDetached(s) ? int(items.size()) : live.NativeSelected();
+    };
+    Check(selectAll()==4 && !s.inlineSelectionWasDetached,"collapsed Ctrl+A did not leave Explorer's own count");
+    live.SelectOnly({L"zeta.txt"}); SyncNativeSelection(s); live.Settle("reset selection");
+    live.Open(L"alpha");
+    const int expanded=selectAll();
+    Check(s.selectedFlags.Count(0,s.selectedFlags.size())==size_t(s.total),"Ctrl+A left a shown nested row unselected");
+    Check(expanded==4+3,"Explorer's readers do not receive the expanded folder's rows after Ctrl+A");
+    Check(s.inlineSelectionWasDetached,"Explorer's readers were not told the Ctrl+A selection includes nested rows");
+    // The same selection a marquee over everything produces.
+    live.SelectOnly({L"zeta.txt"}); SyncNativeSelection(s); live.Settle("reset selection");
+    for(int row=0;row<s.total;++row) SelectWithModifiers(s,row,row>0,false);
+    SyncNativeSelection(s);
+    live.Settled([&] {return !s.inlineSelectionNoticeQueued;},"the full selection did not settle");
+    std::vector<OwnedPidl> marquee;
+    Check(InlineSelectionPidls(s,marquee) && int(marquee.size())==expanded,"Ctrl+A and selecting every row disagree");
+    std::cout<<"PASS: Ctrl+A with an expanded folder selects and announces its rows like selecting everything; collapsed it stays Explorer's\n";
+}

@@ -220,7 +220,11 @@ struct Canvas {
         return DefSubclassProc(hwnd,message,wp,lp);
     }
     void Settle() {
-        Check(Eventually([&] {host.Pump(); ReceiveDirectoryResults(state);
+        Check(Eventually([&] {
+            // The overlay's column fit (auto-fit) reaches OverlayProc, as on its window.
+            for(MSG m{}; PeekMessageW(&m,state.hwnd,kMsgColumnFitReady,kMsgColumnFitReady,PM_REMOVE);)
+                OverlayProc(state.hwnd,m.message,m.wParam,m.lParam);
+            host.Pump(); ReceiveDirectoryResults(state);
             return state.loaded && !state.directoryPending;},30000),"option canvas did not settle after a change");
         AdvanceRowHeight(state,true); StopRowTransition(state); StopScrollAnimation(state);
         StopHoverAnimation(state); StopKeyboardSelectionAnimation(state); FinishColumnTransition(state);
@@ -313,7 +317,12 @@ struct Canvas {
         const float end=ColumnsPresented(state) ? NameColumnEnd(state) : ListEndX(state);
         const auto span=Span(g.icon.right+1.f,end);
         const RECT band=RowBand(row);
-        return {span.first,band.top,span.second,band.bottom};
+        // Only the list's own viewport: a Name column wider than the view
+        // (overflowing columns) must not take in the scrollbar beside it.
+        RECT client{}; GetClientRect(state.hwnd,&client);
+        const LONG viewport=LONG(ListViewportWidth(state));
+        const LONG left=state.rtlLayout ? client.right-viewport : 0, right=state.rtlLayout ? client.right : viewport;
+        return {std::max<LONG>(span.first,left),band.top,std::min<LONG>(span.second,right),band.bottom};
     }
 };
 
@@ -388,6 +397,11 @@ inline void CheckFilenameHighlight(Canvas& canvas,const std::wstring& name,const
 inline void CheckFullRowHighlight(Canvas& canvas,const std::wstring& name) {
     const auto h=MeasureHighlight(canvas,canvas.Row(name));
     RECT client{}; GetClientRect(canvas.state.hwnd,&client);
+    if(h.uncovered || h.fill.Width()<client.right-Scale96(40,ViewDpi(canvas.state))) {
+        std::cout<<"FULL ROW fill="<<h.fill.left<<".."<<h.fill.right<<" uncovered="<<h.uncovered<<" client="<<client.right
+            <<" content="<<canvas.state.columnContentWidth<<" viewport="<<ListViewportWidth(canvas.state)<<" hscroll="<<canvas.state.horizontalScroll<<std::endl;
+        h.Save("option-full-row");
+    }
     Check(!h.uncovered && h.fill.Width()>=client.right-Scale96(40,ViewDpi(canvas.state)),
         "full-row highlight did not span the row");
 }
@@ -408,6 +422,8 @@ inline void CheckFont(Canvas& canvas,float expected,const std::wstring& capitals
         std::cout<<"FONT "<<what<<" expected-px="<<expected<<" cap="<<cap<<" ink-height="<<ink.Height()
             <<" area="<<area.left<<","<<area.top<<","<<area.right<<","<<area.bottom<<" image="<<image.width<<"x"<<image.height
             <<" row="<<state.rowPx<<" header="<<state.headerPx<<" total="<<state.total<<" scroll="<<state.scrollNow<<std::endl;
+        for(const auto& c:state.columns) std::cout<<"  COLUMN "<<c.start<<"-"<<c.end<<" width="<<c.width<<std::endl;
+        std::cout<<"  hscroll="<<state.horizontalScroll<<" content="<<state.columnContentWidth<<" viewport="<<ListViewportWidth(state)<<std::endl;
         image.Save("option-font-failure.bmp");
     }
     Check(capMatches,"rendered capital height does not match the configured text size");
@@ -1254,6 +1270,14 @@ inline void ChangeSettingsFromWindhawkThread() {
     std::thread([] {Wh_ModSettingsChanged();}).join();
 }
 
+// Where a sweep spends its time (printed with its result).
+namespace SweepClock {
+inline double open=0,change=0,check=0,visit=0,close=0;
+template<class F> void Time(double& total,F f) {
+    const auto start=std::chrono::steady_clock::now(); f();
+    total+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+}
+}
 static void TestLiveSweep(const std::wstring& fixture,std::initializer_list<std::pair<UINT,int>> modes,const wchar_t* test,
                           bool startup, bool startupOnly = false, size_t shard = 0, size_t shards = 1) {
     Check(SUCCEEDED(OleInitialize(nullptr)),"live sweep STA");
@@ -1283,15 +1307,15 @@ static void TestLiveSweep(const std::wstring& fixture,std::initializer_list<std:
                     const auto submitted=live.state->presentationSequence;
                     settings.Set(option.key,value);
                     ChangeSettingsFromWindhawkThread();
-                    live.Settle("option change did not settle",submitted);
+                    SweepClock::Time(SweepClock::change,[&]{live.Settle("option change did not settle",submitted);});
                     if(preserve) {
                         Check(live.state->preciseRowHeight96==zoom.precise,"theme/no-op update changed continuous zoom intent");
                         Check(live.state->rename.editor==editor,"theme/no-op update canceled the rename editor");
                     }
                     EndBusy(live,state);
                     live.Settle("interaction did not settle after an option change",live.state->presentationSequence);
-                    CheckLiveResult(live,settings,zoom);
-                    VisitAllItems(live);
+                    SweepClock::Time(SweepClock::check,[&]{CheckLiveResult(live,settings,zoom);});
+                    SweepClock::Time(SweepClock::visit,[&]{VisitAllItems(live);});
                     ++applied;
                 }
                 // Zoom is an interaction state, not an option. Explicitly
@@ -1321,16 +1345,22 @@ static void TestLiveSweep(const std::wstring& fixture,std::initializer_list<std:
                 Regression::Scope scope(Text(option.key,value)+" at startup / view="+ModeName(mode,size));
                 settings.Set(option.key,value); LoadSettings();
                 {
-                    LiveExplorer live(folder.wstring(),mode,size);
-                    live.Settle("startup with a configured option did not settle",live.state->presentationSequence);
-                    CheckLiveResult(live,settings);
-                    VisitAllItems(live);
+                    std::optional<LiveExplorer> live;
+                    SweepClock::Time(SweepClock::open,[&]{
+                        live.emplace(folder.wstring(),mode,size);
+                        live->Settle("startup with a configured option did not settle",live->state->presentationSequence);
+                    });
+                    SweepClock::Time(SweepClock::check,[&]{CheckLiveResult(*live,settings);});
+                    SweepClock::Time(SweepClock::visit,[&]{VisitAllItems(*live);});
+                    SweepClock::Time(SweepClock::close,[&]{live.reset();});
                 }
                 settings.Reset(option.key); LoadSettings();
                 ++started;
             }
         }
     }
+    std::cout<<"SWEEP TIMING open="<<SweepClock::open<<"s change="<<SweepClock::change<<"s check="<<SweepClock::check
+        <<"s visit="<<SweepClock::visit<<"s close="<<SweepClock::close<<"s values="<<applied<<" startups="<<started<<std::endl;
     std::cout<<"PASS: live sweep applied "<<applied<<" option values from Windhawk's thread on a genuine DefView with "
         "images, shortcut, archive and hidden/system files, while idle, zooming, renaming, hovering/scrolling, pinching "
         "and dragging the scrollbar, visiting every item after each change; "<<started<<" startups with a configured "

@@ -77,13 +77,26 @@ static void TestHookUnloadDrain(const std::wstring&) {
         HookDrainProbe::seen = HookDrainProbe::Active(ApiHook::GetDC); return ::GetDC(hwnd); });
     const auto releaseDc = std::exchange(g_releaseDcOriginal, +[](HWND hwnd, HDC dc) -> int {
         HookDrainProbe::seen = HookDrainProbe::Active(ApiHook::ReleaseDC); return ::ReleaseDC(hwnd, dc); });
-    const auto invoke = std::exchange(g_newMenuInvokeOriginal,
-        +[](IContextMenu*, LPCMINVOKECOMMANDINFO) -> HRESULT {
-            HookDrainProbe::seen = HookDrainProbe::Active(ApiHook::NewMenuInvoke); return S_OK; });
+    const auto initialize = std::exchange(g_newMenuInitializeOriginal,
+        +[](IShellExtInit*, PCIDLIST_ABSOLUTE, IDataObject*, HKEY) -> HRESULT {
+            HookDrainProbe::seen = HookDrainProbe::Active(ApiHook::FolderNew); return S_OK; });
+    const auto invoke = std::exchange(g_newItemInvokeOriginal,
+        +[](void*, IShellItemArray*, IBindCtx*) -> HRESULT {
+            HookDrainProbe::seen = HookDrainProbe::Active(ApiHook::FolderNew); return S_OK; });
+    const auto popup = std::exchange(g_defViewPopupOriginal,
+        +[](void*, IUnknown*, UINT, POINT, int) -> HRESULT {
+            HookDrainProbe::seen = HookDrainProbe::Active(ApiHook::FolderNew); return S_OK; });
+    const auto edit = std::exchange(g_defViewSelectAndEditOriginal,
+        +[](void*, PCIDLIST_ABSOLUTE, int) -> HRESULT {
+            HookDrainProbe::seen = HookDrainProbe::Active(ApiHook::FolderNew); return S_OK; });
     struct Restore {
-        decltype(getDc) a; decltype(releaseDc) b; decltype(invoke) c;
-        ~Restore() { g_getDcOriginal = a; g_releaseDcOriginal = b; g_newMenuInvokeOriginal = c; }
-    } restore{getDc, releaseDc, invoke};
+        decltype(getDc) a; decltype(releaseDc) b; decltype(initialize) c; decltype(invoke) d;
+        decltype(popup) e; decltype(edit) f;
+        ~Restore() {
+            g_getDcOriginal = a; g_releaseDcOriginal = b; g_newMenuInitializeOriginal = c;
+            g_newItemInvokeOriginal = d; g_defViewPopupOriginal = e; g_defViewSelectAndEditOriginal = f;
+        }
+    } restore{getDc, releaseDc, initialize, invoke, popup, edit};
     HookDrainProbe::seen = 0;
     const HDC dc = GetDcHook(nullptr);
     Check(dc && HookDrainProbe::seen == 1 && !HookDrainProbe::Active(ApiHook::GetDC),
@@ -92,10 +105,18 @@ static void TestHookUnloadDrain(const std::wstring&) {
     Check(ReleaseDcHook(nullptr, dc) == 1 && HookDrainProbe::seen == 1 && !HookDrainProbe::Active(ApiHook::ReleaseDC),
         "ReleaseDC hook was not counted by the unload drain for its call");
     HookDrainProbe::seen = 0;
-    Check(SUCCEEDED(NewMenuInvokeHook(nullptr, nullptr)) && HookDrainProbe::seen == 1 &&
-        !HookDrainProbe::Active(ApiHook::NewMenuInvoke),
-        "New menu hook was not counted by the unload drain for its call");
-    std::cout << "PASS: GetDC, ReleaseDC and New-menu hooks are held by the unload drain while they run\n";
+    const std::pair<const char*, std::function<HRESULT()>> folderNew[]{
+        {"CNewMenu::Initialize", [] { return NewMenuInitializeHook(nullptr, nullptr, nullptr, nullptr); }},
+        {"CNewItemSubCommand::Invoke", [] { return NewItemInvokeHook(nullptr, nullptr, nullptr); }},
+        {"CDefView::_DoContextMenuPopup", [] { return DefViewPopupHook(nullptr, nullptr, 0, {}, 0); }},
+        {"CDefView::SelectAndEditItem", [] { return DefViewSelectAndEditHook(nullptr, nullptr, 0); }},
+    };
+    for (const auto& [name, call] : folderNew) {
+        HookDrainProbe::seen = 0;
+        Check(SUCCEEDED(call()) && HookDrainProbe::seen == 1 && !HookDrainProbe::Active(ApiHook::FolderNew),
+            (std::string(name) + " hook was not counted by the unload drain for its call").c_str());
+    }
+    std::cout << "PASS: GetDC, ReleaseDC, New-in-folders and rename-request hooks are held by the unload drain while they run\n";
 }
 
 // M9: highlight ranges are computed once per label and follow the query.

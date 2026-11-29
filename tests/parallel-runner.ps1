@@ -1,6 +1,12 @@
 # Process isolation is required: mod globals, COM apartments, fixture hooks and
 # frame/background shutdown cannot be shared between concurrently running tests.
 
+# Console color for a result: green passes, red failures, yellow pending.
+function Write-StatusHost([string]$Text, [string]$Status) {
+    $color = switch ($Status) { 'Pass' { 'Green' } 'Fail' { 'Red' } 'Pending' { 'Yellow' } default { $null } }
+    if ($color) { Write-Host $Text -ForegroundColor $color } else { Write-Host $Text }
+}
+
 # Default parallelism for this machine: physical cores (all sockets) less four,
 # left to Explorer, DWM and the GPU driver that every UI test shares, and at
 # least two. Logical processors are not used: SMT siblings share the execution
@@ -95,8 +101,9 @@ function Invoke-RegressionGate {
     $report = [pscustomobject]@{ Status=$status; Diagnostic=[bool]$Diagnostic; Failed=$failedTests.Count; Pending=$pendingTests.Count
         Passed=@($summary | Where-Object Status -eq Pass).Count; Tests=@($summary); Attempts=$results }
     $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'regression-report.json') -Encoding UTF8
-    $summary | Where-Object Status -ne Pass | Format-Table Name,Status,Seconds,Reason -AutoSize | Out-Host
-    Write-Host "RESULT: $status ($($report.Passed) passed, $($report.Failed) failed, $($report.Pending) pending or cancelled). Reports: $OutputDirectory"
+    $table = ($summary | Where-Object Status -ne Pass | Format-Table Name,Status,Seconds,Reason -AutoSize | Out-String).TrimEnd()
+    if ($table) { Write-StatusHost $table $status }
+    Write-StatusHost "RESULT: $status ($($report.Passed) passed, $($report.Failed) failed, $($report.Pending) pending or cancelled). Reports: $OutputDirectory" $status
     if ($status -ne 'Pass') {
         throw "$($status.ToUpperInvariant()): regression gate; failed: $($failedTests.Name -join ', '); pending: $($pendingTests.Name -join ', '). Reports: $OutputDirectory"
     }
@@ -222,6 +229,59 @@ function Stop-RegressionProcess([Diagnostics.Process]$Process, [int]$CleanupTime
     $Process.WaitForExit($CleanupTimeoutSeconds*1000)
 }
 
+# Physical memory for memory-heavy tasks (compilers). Admission keeps a
+# reserve free for the user so the system never starts paging: a task starts
+# only when free memory, less the reserve and the growth still expected from
+# running tasks, covers its own peak. Peaks are measured per task on this
+# machine and remembered for the next run.
+function Initialize-RegressionMemory {
+    if ('RegressionMemory' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RegressionMemory {
+    [StructLayout(LayoutKind.Sequential)]
+    struct MemoryStatus { public uint Length, Load; public ulong TotalPhys, AvailPhys, TotalPage, AvailPage, TotalVirtual, AvailVirtual, AvailExtended; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicLimit { public long PerProcessTime, PerJobTime; public uint Flags; public UIntPtr MinWs, MaxWs; public uint ActiveProcesses;
+        public UIntPtr Affinity; public uint PriorityClass, SchedulingClass; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct IoCounters { public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ExtendedLimit { public BasicLimit Basic; public IoCounters Io; public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory; }
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass,
+        out ExtendedLimit info, uint length, IntPtr returned);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+    public static long Available() {
+        var status = new MemoryStatus(); status.Length = (uint)Marshal.SizeOf(typeof(MemoryStatus));
+        return GlobalMemoryStatusEx(ref status) ? (long)status.AvailPhys : 0;
+    }
+    // A job per task: the compiler driver starts the real compiler as a child,
+    // so only the whole process tree's memory is meaningful.
+    public static IntPtr Track(IntPtr process) {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+        if (job != IntPtr.Zero && !AssignProcessToJobObject(job, process)) { CloseHandle(job); job = IntPtr.Zero; }
+        return job;
+    }
+    // Highest memory the tree has committed so far (stays valid after exit).
+    public static long Peak(IntPtr job) {
+        ExtendedLimit info;
+        if (job == IntPtr.Zero || !QueryInformationJobObject(job, 9, out info, (uint)Marshal.SizeOf(typeof(ExtendedLimit)), IntPtr.Zero)) return 0;
+        return (long)info.PeakJobMemory.ToUInt64();
+    }
+}
+'@
+}
+function Get-RegressionPeakCache([string]$Path) {
+    $cache = @{}
+    if ($Path -and (Test-Path -LiteralPath $Path)) {
+        try { (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cache[$_.Name] = [long]$_.Value } } catch {}
+    }
+    $cache
+}
 # Runs every task whose Serial flag is false with up to -Jobs processes, then
 # runs Serial tasks one at a time with nothing else running. Without
 # -StopOnFailure all tasks run even
@@ -240,6 +300,12 @@ function Invoke-RegressionTasks {
         [switch]$ObserveInterference,
         [switch]$CollectResults,
         [switch]$StopOnFailure,
+        # Memory-heavy phases (compilers): admit a task only while free
+        # physical memory, less this reserve for the user, covers it (see
+        # Initialize-RegressionMemory). Zero disables the check.
+        [long]$MemoryReserveBytes = 0,
+        # Measured peaks per task name on this machine (JSON), read and updated.
+        [string]$PeakCachePath,
         [scriptblock]$ProgressAction
     )
     $names = @{}
@@ -259,12 +325,38 @@ function Invoke-RegressionTasks {
     $startFailure = $null
     $stopFailure = $null # First failed test under -StopOnFailure.
     $startedCount = 0
+    $peaks = @{}
+    if ($MemoryReserveBytes -gt 0) { Initialize-RegressionMemory; $peaks = Get-RegressionPeakCache $PeakCachePath }
+    # An unmeasured task is assumed as heavy as the heaviest known one
+    # (4 GB before anything was measured).
+    $defaultPeak = [long]4GB
+    if ($peaks.Count) { $defaultPeak = [long]($peaks.Values | Measure-Object -Maximum).Maximum }
+    $memoryWaitNoted = $false
     try {
         while ($pending.Count -or $running.Count) {
             while (!$startFailure -and !$stopFailure -and $pending.Count -and $running.Count -lt $Jobs) {
                 # A serial task waits for every parallel task and runs alone.
                 if ($pending.Peek().Serial -and $running.Count) { break }
                 if ($running.Count -and $running[0].Task.Serial) { break }
+                if ($MemoryReserveBytes -gt 0 -and $running.Count) {
+                    $need = if ($peaks.ContainsKey($pending.Peek().Name)) { $peaks[$pending.Peek().Name] } else { $defaultPeak }
+                    # Growth still to come from running tasks: their expected
+                    # peak less what they hold now.
+                    $growth = [long]0
+                    foreach ($other in $running) {
+
+                        $current = [RegressionMemory]::Peak($other.Job)
+                        $growth += [Math]::Max([long]0, $other.ExpectedPeak - $current)
+                    }
+                    if ([RegressionMemory]::Available() - $MemoryReserveBytes - $growth -lt $need) {
+                        if (!$memoryWaitNoted) {
+                            Write-Host ('MEMORY: {0} waits for free memory ({1:N1} GB free, {2:N1} GB reserved for you)' -f
+                                $pending.Peek().Name, ([RegressionMemory]::Available()/1GB), ($MemoryReserveBytes/1GB))
+                            $memoryWaitNoted = $true
+                        }
+                        break
+                    }
+                }
                 $task = $pending.Dequeue()
                 ++$startedCount
                 if ($ProgressAction) { & $ProgressAction "[$Phase $startedCount/$($Tasks.Count)] $($task.Name)" }
@@ -308,6 +400,8 @@ function Invoke-RegressionTasks {
                     Task=$task; Process=$process; Wait=$wait; Stdout=$stdout; Stderr=$stderr; Clock=$clock
                     OutFile=$outFile; ErrFile=$errFile; OutPath=$stdoutPath; ErrPath=$stderrPath; TimedOut=$false
                     Modules=@(); Blocked=$false
+                    Job=$(if ($MemoryReserveBytes -gt 0) { [RegressionMemory]::Track($process.Handle) } else { [IntPtr]::Zero })
+                    ExpectedPeak=$(if ($peaks.ContainsKey($task.Name)) { $peaks[$task.Name] } else { $defaultPeak })
                 })
                 Write-Host "START: $($task.Name)"
             }
@@ -367,6 +461,13 @@ function Invoke-RegressionTasks {
             $errors = [IO.File]::ReadAllText($child.ErrPath)
             $code = if ($child.Blocked) { -1 } else { $child.Process.ExitCode }
             if ($child.TimedOut -and !$code) { $code = -1 }
+            if ($MemoryReserveBytes -gt 0) {
+
+                $peak = [RegressionMemory]::Peak($child.Job)
+                $null = [RegressionMemory]::CloseHandle($child.Job)
+                if ($peak -gt 0 -and !$code) { $peaks[$child.Task.Name] = $peak }
+                $memoryWaitNoted = $false
+            }
             $results.Add([pscustomobject]@{
                 Name=$child.Task.Name; Serial=[bool]$child.Task.Serial; ExitCode=$code
                 Seconds=$child.Clock.Elapsed.TotalSeconds; TimedOut=$child.TimedOut
@@ -378,10 +479,16 @@ function Invoke-RegressionTasks {
                 Modules=($child.Modules -join '; '); ProcessId=$child.Process.Id; Unreaped=$child.Blocked
             })
             # Emit one complete log at a time so concurrent tests remain readable.
-            if ($output) { Write-Host $output.TrimEnd() }
-            if ($errors) { Write-Host $errors.TrimEnd() }
+            # A test's own FAIL lines are shown red.
+            foreach ($text in @($output,$errors)) {
+                if (!$text) { continue }
+                foreach ($line in ($text.TrimEnd() -split "`r?`n")) { Write-StatusHost $line $(if ($line -match '^\s*FAIL') { 'Fail' }) }
+            }
             $status = if ($child.TimedOut) { 'timeout' } elseif ($code) { Get-ExitDescription $code } else { '0' }
-            Write-Host ('DONE: {0} exit={1} elapsed={2:N2}s' -f $child.Task.Name,$status,$child.Clock.Elapsed.TotalSeconds)
+            $resultStatus = $results[$results.Count-1].Status
+            $doneText = '{0}: {1} exit={2} elapsed={3:N2}s' -f $resultStatus.ToUpperInvariant(),$child.Task.Name,$status,$child.Clock.Elapsed.TotalSeconds
+            Write-StatusHost $doneText $resultStatus
+            if ($ProgressAction) { & $ProgressAction $doneText $resultStatus }
             $child.Wait.Dispose()
             $child.Process.Dispose()
             $running.RemoveAt($index)
@@ -423,6 +530,12 @@ function Invoke-RegressionTasks {
             Modules=''; ProcessId=0; Unreaped=$false
         })
     }
+    if ($MemoryReserveBytes -gt 0 -and $PeakCachePath -and $peaks.Count) {
+        try {
+            $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $PeakCachePath)
+            [pscustomobject]$peaks | ConvertTo-Json | Set-Content -LiteralPath $PeakCachePath -Encoding UTF8
+        } catch { Write-Warning "Could not record compiler memory peaks: $_" }
+    }
     $results | Export-Csv -LiteralPath (Join-Path $OutputDirectory ($Phase+'-results.csv')) -NoTypeInformation
     $parallelCount = @($results | Where-Object { !$_.Serial }).Count
     Write-Host ('Completed {0} tasks ({1} parallel with up to {2} processes, {3} serial) in {4:N2}s' -f
@@ -435,5 +548,32 @@ function Invoke-RegressionTasks {
         throw "Failed tasks: $(($failures | ForEach-Object {
             "$($_.Name) ($(if ($_.TimedOut) { 'timeout' } else { 'exit ' + (Get-ExitDescription $_.ExitCode) }))"
         }) -join ', '). Logs retained at $OutputDirectory"
+    }
+}
+
+# Where the run's time went: each compile, and the slowest tests with their
+# share of all test time. Printed after every run (pass or fail) and kept as
+# timings.txt beside the results.
+function Write-RegressionTimings([string]$OutputDirectory, [int]$Top = 15) {
+    $lines = [Collections.Generic.List[string]]::new()
+    $compiles = Join-Path $OutputDirectory 'compile-results.csv'
+    if (Test-Path -LiteralPath $compiles) {
+        $rows = @(Import-Csv -LiteralPath $compiles | Sort-Object { [double]$_.Seconds } -Descending)
+        $lines.Add('TIMING compile: ' + (($rows | ForEach-Object { '{0} {1:N0}s' -f $_.Name, [double]$_.Seconds }) -join ', '))
+    }
+    $tests = Join-Path $OutputDirectory 'regression-results.csv'
+    if (Test-Path -LiteralPath $tests) {
+        $rows = @(Import-Csv -LiteralPath $tests | Where-Object { [double]$_.Seconds -gt 0 })
+        $total = ($rows | ForEach-Object { [double]$_.Seconds } | Measure-Object -Sum).Sum
+        if ($rows.Count -and $total -gt 0) {
+            $lines.Add(('TIMING tests: {0} tests, {1:N0}s of test time' -f $rows.Count, $total))
+            foreach ($row in @($rows | Sort-Object { [double]$_.Seconds } -Descending | Select-Object -First $Top)) {
+                $lines.Add(('TIMING   {0,7:N1}s {1,5:P1}  {2}' -f [double]$row.Seconds, ([double]$row.Seconds / $total), $row.Name))
+            }
+        }
+    }
+    if ($lines.Count) {
+        $lines | ForEach-Object { Write-Output $_ }
+        try { [IO.File]::WriteAllLines((Join-Path $OutputDirectory 'timings.txt'), $lines) } catch {}
     }
 }

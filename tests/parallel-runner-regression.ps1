@@ -131,12 +131,19 @@ if($Mode -like 'retry-*') {
     try {
         Invoke-RegressionGate -Tasks @((Task 'diagnostic-failure'),(Task 'peer-a'),(Task 'peer-b'),(Task 'diagnostic-after' $true)) `
             -OutputDirectory $diagnosticDirectory -Jobs 2 -Diagnostic -ProgressAction {
-                param($message) $diagnosticProgress.Add($message)
+                param($message,$status) $diagnosticProgress.Add($(if($status) {"$status $message"} else {$message}))
             } *> $null
     } catch { $diagnosticFailed=$true }
     $diagnostic=Get-Content -LiteralPath (Join-Path $diagnosticDirectory 'regression-report.json') -Raw | ConvertFrom-Json
-    if(($diagnosticProgress -join '|') -ne '[regression 1/4] diagnostic-failure|[regression 2/4] peer-a|[regression 3/4] peer-b|[regression 4/4] diagnostic-after') {
+    $starts=@($diagnosticProgress | Where-Object { $_ -like '`[regression*' })
+    if(($starts -join '|') -ne '[regression 1/4] diagnostic-failure|[regression 2/4] peer-a|[regression 3/4] peer-b|[regression 4/4] diagnostic-after') {
         throw 'Diagnostic progress did not report actual test starts in order with the correct total'
+    }
+    # Each finished test reports its result once, with its status.
+    $finished=@($diagnosticProgress | Where-Object { $_ -notlike '`[regression*' } | Sort-Object)
+    $expected=@('Fail FAIL: diagnostic-failure','Pass PASS: diagnostic-after','Pass PASS: peer-a','Pass PASS: peer-b')
+    if((($finished | ForEach-Object { ($_ -split ' exit=')[0] }) -join '|') -ne ($expected -join '|')) {
+        throw "Diagnostic progress did not report each finished test's result once: $($finished -join '; ')"
     }
     if(!$diagnosticFailed -or !$diagnostic.Diagnostic -or $diagnostic.Failed -ne 1 -or
         $diagnostic.Passed -ne 3 -or $diagnostic.Pending -ne 0 -or $diagnostic.Attempts.Count -ne 4 -or

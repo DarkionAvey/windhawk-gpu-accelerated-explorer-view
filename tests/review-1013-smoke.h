@@ -203,13 +203,13 @@ static void TestNewMenuHookTarget(const std::wstring&) {
     void* fromMta = reinterpret_cast<void*>(1);
     std::thread mta([&] {
         const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        fromMta = NewMenuInvokeCommandAddress();
+        fromMta = NewMenuInitializeAddress();
         if (SUCCEEDED(hr)) CoUninitialize();
     });
     mta.join();
     Check(fromMta == nullptr, "an MTA thread resolved a hook target");
     void* fromSta = nullptr;
-    std::thread sta([&] { fromSta = NewMenuInvokeCommandAddress(); });
+    std::thread sta([&] { fromSta = NewMenuInitializeAddress(); });
     sta.join();
     Check(fromSta != nullptr, "PRECONDITION: Shell New menu object");
     HMODULE owner = nullptr; wchar_t name[MAX_PATH]{};

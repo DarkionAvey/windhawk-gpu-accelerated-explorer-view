@@ -387,11 +387,17 @@ static void TestTimingReadiness(const std::wstring& directory) {
         state.directoryPending=false; state.loaded=true; TryStartCreatedItemRename(state);
         Check(state.rename.editor && state.pendingCreatedItemPath.empty(),"late names never started the licensed created-item editor");
         CancelRename(state);
-        ArmInteractiveCreation(state,3,L"timing fixture"); state.creationCommandAt=1;
+        // An item awaiting its row (and a request awaiting its item) survive a
+        // same-generation watcher rebuild; explicit input cancels both.
+        state.pendingCreatedItemPath=state.entries[0].path+L".absent"; state.pendingCreatedItemAt=1;
+        state.pendingCreatedItemNative=state.nativeHwnd; state.pendingCreatedItemToken=state.token;
+        state.expectedEditPath=state.entries[0].path+L".later"; state.expectedEditToken=state.token;
         WatchDirectory(state);
-        Check(state.creationCommandMask,"watch setup erased same-generation creation intent");
+        Check(!state.pendingCreatedItemPath.empty() && !state.expectedEditPath.empty(),
+            "watch setup erased a same-generation created item or rename request");
         OverlayProc(state.hwnd,WM_KEYDOWN,VK_ESCAPE,0);
-        Check(!state.creationCommandMask,"new explicit input failed to cancel old creation intent");
+        Check(state.pendingCreatedItemPath.empty() && state.expectedEditPath.empty(),
+            "new explicit input failed to cancel the pending created-item rename");
         state.shellBrowser.Reset();
         state.shellAutomationBrowser.Reset(); state.navigationEventSource.Reset();
         state.explorerNavigationSource.Reset();

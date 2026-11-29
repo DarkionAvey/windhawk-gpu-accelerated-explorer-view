@@ -239,7 +239,7 @@ $entries = [regex]::Matches($manifest, '(?m)^\s*(REGRESSION|FOCUSED)\("([^"]+)",
 Assert ($entries.Count -gt 50) 'regression manifest entries were not found'
 foreach ($entry in $entries) {
     $declaration = $entry.Groups[3].Value.Trim()
-    Assert ($declaration -eq 'PARALLEL' -or $declaration -match '^SERIAL\(Regression::(InputDesktop|Clipboard|SystemSettings|QuietCpu)( \| Regression::(InputDesktop|Clipboard|SystemSettings|QuietCpu))*\)$') `
+    Assert ($declaration -eq 'PARALLEL' -or $declaration -match '^SERIAL\(Regression::(InputDesktop|Clipboard|SystemSettings|QuietCpu|RecycleBin)( \| Regression::(InputDesktop|Clipboard|SystemSettings|QuietCpu|RecycleBin))*\)$') `
         "regression $($entry.Groups[2].Value) has an invalid concurrency declaration: $declaration"
 }
 Write-Output ("PASS: all {0} regression functions are reachable from {1} manifest entries with valid concurrency declarations" -f

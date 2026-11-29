@@ -40,6 +40,59 @@ void Pump(ProviderSelectionFixture::Browser& host) {
     }
     ReceiveDirectoryResults(state);
 }
+// The rename box is really there for the user: a live EDIT window, shown
+// (with every ancestor), with an area, inside the list's client area, on the
+// row of the item it edits. Not "a rename was requested".
+void CheckRenameBoxShown(const ViewState& state, const std::wstring& path, const char* what) {
+    Regression::Scope scope(what);
+    const HWND editor = state.rename.editor;
+    wchar_t cls[16]{};
+    Check(editor && IsWindow(editor) && GetClassNameW(editor, cls, ARRAYSIZE(cls)) && !_wcsicmp(cls, L"Edit"),
+        "no rename EDIT window exists");
+    // WS_VISIBLE on the EDIT and every ancestor (the real test, not the focus
+    // fixture's substituted IsWindowVisible).
+    for (HWND w = editor; w; w = GetAncestor(w, GA_PARENT) == GetDesktopWindow() ? nullptr : GetAncestor(w, GA_PARENT))
+        Check((GetWindowLongPtrW(w, GWL_STYLE) & WS_VISIBLE) != 0, "the rename EDIT (or a window holding it) is not shown");
+    RECT box{}, list{}, both{};
+    Check(GetWindowRect(editor, &box) && box.right > box.left && box.bottom > box.top, "the rename EDIT has no area");
+    Check(GetWindowRect(state.hwnd, &list) && IntersectRect(&both, &box, &list) && EqualRect(&both, &box),
+        "the rename EDIT is outside the list");
+    Check(!_wcsicmp(state.rename.path.c_str(), path.c_str()) && state.rename.index >= 0 &&
+        size_t(state.rename.index) < state.entries.size() &&
+        !_wcsicmp(state.entries[size_t(state.rename.index)].path.c_str(), path.c_str()),
+        "the rename EDIT is not on the item's row");
+}
+// Parity: a top-level rename test runs again with the same items inside an
+// expanded folder (root\outer) of the Details view, through the same paths.
+struct Placement {
+    std::filesystem::path root, items;
+    bool nested;
+    std::optional<InlineDirs::OptionScope> option;
+    Placement(const std::filesystem::path& base, bool nest) :
+        root(base), items(nest ? base / L"outer" : base), nested(nest) {
+        if (nest) { std::filesystem::create_directories(items); option.emplace(true); }
+    }
+    // After navigation (one top-level row either way): expand the folder and
+    // wait for the mod's own listing of it.
+    void Open(ProviderSelectionFixture::Browser& host) {
+        if (!nested) return;
+        auto& state = host.state;
+        ApplyViewLayout(state, {FVM_DETAILS, 16}, false); UpdateMetrics(state); UpdateColumns(state);
+        Check(InlineTreeActive(state), "inline folders unavailable for the nested clone");
+        const int row = GpuRowForNativePath(state, items.wstring());
+        Check(row >= 0, "nested clone folder row");
+        ToggleInlineFolder(state, row);
+        Check(Eventually([&] {
+            Pump(host); ReceiveInlineTreeResults(state);
+            const auto* node = FindInlineTreeNode(state, items.wstring());
+            return node && node->loaded && node->received == node->request && !state.directoryPending;
+        }, 30000), "the nested clone folder did not list");
+        StopRowTransition(state);
+    }
+    // The first item's row: the folder's first child, else the first row.
+    int First(const ViewState& state) const { return nested ? 1 : 0; }
+    std::string Suffix() const { return nested ? " (inside an expanded folder)" : ""; }
+};
 void WaitForFolderRelease(const std::filesystem::path& root) {
     // A destroyed Shell view can still release its handles on this STA.
     std::vector<std::wstring> held;
@@ -740,10 +793,11 @@ static void TestRenameTextMetrics(const std::wstring& fixture) {
 }
 
 // A new item enters rename immediately, as in Explorer, for each creation
-// route: the background menu's New > Folder, Ctrl+Shift+N (its recorded
-// intent), the command bar (focus on another control when the command runs)
-// and a grouped view. All of them run the Shell's New menu object; the
-// production hook on it, the creation notification and the overlay do the rest.
+// route: the background menu's New > Folder, the command bar (focus on
+// another control when the command runs) and a grouped view. The Shell's New
+// menu asks the view to select and edit its item (INewMenuClient::
+// SelectAndEditItem); the production hook on it and the overlay do the rest,
+// and the rename box must actually be shown on the new row.
 static void TestCreatedItemRename(const std::wstring& fixture) {
     using namespace ShellRenameFixture;
     wchar_t desktop[256]{}; DWORD length=0;
@@ -753,29 +807,30 @@ static void TestCreatedItemRename(const std::wstring& fixture) {
         PrivateDesktopFixture::Run(L"created-rename",L"--test created-item-rename",120000);
         return;
     }
-    enum class Route { Menu, Shortcut, CommandBar, Grouped };
+    // Production attaches only once the text runtime is ready; without it the
+    // presentation lane can never create a target and falls back to native.
+    const auto factoryBefore = g_writeFactory;
+    struct RestoreFactory { ComPtr<IDWriteFactory> value; ~RestoreFactory() { g_writeFactory = value; } } restoreFactory{factoryBefore};
+    if (!g_writeFactory) Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g_writeFactory.GetAddressOf()))), "created item fonts");
+    enum class Route { Menu, CommandBar, Grouped };
     const auto label = [](Route route) {
-        return route == Route::Menu ? std::wstring(L"menu") : route == Route::Shortcut ? L"shortcut" :
+        return route == Route::Menu ? std::wstring(L"menu") :
             route == Route::CommandBar ? L"command-bar" : L"grouped";
     };
-    // Stand-in for the Windhawk hook: the production detour on the address
-    // the mod hooks, patched into the New menu object's shared vtable.
-    void* const target = NewMenuInvokeCommandAddress();
-    ComPtr<IContextMenu> newMenu;
-    Check(target && SUCCEEDED(CoCreateInstance(CLSID_NewMenu, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&newMenu))),
-        "Shell New menu object");
-    void** const slot = &(*reinterpret_cast<void***>(newMenu.Get()))[4];
-    Check(*slot == target, "New menu command address differs from its vtable");
-    const auto patch = [&](void* value) {
-        DWORD old = 0; VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old);
-        *slot = value; VirtualProtect(slot, sizeof(void*), old, &old);
-    };
-    g_newMenuInvokeOriginal = reinterpret_cast<NewMenuInvoke_t>(target);
-    patch(reinterpret_cast<void*>(&NewMenuInvokeHook));
-    struct Unpatch { std::function<void()> undo; ~Unpatch() { undo(); } } unpatch{[&] { patch(target); }};
+    // Stand-in for the Windhawk symbol hook: the production detour on
+    // CDefView::SelectAndEditItem, patched into the view's INewMenuClient
+    // vtable (the interface the Shell's New menu asks to rename its item).
     bool failed = false;
-    for (Route route : {Route::Menu, Route::Shortcut, Route::CommandBar, Route::Grouped}) {
+    for (Route route : {Route::Menu, Route::CommandBar, Route::Grouped}) {
         Regression::Scope scope("route=" + std::to_string(int(route)));
+        // The mod's own rename decisions, shown if this route fails.
+        std::vector<std::wstring> renameLog;
+        SelectionLogFixture::Session logSession(renameLog);
+        const auto previousPrefix = std::exchange(SelectionLogFixture::prefix, L"[GPU rename]");
+        const bool previousPerf = g_perf.exchange(true);
+        struct RestoreLog { const wchar_t* prefix; bool perf; ~RestoreLog() { SelectionLogFixture::prefix = prefix; g_perf = perf; } }
+            restoreLog{previousPrefix, previousPerf};
         const auto root = std::filesystem::path(fixture) / (L"created-" + label(route));
         CreateFiles(root, {L"alpha.txt", L"beta.jpg", L"gamma.txt"});
         ProviderSelectionFixture::Browser host(true);
@@ -802,11 +857,25 @@ static void TestCreatedItemRename(const std::wstring& fixture) {
                 host.frame, nullptr, GetModuleHandleW(nullptr), nullptr);
             ::SetFocus(commandBar); FocusFixture::focus = commandBar;
         }
-        if (route == Route::Shortcut) ArmInteractiveCreation(state, 1, L"Ctrl+Shift+N");
+        ComPtr<INewMenuClient> client;
+        Check(SUCCEEDED(state.folderView.As(&client)), "view INewMenuClient");
+        // The overlay's attachment to Explorer's view window, as production records it.
+        SetPropW(state.nativeHwnd, kOverlayProperty, state.hwnd);
+        struct Detach { HWND w; ~Detach() { RemovePropW(w, kOverlayProperty); } } detach{state.nativeHwnd};
+        void** const slot = &(*reinterpret_cast<void***>(client.Get()))[4]; // SelectAndEditItem
+        const auto patch = [&](void* value) {
+            DWORD old = 0; VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old);
+            *slot = value; VirtualProtect(slot, sizeof(void*), old, &old);
+        };
+        void* const original = *slot;
+        g_defViewSelectAndEditOriginal = reinterpret_cast<DefViewSelectAndEdit_t>(original);
+        if (original != reinterpret_cast<void*>(&DefViewSelectAndEditHook)) patch(reinterpret_cast<void*>(&DefViewSelectAndEditHook));
+        struct Unpatch { std::function<void()> undo; ~Unpatch() { undo(); } } unpatch{[&] { patch(original); }};
         // Explorer's own New > Folder command on this view's background.
         ComPtr<IShellView> view; ComPtr<IContextMenu> menu;
         Check(SUCCEEDED(state.folderView.As(&view)) &&
             SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&menu))), "background menu");
+        IUnknown_SetSite(menu.Get(), view.Get()); // As Explorer sites the menus it shows.
         const HMENU popup = CreatePopupMenu();
         Check(SUCCEEDED(menu->QueryContextMenu(popup, 0, 1, 0x7FFF, CMF_NORMAL)), "background menu items");
         CMINVOKECOMMANDINFOEX invoke{sizeof(invoke)};
@@ -828,6 +897,8 @@ static void TestCreatedItemRename(const std::wstring& fixture) {
             << L" nativeFocused=" << NativeRenameEditor(state, realFocus)
             << L" editingIndex=" << state.rename.index << std::endl;
         failed |= !opened || createdName.empty() || state.rename.index != row;
+        if (!opened || state.rename.index != row) for (const auto& line : renameLog) std::wcout << L"  " << line << std::endl;
+        if (opened && !createdName.empty()) CheckRenameBoxShown(state, (root / createdName).wstring(), "created item rename box");
         if (opened) {
             // The field's item is drawn selected even while focus is elsewhere.
             const HWND previous = FocusFixture::focus;
@@ -878,7 +949,7 @@ static void TestCreatedItemRename(const std::wstring& fixture) {
         if (commandBar) DestroyWindow(commandBar);
     }
     Check(!failed, "a newly created item did not enter rename");
-    std::cout << "PASS: New > Folder, Ctrl+Shift+N, the command bar and a grouped view each open the new item's "
+    std::cout << "PASS: New > Folder, the command bar and a grouped view each show the new item's "
         "rename field\n";
 }
 
@@ -999,14 +1070,18 @@ inline void Restore(const std::vector<std::pair<void**, void*>>& patched) {
 // GetDC, which goes offscreen while the field paints itself, so no GDI
 // glyphs flash between keystrokes. The hooks are installed on that module's
 // own imports, as Windhawk's hook on GetDC/ReleaseDC intercepts them.
-static void TestRenameTyping(const std::wstring& fixture) {
+static void TestRenameTyping(const std::wstring& fixture, bool nested = false) {
     using namespace ShellRenameFixture;
-    const auto root = std::filesystem::path(fixture) / L"rename-typing";
-    CreateFiles(root, {L"Quarterly report draft.txt"});
+    Placement place(std::filesystem::path(fixture) / (nested ? L"rename-typing-nested" : L"rename-typing"), nested);
+    const auto& root = place.root;
+    CreateFiles(place.items, {L"Quarterly report draft.txt"});
     ProviderSelectionFixture::Browser host;
     auto& state = host.state;
     FocusFixture::Session focus(host.frame, state.hwnd);
     host.Navigate(root.wstring(), 1);
+    place.Open(host);
+    const int first = place.First(state);
+    const auto item = (place.items / L"Quarterly report draft.txt").wstring();
     const auto factoryBefore = g_writeFactory;
     struct RestoreFactory { ComPtr<IDWriteFactory> value; ~RestoreFactory() { g_writeFactory = value; } } restoreFactory{factoryBefore};
     if (!g_writeFactory) Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -1018,12 +1093,13 @@ static void TestRenameTyping(const std::wstring& fixture) {
     const HANDLE context = CreateActCtxW(&settings);
     ULONG_PTR cookie = 0;
     Check(context != INVALID_HANDLE_VALUE && ActivateActCtx(context, &cookie), "themed native controls");
-    state.selectedFlags.Fill(0); state.selectedFlags[0] = 1; state.selected = state.anchor = 0;
+    state.selectedFlags.Fill(0); state.selectedFlags[size_t(first)] = 1; state.selected = state.anchor = first;
     Check(SyncNativeSelection(state), "rename typing selection");
-    BeginRename(state, 0);
+    BeginRename(state, first);
     DeactivateActCtx(0, cookie); ReleaseActCtx(context);
     const HWND editor = state.rename.editor;
     Check(editor != nullptr, "rename typing editor");
+    CheckRenameBoxShown(state, item, "rename typing box");
     HMODULE editModule = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         reinterpret_cast<LPCWSTR>(GetClassLongPtrW(editor, GCLP_WNDPROC)), &editModule);
@@ -1087,14 +1163,18 @@ static void TestRenameTyping(const std::wstring& fixture) {
 // the other standard editing shortcuts travel the real TranslateMessage /
 // DispatchMessageW path, so Windows generates the WM_CHARs (U+007F for
 // Ctrl+Backspace) and the field's native and Shell handlers act on them.
-static void TestRenameEditingShortcuts(const std::wstring& fixture) {
+static void TestRenameEditingShortcuts(const std::wstring& fixture, bool nested = false) {
     using namespace ShellRenameFixture;
-    const auto root = std::filesystem::path(fixture) / L"rename-editing-shortcuts";
-    CreateFiles(root, {L"PhotoCraft Notes draft.txt"});
+    Placement place(std::filesystem::path(fixture) / (nested ? L"rename-editing-shortcuts-nested" : L"rename-editing-shortcuts"), nested);
+    const auto& root = place.root;
+    CreateFiles(place.items, {L"PhotoCraft Notes draft.txt"});
     ProviderSelectionFixture::Browser host;
     auto& state = host.state;
     FocusFixture::Session focus(host.frame, state.hwnd);
     host.Navigate(root.wstring(), 1);
+    place.Open(host);
+    const int first = place.First(state);
+    const auto item = (place.items / L"PhotoCraft Notes draft.txt").wstring();
     const auto factoryBefore = g_writeFactory;
     struct RestoreFactory { ComPtr<IDWriteFactory> value; ~RestoreFactory() { g_writeFactory = value; } } restoreFactory{factoryBefore};
     if (!g_writeFactory) Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -1106,12 +1186,13 @@ static void TestRenameEditingShortcuts(const std::wstring& fixture) {
     const HANDLE context = CreateActCtxW(&settings);
     ULONG_PTR cookie = 0;
     Check(context != INVALID_HANDLE_VALUE && ActivateActCtx(context, &cookie), "themed native controls");
-    state.selectedFlags.Fill(0); state.selectedFlags[0] = 1; state.selected = state.anchor = 0;
+    state.selectedFlags.Fill(0); state.selectedFlags[size_t(first)] = 1; state.selected = state.anchor = first;
     Check(SyncNativeSelection(state), "rename shortcut selection");
-    BeginRename(state, 0);
+    BeginRename(state, first);
     DeactivateActCtx(0, cookie); ReleaseActCtx(context);
     const HWND editor = state.rename.editor;
     Check(editor != nullptr, "rename shortcut editor");
+    CheckRenameBoxShown(state, item, "rename shortcut box");
     ::SetFocus(editor); FocusFixture::focus = editor;
     // The mod's handlers use scoped modifiers across nested Shell pumps.
     // Native EDIT/TranslateMessage also need the thread snapshot set after
@@ -1212,10 +1293,11 @@ static void TestRenameEditingShortcuts(const std::wstring& fixture) {
 // GDI advances run wider than the list's layout, with Explorer's EDIT given the
 // real pointer position (GetCursorPos/GetMessagePos) as well as the message's:
 // a real pointer is where the user sees the text, not where GDI lays it out.
-static void TestRenameClickEnd(const std::wstring& fixture) {
+static void TestRenameClickEnd(const std::wstring& fixture, bool nested = false) {
     using namespace ShellRenameFixture;
-    const auto root = std::filesystem::path(fixture) / L"rename-click-end";
-    CreateFiles(root, {L"Quarterly report draft for the regional board meeting.txt"});
+    Placement place(std::filesystem::path(fixture) / (nested ? L"rename-click-end-nested" : L"rename-click-end"), nested);
+    const auto& root = place.root;
+    CreateFiles(place.items, {L"Quarterly report draft for the regional board meeting.txt"});
     auto values = OptionCatalog::Defaults();
     struct RestoreSettings { ~RestoreSettings() { SettingsFixture::values = nullptr; } } restoreSettings;
     SettingsFixture::values = &values;
@@ -1223,6 +1305,9 @@ static void TestRenameClickEnd(const std::wstring& fixture) {
     auto& state = host.state;
     FocusFixture::Session focus(host.frame, state.hwnd);
     host.Navigate(root.wstring(), 1);
+    place.Open(host);
+    const int first = place.First(state);
+    const auto item = (place.items / L"Quarterly report draft for the regional board meeting.txt").wstring();
     const auto factoryBefore = g_writeFactory;
     struct RestoreFactory { ComPtr<IDWriteFactory> value; ~RestoreFactory() { g_writeFactory = value; } } restoreFactory{factoryBefore};
     if (!g_writeFactory) Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -1238,16 +1323,18 @@ static void TestRenameClickEnd(const std::wstring& fixture) {
     for (const wchar_t* family : {L"Calibri", L"Segoe UI", L"Verdana", L"Arial"}) for (const wchar_t* size : {L"100", L"52"}) {
         values[L"Appearance.fontFamily"] = family;
         values[L"Appearance.fontSizePercent"] = size;
+        if (nested) values[L"Columns.expandableFolders"] = L"1"; // LoadSettings keeps the nested clone's folders.
         LoadSettings(); UpdateMetrics(state);
         Check(MakeTextFormats(state) && state.textFormat, "rename click list format");
-        state.selectedFlags.Fill(0); state.selectedFlags[0] = 1; state.selected = state.anchor = 0;
+        state.selectedFlags.Fill(0); state.selectedFlags[size_t(first)] = 1; state.selected = state.anchor = first;
         Check(SyncNativeSelection(state), "rename click selection");
         ULONG_PTR cookie = 0;
         Check(ActivateActCtx(context, &cookie), "themed native controls activation");
-        BeginRename(state, 0);
+        BeginRename(state, first);
         DeactivateActCtx(0, cookie);
         const HWND editor = state.rename.editor;
         Check(editor != nullptr, "rename click editor");
+        CheckRenameBoxShown(state, item, "rename click box");
         if (patched.empty()) {
             HMODULE editModule = nullptr;
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,

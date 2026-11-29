@@ -270,6 +270,48 @@ static void TestInlineDirsLiveShellObjects(const std::wstring& fixture) {
     std::cout<<"PASS: shared-folder and cross-folder selections get full Shell menus and exact data objects\n";
 }
 
+// The items in the user's Recycle Bin that came from inside a private fixture
+// (by their original location), optionally removed from the bin for good.
+// Never touches anything recycled from elsewhere. Returns how many matched.
+// System.Recycle.DeletedFrom (FMTID_Displaced, PID_DISPLACED_FROM); this
+// toolchain's propkey.h does not declare it.
+inline constexpr PROPERTYKEY kRecycleDeletedFrom{{0x9B174B33,0x40FF,0x11D2,{0xA2,0x7E,0x00,0xC0,0x4F,0xC3,0x08,0x71}},2};
+static size_t RecycledFixtureItems(const std::wstring& root,bool purge) {
+    PIDLIST_ABSOLUTE raw=nullptr;
+    if(root.empty() || FAILED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder,0,nullptr,&raw))) return 0;
+    OwnedPidl bin(raw);
+    ComPtr<IShellFolder> desktop; ComPtr<IShellFolder2> folder; ComPtr<IEnumIDList> items;
+    if(FAILED(SHGetDesktopFolder(&desktop)) || FAILED(desktop->BindToObject(bin.get(),nullptr,IID_PPV_ARGS(&folder))) ||
+        FAILED(folder->EnumObjects(nullptr,SHCONTF_FOLDERS|SHCONTF_NONFOLDERS|SHCONTF_INCLUDEHIDDEN|SHCONTF_INCLUDESUPERHIDDEN,&items)) ||
+        !items) return 0;
+    const auto inside=[&](const wchar_t* from) {
+        const size_t length=wcslen(from);
+        return length>=root.size() && !_wcsnicmp(from,root.c_str(),root.size()) &&
+            (length==root.size() || from[root.size()]==L'\\');
+    };
+    std::vector<PITEMID_CHILD> own;
+    for(PITEMID_CHILD child=nullptr;items->Next(1,&child,nullptr)==S_OK;child=nullptr) {
+        VARIANT from; VariantInit(&from);
+        const bool mine=SUCCEEDED(folder->GetDetailsEx(child,&kRecycleDeletedFrom,&from)) &&
+            from.vt==VT_BSTR && from.bstrVal && inside(from.bstrVal);
+        VariantClear(&from);
+        if(mine) own.push_back(child); else CoTaskMemFree(child);
+    }
+    if(purge && !own.empty()) {
+        // A file operation on just these bin entries: FOF_NO_UI never shows
+        // the bin's "permanently delete" confirmation (its menu verb does,
+        // even with CMIC_MASK_FLAG_NO_UI).
+        ComPtr<IShellItemArray> entries; ComPtr<IFileOperation> operation;
+        if(SUCCEEDED(SHCreateShellItemArray(bin.get(),nullptr,UINT(own.size()),
+                const_cast<PCUITEMID_CHILD_ARRAY>(own.data()),&entries)) &&
+            SUCCEEDED(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&operation))) &&
+            SUCCEEDED(operation->SetOperationFlags(FOF_NO_UI)) && SUCCEEDED(operation->DeleteItems(entries.Get())))
+            operation->PerformOperations();
+    }
+    for(auto child:own) CoTaskMemFree(child);
+    return own.size();
+}
+
 // Deleting a selection that spans folders, including a whole expanded folder
 // with an expanded folder inside it, removes exactly those files and their
 // rows, and leaves no orphan tree state behind.
@@ -280,8 +322,13 @@ static void TestInlineDirsLiveDelete(const std::wstring& fixture) {
     auto& s=live.state;
     live.Open(L"alpha"); live.Open(L"alpha\\sub"); live.Open(L"gamma"); live.Open(L"gamma\\inner");
     live.SelectOnly({L"alpha\\a.txt",L"alpha\\sub\\deep.txt",L"gamma",L"zeta.txt"});
-    // Permanent deletion without UI: private fixture files only.
-    Check(InvokeInlineSelectionCommand(s,"delete",CMIC_MASK_FLAG_NO_UI|CMIC_MASK_SHIFT_DOWN),"Shell delete was not invoked");
+    // The Shell's delete verb recycles: it reads the physical Shift key, not
+    // CMIC_MASK_SHIFT_DOWN. Remove exactly these private fixture items from
+    // the bin afterwards, whatever the outcome.
+    Regression::Claim(Regression::RecycleBin,"the Shell's delete verb recycles the fixture items");
+    // Also on a failure path; never throws from the destructor.
+    struct Purge { std::wstring root; ~Purge() { try { RecycledFixtureItems(root,true); } catch(...) {} } } purge{root};
+    Check(InvokeInlineSelectionCommand(s,"delete",CMIC_MASK_FLAG_NO_UI),"Shell delete was not invoked");
     Check(Eventually([&] {live.Pump(); return !std::filesystem::exists(live.Path(L"alpha\\a.txt")) &&
         !std::filesystem::exists(live.Path(L"alpha\\sub\\deep.txt")) && !std::filesystem::exists(live.Path(L"gamma")) &&
         !std::filesystem::exists(live.Path(L"zeta.txt"));},30000),"the selected files were not deleted");
@@ -293,6 +340,10 @@ static void TestInlineDirsLiveDelete(const std::wstring& fixture) {
         "a deleted expanded folder left its tree state behind");
     Check(live.Row(L"alpha\\b.txt")>=0 && FindInlineTreeNode(s,live.Path(L"alpha\\sub")),"surviving expanded folders collapsed");
     live.CheckConsistent("after delete");
+    // The four selected items (one a folder) went to the bin, and leave it again.
+    Check(RecycledFixtureItems(root,false)==4,"the deleted items were not recycled as Explorer's Delete does");
+    RecycledFixtureItems(root,true);
+    Check(RecycledFixtureItems(root,false)==0,"the test's recycled items were left in the user's Recycle Bin");
     std::cout<<"PASS: deleting a cross-folder selection removes exactly those files, their rows and their tree state\n";
 }
 

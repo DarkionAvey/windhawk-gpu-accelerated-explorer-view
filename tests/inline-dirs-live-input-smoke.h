@@ -630,9 +630,12 @@ static void TestInlineDirsLiveParityZoom(const std::wstring& fixture) {
             "rows inside expanded folders are not as tall as the open folder's own");
         const auto width=[](const D2D1_RECT_F& r) {return r.right-r.left;};
         const auto height=[](const D2D1_RECT_F& r) {return r.bottom-r.top;};
-        Check(width(b.icon)==width(a.icon) && width(c.icon)==width(a.icon) && height(b.icon)==height(a.icon),
+        // Equal within float subtraction (a nested icon sits at a fractional
+        // indentation, so right-left can differ in the last bit).
+        const auto same=[](float x,float y) {return std::fabs(x-y)<.01f;};
+        Check(same(width(b.icon),width(a.icon)) && same(width(c.icon),width(a.icon)) && same(height(b.icon),height(a.icon)),
             "icons inside expanded folders are sized differently");
-        Check(height(b.text)==height(a.text) && height(c.text)==height(a.text),"text inside expanded folders is sized differently");
+        Check(same(height(b.text),height(a.text)) && same(height(c.text),height(a.text)),"text inside expanded folders is sized differently");
         // One level per depth: the same step from the open folder's row to a
         // child and from the child to a grandchild, wider than the icon.
         const float step=b.icon.left-a.icon.left, next=c.icon.left-b.icon.left;

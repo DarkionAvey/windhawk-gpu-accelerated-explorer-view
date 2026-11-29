@@ -76,6 +76,7 @@ void DiskAndAlias(const std::filesystem::path& target, const std::filesystem::pa
 }
 
 struct Browser {
+    StyleFixture::DoubleClickPin doubleClick; // Before the view reads its click policy.
     ViewState state;
     HWND frame = nullptr;
     ComPtr<IExplorerBrowser> browser;

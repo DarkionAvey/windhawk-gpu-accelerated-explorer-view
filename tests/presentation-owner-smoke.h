@@ -51,7 +51,10 @@ struct Tab {
     Tab(const wchar_t* label,int count,bool rtl=false,bool grid=false,bool grouped=false,int width=800,int height=480,
         const wchar_t* frameClass=L"STATIC") {
         frame=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,frameClass,L"private presentation frame",
-            WS_POPUP|WS_VISIBLE,-32000,-32000,width,height,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+            WS_POPUP,-32000,-32000,width,height,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        // Shown after creation, never created visible: on a private desktop
+        // Windows spends 2 s creating each later top-level WS_VISIBLE window.
+        ShowWindow(frame,SW_SHOWNOACTIVATE);
         state.hwnd=CreateWindowExW(0,L"STATIC",label,WS_CHILD|WS_VISIBLE,0,0,width,height,frame,nullptr,GetModuleHandleW(nullptr),nullptr);
         Check(frame && state.hwnd,"presentation fixture windows");
         state.frameHwnd=state.activeTabHost=frame; state.nativeHwnd=state.hwnd;
@@ -67,7 +70,7 @@ struct Tab {
             entry.groupKey=std::to_wstring(i/20); entry.groupTitle=L"Group "+entry.groupKey;
         }
         ExplorerColumn name; name.key=PKEY_FileName; name.title=L"Name"; name.width=450; state.columns={name};
-        ApplyViewLayout(state,{UINT(grid ? FVM_ICON : FVM_DETAILS),48},false);
+                ApplyViewLayout(state,{UINT(grid ? FVM_ICON : FVM_DETAILS),48},false);
         state.grouping.enabled=grouped;
         UpdateMetrics(state); RebuildGroupSections(state); UpdateColumns(state); UpdateRefreshRate(state);
         state.presentationEntries=std::make_shared<const std::vector<Entry>>(state.entries);
