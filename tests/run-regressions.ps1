@@ -5,7 +5,6 @@ param(
     # Manifest names (background-regression.exe --list-tests) and/or 'unload'.
     # Selected tests keep their Parallel/Serial scheduling.
     [string[]]$Tests = @(),
-    [string]$MinifiedSourceFile,
     # 0: derived from this machine's physical cores (Get-RegressionJobCount).
     [ValidateRange(0,32)][int]$Jobs = 0,
     # A hard ceiling: may be lowered for diagnosis, never raised. See tests/README.md.
@@ -108,27 +107,6 @@ try {
     $testFlags = if ($Coverage) { @($flags)+$coverageRun.Flags } else { $flags }
     $compileTasks = @([pscustomobject]@{Name='compile-mod'; FilePath=$compiler; Serial=$false
         Arguments=@($modFlags)+@('-shared',(Join-Path $testDirectory 'mod-build.cpp'),'-o',$modDll,$hostLibrary)+$libraries})
-    if ($MinifiedSourceFile) {
-        if (![IO.Path]::IsPathRooted($MinifiedSourceFile)) {
-            $MinifiedSourceFile = Join-Path (Split-Path -Parent $testDirectory) $MinifiedSourceFile
-        }
-        $MinifiedSourceFile = (Resolve-Path -LiteralPath $MinifiedSourceFile).ProviderPath
-        if ((Get-ModVersion $MinifiedSourceFile) -ne $sourceVersion) { throw 'Minified version differs from the selected source' }
-        $minifiedConfiguration = Join-Path $outputDirectory 'minified-selected-source.h'
-        [IO.File]::WriteAllText($minifiedConfiguration,
-            $configurationText.Replace($sourcePath.Replace('\', '/'), $MinifiedSourceFile.Replace('\', '/')),
-            [Text.UTF8Encoding]::new($false))
-        $minifiedFlags = @($modFlags | ForEach-Object { if ($_ -eq $configuration) { $minifiedConfiguration } else { $_ } })
-        $minifiedDll = Join-Path $outputDirectory 'minified-mod-build.dll'
-        $compileTasks += [pscustomobject]@{Name='compile-minified'; FilePath=$compiler; Serial=$false
-            Arguments=@($minifiedFlags)+@('-shared',(Join-Path $testDirectory 'mod-build.cpp'),'-o',$minifiedDll,$hostLibrary)+$libraries}
-        $arm64MinifiedFlags = @($minifiedFlags | ForEach-Object {
-            if ($_ -eq 'x86_64-w64-mingw32') { 'aarch64-w64-mingw32' } else { $_ }
-        })
-        $arm64MinifiedDll = Join-Path $outputDirectory 'arm64-minified-mod-build.dll'
-        $arm64CompileTasks += [pscustomobject]@{Name='compile-arm64-minified'; FilePath=$compiler; Serial=$false
-            Arguments=$arm64MinifiedFlags+@('-shared',(Join-Path $testDirectory 'mod-build.cpp'),'-o',$arm64MinifiedDll,$arm64HostLibrary)+$libraries}
-    }
     if ($compileUnload) {
         $unloadDll = Join-Path $outputDirectory 'unload-mod.dll'
         $unloadExe = Join-Path $outputDirectory 'unload-regression.exe'
@@ -173,17 +151,14 @@ try {
     # one's measured peak (never paging). ARM64 is a mandatory compile/link
     # gate, never executed on this x64 host; a failure stops before any test.
     # A focused run (-Tests/-TestArguments) builds only what it executes: the
-    # release-only gates (ARM64, minified, mod DLL stack report) are skipped.
+    # release-only gates (ARM64, mod DLL stack report) are skipped.
     $releaseCompile = !$Tests.Count -and !$TestArguments.Count
     $allCompiles = if ($releaseCompile) { @($arm64CompileTasks) + @($compileTasks) } else {
-        @($compileTasks | Where-Object { $_.Name -notin @('compile-mod','compile-minified') })
+        @($compileTasks | Where-Object { $_.Name -notin @('compile-mod') })
     }
     $peakCache = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'gpu-overlay-regressions\compiler-peaks.json'
     Invoke-RegressionTasks -Tasks $allCompiles -OutputDirectory $outputDirectory -Jobs $Jobs -Phase compile `
         -MemoryReserveBytes 3GB -PeakCachePath $peakCache -ProgressAction $ProgressAction
-    if ($MinifiedSourceFile) {
-        & (Join-Path $testDirectory 'minification-regression.ps1') -Compiler $compiler -OutputDirectory $outputDirectory
-    }
     $stackReports = @(Get-ChildItem -LiteralPath $outputDirectory -Filter '*.su' -File)
     # The stack budget is a release gate on the mod DLL builds (focused runs skip them).
     if ($releaseCompile) {
@@ -313,8 +288,6 @@ try {
             foreach ($shardExecutable in $executables) { if (Test-Path -LiteralPath $shardExecutable) { Remove-Item -LiteralPath $shardExecutable -Force } }
             if (Test-Path -LiteralPath $modDll) { Remove-Item -LiteralPath $modDll -Force }
             if (Test-Path -LiteralPath $arm64ModDll) { Remove-Item -LiteralPath $arm64ModDll -Force }
-            if ($arm64MinifiedDll -and (Test-Path -LiteralPath $arm64MinifiedDll)) { Remove-Item -LiteralPath $arm64MinifiedDll -Force }
-            if ($minifiedDll) { Remove-Item -LiteralPath $minifiedDll, $minifiedConfiguration -Force }
             foreach ($stackReport in $stackReports) { Remove-Item -LiteralPath $stackReport.FullName }
             Remove-Item -LiteralPath $configuration
             if ($unloadExe -and (Test-Path -LiteralPath $unloadExe)) { Remove-Item -LiteralPath $unloadExe -Force }

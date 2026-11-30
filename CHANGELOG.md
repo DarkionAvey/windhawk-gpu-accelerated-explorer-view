@@ -1,5 +1,19 @@
  # Changelog
 
+## 1.1.25
+- **IMPROVED** Clicking a folder's arrow (or a branch line) now makes that folder the current item, as in Dolphin, without changing what is selected. The next arrow key, Shift+click and sorting all start from there. The current item also stays put through sorting and refreshes when it isn't selected (for example after Ctrl+arrow keys).
+
+- **IMPROVED** Sorting a list with large expanded folders is about twice as fast: their items are re-ordered in place instead of being read from disk again.
+
+- **FIXED** Group headings now follow the same spacing as the items under them in every view: their arrow lines up with the folders' arrows and moves with zoom, checkboxes and the Name column.
+- **FIXED** In grouped folders, expanding or collapsing a folder moves the group headings below it with the items: a heading pushed out of view slides away downwards and one coming into view slides in from where it was, instead of shrinking and fading in place.
+- **FIXED** Sorting by clicking a column header now also re-orders the items inside expanded folders instantly; sorting from the context menu or toolbar still animates.
+- **FIXED** Row stripes move with their rows when items are added, removed, expanded or collapsed, instead of stretching open and closed like an accordion.
+- **FIXED** Sorting after expanding folders shows the folder you were working in, instead of jumping back to an item you had selected earlier.
+- **FIXED** Items selected inside a folder are selected again when you collapse and re-expand it, as long as you haven't selected something else in between.
+
+- **REMOVED** The minified copy of the mod is no longer produced.
+
 ## 1.1.24
 - **IMPROVED** A folder's icon now expands and collapses it too, with the mouse and pen as well as touch, so the small arrow is no longer the only target. With item checkboxes on, the checkbox still selects.
 

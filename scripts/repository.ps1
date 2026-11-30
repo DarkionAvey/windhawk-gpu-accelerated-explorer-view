@@ -1,5 +1,4 @@
 # Shared by the build, version starter and regression runner. Windows PowerShell 5.1+.
-. (Join-Path $PSScriptRoot 'minify.ps1')
 function Get-SourceHash([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -131,25 +130,15 @@ function Assert-ReleaseSources([string]$RepositoryRoot, [string]$SourcePath) {
     }
 }
 
-function Publish-ModRelease([string]$RepositoryRoot, [string]$SourcePath, [string]$MinifiedPath) {
+function Publish-ModRelease([string]$RepositoryRoot, [string]$SourcePath) {
     Assert-ReleaseSources $RepositoryRoot $SourcePath
     $archive = Join-Path $RepositoryRoot 'previous-versions'
     New-Item -ItemType Directory -Path $archive -Force | Out-Null
     $staged = Join-Path $RepositoryRoot ('latest.' + [guid]::NewGuid().ToString('N') + '.tmp')
     $stagedExport = Join-Path $RepositoryRoot ('latest.export.' + [guid]::NewGuid().ToString('N') + '.tmp')
-    $stagedMinified = Join-Path $RepositoryRoot ('latest.minified.' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
         Copy-Item -LiteralPath $SourcePath -Destination $staged
         Copy-Item -LiteralPath $staged -Destination $stagedExport
-        $minifiedText = ConvertTo-MinifiedMod $SourcePath
-        if ($MinifiedPath) {
-            if ([IO.File]::ReadAllText($MinifiedPath) -cne $minifiedText) {
-                throw 'Minified source changed after validation; run the build again'
-            }
-            Copy-Item -LiteralPath $MinifiedPath -Destination $stagedMinified
-        } else {
-            [IO.File]::WriteAllText($stagedMinified, $minifiedText, [Text.UTF8Encoding]::new($false))
-        }
         $sources = @(Get-VersionSources $RepositoryRoot)
         $legacy = Join-Path $RepositoryRoot 'mod.cpp'
         if (Test-Path -LiteralPath $legacy) { $sources += Get-Item -LiteralPath $legacy }
@@ -174,19 +163,6 @@ function Publish-ModRelease([string]$RepositoryRoot, [string]$SourcePath, [strin
         } else {
             Move-Item -LiteralPath $stagedExport -Destination $export
         }
-        $minified = Join-Path $RepositoryRoot 'gpu-accelerated-explorer-view.minified.wh.cpp'
-        if (Test-Path -LiteralPath $minified) {
-            $attributes = [IO.File]::GetAttributes($minified)
-            try {
-                [IO.File]::SetAttributes($minified, ($attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
-                [IO.File]::Replace($stagedMinified, $minified, [NullString]::Value)
-            } finally {
-                [IO.File]::SetAttributes($minified, ($attributes -bor [IO.FileAttributes]::ReadOnly))
-            }
-        } else {
-            Move-Item -LiteralPath $stagedMinified -Destination $minified
-            [IO.File]::SetAttributes($minified, ([IO.File]::GetAttributes($minified) -bor [IO.FileAttributes]::ReadOnly))
-        }
         # Prune only after all published copies are in place. Include the
         # legacy baseline, but leave unrelated files and subdirectories alone.
         $history = @(Get-VersionSources $archive)
@@ -201,6 +177,47 @@ function Publish-ModRelease([string]$RepositoryRoot, [string]$SourcePath, [strin
     } finally {
         if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged }
         if (Test-Path -LiteralPath $stagedExport) { Remove-Item -LiteralPath $stagedExport }
-        if (Test-Path -LiteralPath $stagedMinified) { Remove-Item -LiteralPath $stagedMinified -Force }
     }
+}
+
+# Manifest names listed in tests/flaky-tests.txt (comments and blanks skipped).
+function Get-KnownFlakyTests([string]$RepositoryRoot) {
+    $list = Join-Path $RepositoryRoot 'tests\flaky-tests.txt'
+    if (!(Test-Path -LiteralPath $list)) { return @() }
+    @(Get-Content -LiteralPath $list | ForEach-Object { $_.Trim() } | Where-Object { $_ -and !$_.StartsWith('#') })
+}
+
+# After a failed release gate whose failures are all known-flaky tests, runs
+# those tests once against the published latest.cpp. Returns the verdict, or
+# $null when the failure is not (only) known-flaky tests.
+function Test-KnownFlakyOnPublished([string]$RepositoryRoot, [string]$SourcePath, [string]$FailureMessage,
+                                    [string]$WindhawkDirectory, [string]$ResultDirectory) {
+    if ($FailureMessage -notmatch 'regression gate; failed: ([^;]*);') { return $null }
+    $failed = @($Matches[1] -split ',\s*' | Where-Object { $_ })
+    if (!$failed.Count) { return $null }
+    $known = Get-KnownFlakyTests $RepositoryRoot
+    if (@($failed | Where-Object { $known -notcontains $_ }).Count) { return $null }
+    $published = Join-Path $RepositoryRoot 'latest.cpp'
+    if (!(Test-Path -LiteralPath $published) -or
+        (Get-ModVersion $published) -ge (Get-ModVersion $SourcePath)) { return $null }
+    $names = $failed -join ', '
+    $version = Get-ModVersion $published
+    Write-Host "Known-flaky failure ($names): running it against the published $version"
+    $recheck = Join-Path $ResultDirectory 'flaky-recheck'
+    $previousFailed = $false
+    try {
+        & (Join-Path $RepositoryRoot 'tests\run-regressions.ps1') -SourceFile $published -WindhawkDirectory $WindhawkDirectory `
+            -Tests $failed -OutputDirectory $recheck | Out-Host
+    } catch {
+        # A compile failure or another test names something else: no verdict.
+        if ($_.Exception.Message -notmatch 'regression gate; failed: ([^;]*);' -or
+            @($Matches[1] -split ',\s*' | Where-Object { $_ -and $failed -notcontains $_ }).Count) {
+            return "Could not check the published $version ($names): $($_.Exception.Message)"
+        }
+        $previousFailed = $true
+    }
+    if ($previousFailed) {
+        return "RESTART NEEDED: $names also failed on the published $version. The machine's state is the likely cause: restart Windows, then run the build again."
+    }
+    "DRAFT REGRESSION: $names passed on the published $version and failed on the draft. Treat it as a bug in the draft."
 }

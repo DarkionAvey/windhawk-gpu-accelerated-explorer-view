@@ -2039,6 +2039,8 @@ static void TestPreviewInput() {
 #include "private-desktop-fixture.h"
 #include "inline-dirs-live-input-smoke.h"
 #include "inline-dirs-live-sort-smoke.h"
+#include "inline-dirs-live-caret-smoke.h"
+#include "inline-dirs-motion-smoke.h"
 #include "shell-rename-smoke.h"
 #include "new-item-smoke.h"
 #include "rename-appearance-smoke.h"

@@ -338,7 +338,7 @@ void ExerciseCommands(ProviderSelectionFixture::Browser& host) {
                 const bool remains=std::any_of(state.sections.begin(),state.sections.end(),[&](const auto& next) {
                     return next.key==header.key && next.title==header.title;
                 });
-                if(!remains) Check(std::any_of(state.disappearingHeaders.begin(),state.disappearingHeaders.end(),[&](const auto& old) {
+                if(!remains && header.visible) Check(std::any_of(state.disappearingHeaders.begin(),state.disappearingHeaders.end(),[&](const auto& old) {
                     return old.key==header.key && old.title==header.title && fabsf(old.oldTop-header.oldTop)<.1f;
                 }),"changing the grouping property discarded a visible outgoing heading");
             }

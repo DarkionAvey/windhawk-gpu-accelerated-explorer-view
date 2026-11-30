@@ -197,8 +197,8 @@ inline std::wstring MakeTree(const std::wstring& fixture,const wchar_t* name) {
 } // namespace InlineLive
 
 // Children are GPU-only: the native view never receives a child, a child-only
-// selection leaves it empty, collapsing hands the selection to the folder (and
-// to the native view), and native Select All adopts the shown children too.
+// selection leaves it empty, collapsing makes the folder the current item
+// without selecting it, and native Select All adopts the shown children too.
 static void TestInlineDirsLiveNativeSelection(const std::wstring& fixture) {
     using namespace InlineLive;
     const auto root=MakeTree(fixture,L"live-selection");
@@ -213,10 +213,12 @@ static void TestInlineDirsLiveNativeSelection(const std::wstring& fixture) {
     live.SelectOnly({L"alpha\\sub\\deep.txt"});
     SyncNativeSelection(s);
     live.Until([&] {return live.NativeSelected()==0;},"a child-only selection leaked into the native view");
-    // Collapsing the selected child's grandparent hands focus to it.
+    // Collapsing the selected child's grandparent makes it the current item
+    // (Dolphin): the hidden child leaves the selection; nothing is selected.
     live.Toggle(L"alpha"); live.Settle("collapse");
-    Check(s.selected==live.Row(L"alpha") && s.selectedFlags[size_t(s.selected)],"focus did not move to the collapsed folder");
-    live.Until([&] {return live.NativeSelected()==1;},"the collapsed folder's selection did not reach the native view");
+    Check(s.selected==live.Row(L"alpha") && s.anchor==s.selected && !s.selectedFlags[size_t(s.selected)] &&
+        !s.selectedFlags.Count(0,s.selectedFlags.size()),"the collapsed folder did not become the unselected current item");
+    Check(live.NativeSelected()==0,"the native view selected the collapsed folder");
     live.CheckConsistent("collapsed");
     // Native Select All (Explorer's own Ctrl+A) selects every shown row.
     live.Open(L"alpha");
@@ -227,7 +229,7 @@ static void TestInlineDirsLiveNativeSelection(const std::wstring& fixture) {
     live.Settle("select all echo");
     Check(s.selectedFlags.Count(0,s.selectedFlags.size())==s.entries.size(),"the native Select All echo undid the shown children");
     std::cout<<"PASS: live native selection holds only the folder's own rows; child selections stay GPU-only; "
-        "collapse hands selection over; Select All includes shown children\n";
+        "collapse makes the folder current without selecting it; Select All includes shown children\n";
 }
 
 // The Shell objects behind a selection that includes children: one folder's

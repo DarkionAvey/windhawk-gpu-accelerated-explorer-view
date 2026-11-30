@@ -42,15 +42,9 @@ try {
     Publish-ModRelease $fixture $new
     $latest = Join-Path $fixture 'latest.cpp'
     $export = Join-Path $fixture 'gpu-accelerated-explorer-view.wh.cpp'
-    $minified = Join-Path $fixture 'gpu-accelerated-explorer-view.minified.wh.cpp'
     $archive = Join-Path $fixture 'previous-versions'
     Assert ((Get-SourceHash $latest) -eq $newHash) 'latest differs from the tested source'
     Assert ((Get-SourceHash $export) -eq $newHash) 'Windhawk export differs from the tested source'
-    $minifiedHash = Get-SourceHash $minified
-    Assert ((Get-Item -LiteralPath $minified).IsReadOnly) 'minified export is not read-only'
-    Assert ([IO.File]::ReadAllText($minified) -ceq (ConvertTo-MinifiedMod $latest)) 'minified export differs from the source'
-    Assert ([IO.File]::ReadAllText($minified).Contains("- test: true`r`n")) 'minification changed Windhawk settings'
-    Assert ([IO.File]::ReadAllText($minified).Contains('Read-only; edits are discarded on rebuild.')) 'minified export lacks generated-file notice'
     Assert ((Get-SourceHash (Join-Path $archive '0.9.9.cpp')) -eq $oldHash) 'historical bytes changed'
     Assert ((Get-SourceHash (Join-Path $archive '0.9.10.cpp')) -eq $newHash) 'archive differs from latest'
     Assert ((Get-SourceHash (Join-Path $archive 'mod.cpp')) -eq $legacyHash) 'legacy baseline changed below retention limit'
@@ -59,8 +53,6 @@ try {
     Publish-ModRelease $fixture $new
     Assert ((Get-SourceHash $latest) -eq $newHash) 'identical archive retry failed'
     Assert ((Get-SourceHash $export) -eq $newHash) 'identical archive retry changed the Windhawk export'
-    Assert ((Get-SourceHash $minified) -eq $minifiedHash) 'identical retry changed minification'
-    Assert ((Get-Item -LiteralPath $minified).IsReadOnly) 'retry lost read-only attribute'
     foreach ($patch in 1..18) {
         Write-Utf8 (Join-Path $archive ("0.8.$patch.cpp")) ($original.Replace('0.9.9', "0.8.$patch"))
     }
@@ -70,7 +62,6 @@ try {
     Assert ((Test-Path -LiteralPath $new) -and (Test-Path -LiteralPath $old)) 'archive conflict moved working files'
     Assert ((Get-SourceHash $latest) -eq $newHash) 'archive conflict changed latest'
     Assert ((Get-SourceHash $export) -eq $newHash) 'archive conflict changed the Windhawk export'
-    Assert ((Get-SourceHash $minified) -eq $minifiedHash) 'archive conflict changed the minified export'
     Assert (@(Get-VersionSources $archive).Count -eq 20) 'archive conflict pruned old versions'
     Assert ((Get-SourceHash (Join-Path $archive 'mod.cpp')) -eq $legacyHash) 'archive conflict pruned the baseline'
     Remove-Item -LiteralPath $old, $new
@@ -102,7 +93,7 @@ try {
     $tests = Join-Path $fixture 'tests'
     $fakeWindhawk = Join-Path $fixture 'portable Windhawk'
     New-Item -ItemType Directory -Path $scripts, $tests, (Join-Path $fakeWindhawk 'Compiler\bin') -Force | Out-Null
-    foreach ($name in @('repository.ps1', 'build.ps1', 'minify.ps1', 'SourceMinifier.cs')) {
+    foreach ($name in @('repository.ps1', 'build.ps1')) {
         Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) ('scripts\' + $name)) -Destination (Join-Path $scripts $name)
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'parallel-runner.ps1') -Destination (Join-Path $tests 'parallel-runner.ps1')
@@ -117,8 +108,6 @@ try {
         Reject { & $build -WindhawkDirectory $fakeWindhawk } 'failed regression published a release'
         Assert ((Get-SourceHash $latest) -eq $newHash) 'failed tests changed latest'
         Assert ((Get-SourceHash $export) -eq $newHash) 'failed tests changed the Windhawk export'
-        Assert ((Get-SourceHash $minified) -eq $minifiedHash) 'failed tests changed the minified export'
-        Assert ((Get-Item -LiteralPath $minified).IsReadOnly) 'failed tests lost read-only attribute'
         Assert (Test-Path -LiteralPath $next) 'failed tests discarded the working source'
         Assert (!(Test-Path -LiteralPath (Join-Path $archive '0.9.11.cpp'))) 'failed tests archived the candidate'
         foreach ($name in $archiveHashes.Keys) {
@@ -131,28 +120,37 @@ try {
         Assert ($pendingReport.Status -eq 'Pending' -and !$pendingReport.Published) 'pending checks were reported as a proven failure or publication'
         Assert ((Get-SourceHash $latest) -eq $newHash) 'pending checks changed latest'
         Assert ((Get-SourceHash $export) -eq $newHash) 'pending checks changed the export'
-        Assert ((Get-SourceHash $minified) -eq $minifiedHash) 'pending checks changed the minified export'
         foreach ($name in $archiveHashes.Keys) {
             Assert ((Get-SourceHash (Join-Path $archive $name)) -eq $archiveHashes[$name]) 'pending checks changed or pruned an archive'
         }
+        # Known-flaky failures are run once against the published latest.cpp:
+        # failing there too asks for a restart, passing there blames the draft,
+        # and an unlisted failure is never rechecked.
+        Write-Utf8 (Join-Path $tests 'flaky-tests.txt') "# fixture`r`nflaky-one`r`n"
+        foreach ($case in @(
+                @{Fails='latest'; Names='flaky-one'; Expect='^RESTART NEEDED: flaky-one '},
+                @{Fails='0.9.11'; Names='flaky-one'; Expect='^DRAFT REGRESSION: flaky-one '},
+                @{Fails='latest'; Names='flaky-one, steady'; Expect=$null})) {
+            Write-Utf8 $runner ('param($SourceFile, $WindhawkDirectory, [string[]]$Tests, $OutputDirectory)
+if ((Split-Path -Leaf $SourceFile) -eq "latest.cpp" -and "' + $case.Fails + '" -ne "latest") { return }
+throw "FAIL: regression gate; failed: ' + $case.Names + '; pending: . Reports: x"')
+            $flakyResults = Join-Path $fixture ('flaky-results-' + [guid]::NewGuid().ToString('N'))
+            Reject { & $build -WindhawkDirectory $fakeWindhawk -OutputDirectory $flakyResults } 'a flaky failure published a release'
+            $flakyReport = Get-Content -LiteralPath (Join-Path $flakyResults 'build-report.json') -Raw | ConvertFrom-Json
+            if ($case.Expect) { Assert ($flakyReport.FlakyCheck -match $case.Expect) "flaky recheck verdict: $($flakyReport.FlakyCheck)" }
+            else { Assert (!$flakyReport.FlakyCheck) 'an unlisted failure was rechecked' }
+            Assert ((Get-SourceHash $latest) -eq $newHash -and (Test-Path -LiteralPath $next)) 'the flaky recheck changed the release'
+        }
+        Remove-Item -LiteralPath (Join-Path $tests 'flaky-tests.txt')
         Write-Utf8 $runner 'param($SourceFile, $WindhawkDirectory); [IO.File]::AppendAllText($SourceFile, "changed during testing")'
         Reject { & $build -WindhawkDirectory $fakeWindhawk } 'source changed during testing was published'
         Assert ((Get-SourceHash $export) -eq $newHash) 'source-change guard published the Windhawk export'
-        Assert ((Get-SourceHash $minified) -eq $minifiedHash) 'source-change guard published the minified export'
         foreach ($name in $archiveHashes.Keys) {
             Assert ((Get-SourceHash (Join-Path $archive $name)) -eq $archiveHashes[$name]) 'source-change guard changed or pruned an archive'
         }
-        Write-Utf8 $runner 'param($SourceFile, $WindhawkDirectory, $MinifiedSourceFile); [IO.File]::AppendAllText($MinifiedSourceFile, "changed during testing")'
-        Reject { & $build -WindhawkDirectory $fakeWindhawk } 'minified source changed during testing was published'
-        Assert ((Get-SourceHash $latest) -eq $newHash) 'minified-change guard published latest'
-        Assert ((Get-SourceHash $export) -eq $newHash) 'minified-change guard published the Windhawk export'
-        Assert ((Get-SourceHash $minified) -eq $minifiedHash) 'minified-change guard published the minified export'
-        foreach ($name in $archiveHashes.Keys) {
-            Assert ((Get-SourceHash (Join-Path $archive $name)) -eq $archiveHashes[$name]) 'minified-change guard changed or pruned an archive'
-        }
         Write-Utf8 $runner @'
-param($SourceFile, $WindhawkDirectory, $MinifiedSourceFile, $Jobs, $OutputDirectory, [switch]$Diagnostic)
-if (!$Diagnostic -or $Jobs -ne 2 -or !(Test-Path -LiteralPath $MinifiedSourceFile)) {
+param($SourceFile, $WindhawkDirectory, $Jobs, $OutputDirectory, [switch]$Diagnostic)
+if (!$Diagnostic -or $Jobs -ne 2) {
     throw 'Diagnostic publication did not run the full release gate with the requested parallelism'
 }
 Add-Content -LiteralPath (Join-Path $OutputDirectory 'gate-calls.txt') -Value 'test'
@@ -175,11 +173,6 @@ Add-Content -LiteralPath (Join-Path $OutputDirectory 'gate-calls.txt') -Value 't
         Assert ((Get-SourceHash $latest) -eq
             (Get-SourceHash (Join-Path $archive '0.9.11.cpp'))) 'final published/archive copies differ'
         Assert ((Get-SourceHash $export) -eq (Get-SourceHash $latest)) 'final Windhawk export differs from latest'
-        Assert ([IO.File]::ReadAllText($minified) -ceq (ConvertTo-MinifiedMod $latest)) 'final minified export differs from latest'
-        Assert ((Get-Item -LiteralPath $minified).IsReadOnly) 'final minified export is writable'
-        # Downstream edits are discarded, never selected as version-starter input.
-        (Get-Item -LiteralPath $minified).IsReadOnly = $false
-        Write-Utf8 $minified '// @version 99.0.0'
         $retained = @(Get-VersionSources $archive)
         $expectedNames = @(7..18 | ForEach-Object { "0.8.$_.cpp" }) + @('0.9.9.cpp', '0.9.10.cpp', '0.9.11.cpp')
         Assert (($retained.Name -join ',') -eq ($expectedNames -join ',')) 'retention did not keep the 15 numerically newest versions'
@@ -194,8 +187,6 @@ Add-Content -LiteralPath (Join-Path $OutputDirectory 'gate-calls.txt') -Value 't
         Copy-Item -LiteralPath (Join-Path $archive '0.9.11.cpp') -Destination $next
         Write-Utf8 $runner 'param($SourceFile, $WindhawkDirectory, [switch]$Diagnostic); if ($Diagnostic) { throw "Build should use the fail-fast gate" }'
         & $build -SourceFile '0.9.11.cpp' -WindhawkDirectory $fakeWindhawk
-        Assert ([IO.File]::ReadAllText($minified) -ceq (ConvertTo-MinifiedMod $latest)) 'rebuild incorporated downstream edits'
-        Assert ((Get-Item -LiteralPath $minified).IsReadOnly) 'rebuild did not restore read-only attribute'
         Assert ((@(Get-VersionSources $archive).Name -join ',') -eq ($retained.Name -join ',')) 'retention is not idempotent at 15 versions'
         Assert ((Split-Path -Leaf (New-ModVersion $fixture)) -eq '0.9.12.cpp') 'version creation failed after pruning'
     } finally { Set-Location -LiteralPath $outside.Path }
@@ -205,7 +196,7 @@ Add-Content -LiteralPath (Join-Path $OutputDirectory 'gate-calls.txt') -Value 't
         Assert ((Resolve-WindhawkDirectory) -eq $fakeWindhawk) 'WINDHAWK_HOME was not used'
         Reject { Resolve-WindhawkDirectory (Join-Path $fixture 'missing installation') } 'bad explicit toolchain silently fell back'
     } finally { $env:WINDHAWK_HOME = $previousWindhawk }
-    Write-Output 'PASS: README sync, version preservation, 15-version retention, archive conflicts, failed-test guard, source-change guard, portable paths, read-only minification and release publication'
+    Write-Output 'PASS: README sync, version preservation, 15-version retention, archive conflicts, failed-test guard, source-change guard, known-flaky recheck, portable paths and release publication'
 } finally {
     # Recursive cleanup is restricted to this uniquely named private fixture.
     $resolved = [IO.Path]::GetFullPath($fixture)

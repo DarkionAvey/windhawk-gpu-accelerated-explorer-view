@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.24
+// @version         1.1.25
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -1886,6 +1886,9 @@ struct CapturedGroupHeader {
     float oldTop = 0.f; // Window coordinates at capture time.
     bool collapsed = false;
     float oldHeight = -1.f, oldOpacity = 1.f;
+    // Shown at capture time. Headings outside the view are captured too, so a
+    // heading moving into or out of view slides from or to where it really is.
+    bool visible = true;
 };
 struct SelectionShape {
     D2D1_RECT_F bounds{};
@@ -4637,6 +4640,7 @@ struct ViewState : FolderModel {
     // names proceed in enumeration order; a later successful read re-sorts.
     unsigned long long sortReadUnavailableToken = 0;
     std::optional<SortSpec> instantInteractionSort; // One header intent, including replacement refreshes.
+    std::optional<SortSpec> instantTreeSort; // That intent, kept for the expanded folders' re-sorts.
     // When navigating from a descendant to an ancestor, reveal the immediate
     // child on the return path. This selection stays stable while a cached
     // folder is revalidated by the worker.
@@ -4663,11 +4667,17 @@ struct ViewState : FolderModel {
         // children were replaced by a listing since the rows were last built: its
         // facts are newer than the presented rows' (HarvestInlineTreeRows).
         bool listingFresh = false;
+        unsigned long long instantRequest = 0; // A header sort's request: applied without motion.
     };
     std::vector<InlineTreeNode> inlineTree; // Belongs to inlineTreeFolder only.
     // The folder expanded last: with nothing selected, a re-sort reveals it
     // and the first arrow starts there. Valid while its node exists.
     std::wstring inlineTreeLastExpanded;
+    // Selected items hidden by collapsing their folder, by path, and the
+    // visible selection they were hidden under: re-expanding the folder
+    // selects them again while that selection is unchanged.
+    std::vector<std::wstring> inlineHiddenSelection;
+    std::vector<std::wstring> inlineHiddenSelectionUnder;
     // A re-sort reveals its target again once the expanded folders arrive in
     // the new order, unless the view was scrolled since (scroll recorded).
     bool inlineTreeSortRevealPending = false;
@@ -6436,13 +6446,16 @@ std::vector<CapturedGroupHeader> CaptureVisibleGroupHeaders(const ViewState& sta
     const int first = GroupAtDocument(state, from);
     const int pinned = GroupAtDocument(state, state.scrollNow);
     const float progress = sampledProgress >= 0.f ? sampledProgress : CurrentRowProgress(state);
-    for (size_t i = static_cast<size_t>(std::max(0, first));
-         i < state.sections.size(); ++i) {
+    // Every heading, the ones outside the view marked: a layout change can
+    // bring one into view or push a shown one out, and it then moves from or
+    // to its real position like the rows around it (StartGroupingTransition).
+    headers.reserve(state.sections.size());
+    for (size_t i = 0; i < state.sections.size(); ++i) {
         const auto& section = state.sections[i];
-        if (section.documentTop > to) break;
-        if (section.documentTop + GroupHeadingHeight(state) < from && static_cast<int>(i) != pinned) continue;
+        const bool visible = static_cast<int>(i) >= first && section.documentTop <= to &&
+            (section.documentTop + GroupHeadingHeight(state) >= from || static_cast<int>(i) == pinned);
         const auto visual=LayoutGroupHeader(state,i,progress,false);
-        headers.push_back({section.key,section.title,visual.top,section.collapsed,visual.height,visual.opacity});
+        headers.push_back({section.key,section.title,visual.top,section.collapsed,visual.height,visual.opacity,visible});
     }
     return headers;
 }
@@ -14439,7 +14452,7 @@ void RevalidateActiveSort(ViewState& state, const std::vector<std::wstring>* ite
 // Expanded folders are listed again too, on the tab's tree lane: each listing
 // rebuilds the rows with the usual insert/remove motion, so an unchanged tree
 // shows nothing, and a folder already shown never brings back its spinner.
-void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node);
+void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node, bool reorder = false);
 // expandedFolders: also list every expanded folder again (F5, returning to
 // the tab). Explorer's own enumeration events describe its folder only, so
 // they leave expanded folders to their own change notifications.
@@ -14909,7 +14922,7 @@ bool ReadShellSort(ViewState& state, SortSpec& out) {
 }
 
 void InitializeFolderSort(ViewState& state, const std::wstring& path, bool provisional = false) {
-    state.instantInteractionSort.reset();
+    state.instantInteractionSort.reset(); state.instantTreeSort.reset();
     state.sort = DefaultSort();
     state.sortInitialized = state.trackNativeSort = state.nativeSortPending = false;
     SortSpec cached;
@@ -14984,7 +14997,9 @@ bool ReconcileShellGrouping(ViewState& state, bool force = false, bool queueIfCh
 void RefreshSortFromExplorer(ViewState& state, bool queueIfChanged, bool force = false,
                              bool acceptUntrackedSort = false) {
     if (!state.inScope || state.optimisticStartedAt) return;
-    if (acceptUntrackedSort) state.instantInteractionSort.reset(); // Explicit native/menu command.
+    if (acceptUntrackedSort) { // Explicit native/menu command.
+        state.instantInteractionSort.reset(); state.instantTreeSort.reset();
+    }
     const bool groupingChanged=ReconcileShellGrouping(state, force, false);
     bool sortChanged=false;
     SortSpec updated;
@@ -14999,6 +15014,9 @@ void RefreshSortFromExplorer(ViewState& state, bool queueIfChanged, bool force =
             (state.sortInitialized && !SameSort(updated,state.sort));
         if (state.instantInteractionSort && !SameSort(*state.instantInteractionSort,updated))
             state.instantInteractionSort.reset();
+        // A sort that did not come from the header (menu, toolbar, keyboard)
+        // ends the header's instant re-sort of expanded folders.
+        if (sortChanged && !state.instantInteractionSort) state.instantTreeSort.reset();
         state.sort = std::move(updated);
         state.sortInitialized = true;
         if (SameSort(state.displayedSort,state.sort)) state.displayedSort.userChosen=state.sort.userChosen;
@@ -15396,7 +15414,7 @@ void RememberInlineTreeExpansion(ViewState& state) {
         saved.push_back(std::move(kept));
     }
 }
-void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node);
+void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node, bool reorder);
 // Reopens what was expanded when this tab last left the presented folder,
 // with the listings it had then, and lists each folder again to refresh them.
 void RestoreInlineTreeExpansion(ViewState& state) {
@@ -15431,6 +15449,8 @@ void ClearInlineTreeNodes(ViewState& state) {
     state.inlineTree.clear();
     state.inlineTreeFolder.clear();
     state.inlineTreeLastExpanded.clear();
+    state.inlineHiddenSelection.clear();
+    state.inlineHiddenSelectionUnder.clear();
     state.inlineTreeSortRevealPending = false;
     state.inlineTreeChevrons.clear();
     state.inlineTreeSpinners.clear();
@@ -15492,11 +15512,21 @@ void InlineTreeBusyTick(ViewState& state) {
     if (shown || state.inlineTreeSpinners.size() != before) { RegisterViewAnimation(state); Redraw(state); }
     ScheduleInlineTreeBusy(state);
 }
-void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node) {
+void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node, bool reorder) {
+    // A change of order only (a re-sort) re-orders the rows already listed on
+    // the layout lane: no disk listing, the rows keep their Shell identities
+    // and details, and no provisional order is shown for rows already shown.
+    // A listing still on its way (a change was reported) lists again instead.
+    const bool sortOnly = reorder && node.loaded && node.received == node.request &&
+        node.error == ERROR_SUCCESS;
     CancelInlineTreeNode(node);
     node.cancelled = std::make_shared<std::atomic<bool>>(false);
     node.request = ++state.inlineTreeRequest;
     node.sort = state.sort;
+    // The open folder's rows took a header sort without motion: this folder's
+    // rows take the same order without motion too. Menu and toolbar sorts animate.
+    node.instantRequest = reorder && state.instantTreeSort && SameSort(*state.instantTreeSort, state.sort) ?
+        node.request : 0;
     if (!node.loaded && !node.requestedQpc.QuadPart) {
         // Only a first listing can show the busy indicator; a re-sort keeps
         // the current rows until the new order arrives.
@@ -15511,14 +15541,19 @@ void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node) {
     job.sort = state.sort;
     job.visibility = state.visibility;
     job.depth = node.depth;
+    if (sortOnly) {
+        job.entries = node.children;
+        job.listed = job.refine = true;
+    }
     {
         ExclusiveSrwLock lock(state.background->directoryLock);
-        state.background->treeJobs.push_back(std::move(job));
+        (sortOnly ? state.background->treeSortJobs : state.background->treeJobs).push_back(std::move(job));
     }
-    SetEvent(state.background->directory.wake);
+    SetEvent(sortOnly ? state.background->layout.wake : state.background->directory.wake);
 }
 // Keeps the tree only while it belongs to the presented folder and the view
-// can show it; a sort change lists every expanded folder again in the new order.
+// can show it; a sort change re-orders every expanded folder's rows in the
+// new order (RequestInlineTreeNode: without listing them again).
 bool PrepareInlineTreeForFolder(ViewState& state) {
     if (state.inlineTree.empty()) return false;
     if (!InlineTreeActive(state) || _wcsicmp(state.inlineTreeFolder.c_str(), state.folderPath.c_str()) != 0) {
@@ -15533,7 +15568,7 @@ bool PrepareInlineTreeForFolder(ViewState& state) {
                     static_cast<int>(node.sort.direction), static_cast<int>(state.sort.direction),
                     static_cast<int>(node.sort.placement), static_cast<int>(state.sort.placement),
                     node.sort.secondary.size(), state.sort.secondary.size());
-            RequestInlineTreeNode(state, node);
+            RequestInlineTreeNode(state, node, true);
         }
     return true;
 }
@@ -15703,6 +15738,7 @@ std::wstring InlineRowIdentity(const ViewState& state, std::wstring path) {
     return path;
 }
 void RevealAfterSort(ViewState& state, int firstSelected = -1);
+void MoveCaret(ViewState& state, int index, bool anchor, bool keyboardCue);
 void RegraftInlineTree(ViewState& state, bool present = true) {
     if (!state.loaded || state.namesPreview || state.presentationOnly) return;
     // An open rename field keeps its rows: the rebuild waits for the field to
@@ -15774,6 +15810,15 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size(); ++i)
         if (state.entries[i].treeDepth && state.selectedFlags[i])
             selectedChildren.push_back(InlineRowIdentity(state, state.entries[i].path));
+    // The visible selection before this rebuild, only while hidden selected
+    // items wait for their folder (compared with the one they were hidden under).
+    std::vector<std::wstring> oldSelection;
+    if (!state.inlineHiddenSelection.empty()) {
+        for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size(); ++i)
+            if (state.selectedFlags[i]) oldSelection.push_back(InlineRowIdentity(state, state.entries[i].path));
+        std::sort(oldSelection.begin(), oldSelection.end(),
+            [](const std::wstring& x, const std::wstring& y) { return _wcsicmp(x.c_str(), y.c_str()) < 0; });
+    }
     if (state.selected >= 0 && static_cast<size_t>(state.selected) < state.entries.size() &&
         state.entries[size_t(state.selected)].treeDepth)
         focusedChild = InlineRowIdentity(state, state.entries[size_t(state.selected)].path);
@@ -15852,6 +15897,31 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
         if (selectedRoots[i]) state.selectedFlags[size_t(rootMap[i])] = 1;
     for (const auto& path : selectedChildren)
         if (const int row = childRow(path); row >= 0) state.selectedFlags[size_t(row)] = 1;
+    // Selected items hidden by a collapse are remembered; re-expanding their
+    // folder selects them again while the selection is still the one the
+    // collapse left (any other selection since forgets them).
+    {
+        const auto sameSet = [](const std::vector<std::wstring>& a, const std::vector<std::wstring>& b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+                [](const std::wstring& x, const std::wstring& y) { return _wcsicmp(x.c_str(), y.c_str()) == 0; });
+        };
+        auto& hidden = state.inlineHiddenSelection;
+        if (!hidden.empty() && !sameSet(oldSelection, state.inlineHiddenSelectionUnder)) hidden.clear();
+        std::erase_if(hidden, [&](const std::wstring& path) {
+            const int row = childRow(path);
+            if (row >= 0) state.selectedFlags[size_t(row)] = 1;
+            return row >= 0;
+        });
+        for (const auto& path : selectedChildren)
+            if (childRow(path) < 0 && !FindInlineTreeNode(state, InlineTreeParent(path))) hidden.push_back(path);
+        state.inlineHiddenSelectionUnder.clear();
+        if (!hidden.empty()) {
+            for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size(); ++i)
+                if (state.selectedFlags[i]) state.inlineHiddenSelectionUnder.push_back(state.entries[i].path);
+            std::sort(state.inlineHiddenSelectionUnder.begin(), state.inlineHiddenSelectionUnder.end(),
+                [](const std::wstring& x, const std::wstring& y) { return _wcsicmp(x.c_str(), y.c_str()) < 0; });
+        }
+    }
     state.selected = selectedRoot >= 0 ? rootMap[size_t(selectedRoot)] :
         !focusedChild.empty() ? childRow(focusedChild) : -1;
     const int anchorChildRow = anchorChild.empty() ? -1 : childRow(anchorChild);
@@ -15945,7 +16015,9 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
         // Sparse motion keeps every mover drawn until it leaves the viewport.
         StartGroupingTransition(state, std::move(captures), std::move(headers), oldRowPx, false, true);
     }
-    if (collapsedOwner >= 0) Select(state, collapsedOwner, false);
+    // The collapsed folder becomes the current item and Shift anchor; its
+    // hidden items leave the selection (remembered above), as in Dolphin.
+    if (collapsedOwner >= 0) MoveCaret(state, collapsedOwner, true, false);
     QueueVisibleDetails(state);
     RequestVisibleIcons(state);
     Redraw(state);
@@ -16015,16 +16087,27 @@ int InlineTreeLastExpandedRow(const ViewState& state) {
             return DisplayedRow(state, static_cast<int>(i)) ? static_cast<int>(i) : -1;
     return -1;
 }
-// Re-sort policy: the focused selection (centred), else the folder expanded
-// last (at the top, its items below it), else the first row. Expanded
-// folders are listed again in the new order after the open folder; until
-// they all are, each arrival reveals the target again, unless the view was
-// scrolled in between (RegraftInlineTree checks the recorded scroll).
+// Re-sort policy: the current item (caret) is where the user worked last; a
+// press on an expand arrow moves it there without selecting (as in Dolphin).
+// An unselected expanded folder goes to the top with its items below it; any
+// other caret is centred. Without a caret: the selection (centred), else the
+// folder expanded last (top), else the first row. Expanded folders are listed
+// again in the new order after the open folder; until they all are, each
+// arrival reveals the target again, unless the view was scrolled in between
+// (RegraftInlineTree checks the recorded scroll).
 void RevealAfterSort(ViewState& state, int firstSelected) {
-    int focus = state.selected >= 0 ? state.selected : firstSelected;
-    for (size_t i = 0; focus < 0 && i < state.selectedFlags.size() && i < size_t(std::max(0, state.total)); ++i)
-        if (state.selectedFlags[i]) focus = static_cast<int>(i);
-    if (focus >= 0 && focus < state.total) CenterRow(state, focus);
+    const auto valid = [&](int row) { return row >= 0 && row < state.total && static_cast<size_t>(row) < state.entries.size(); };
+    const int caret = valid(state.selected) ? state.selected : -1;
+    int selection = valid(firstSelected) ? firstSelected : -1;
+    for (size_t i = 0; selection < 0 && i < state.selectedFlags.size() && i < size_t(std::max(0, state.total)); ++i)
+        if (state.selectedFlags[i]) selection = static_cast<int>(i);
+    const auto openFolder = [&](int row) {
+        return InlineTreeActive(state) && !state.selectedFlags[size_t(row)] &&
+            FindInlineTreeNode(state, state.entries[size_t(row)].path) != nullptr;
+    };
+    if (caret >= 0 && openFolder(caret)) SetScrollImmediate(state, DocumentRowTop(state, caret));
+    else if (caret >= 0) CenterRow(state, caret);
+    else if (selection >= 0) CenterRow(state, selection);
     else if (const int folder = InlineTreeLastExpandedRow(state); folder >= 0)
         SetScrollImmediate(state, DocumentRowTop(state, folder));
     else SetScrollImmediate(state, 0.f);
@@ -16177,10 +16260,11 @@ void ReceiveInlineTreeResults(ViewState& state) {
         results.swap(state.background->treeResults);
         state.background->treeNotificationQueued = false;
     }
-    bool changed = false;
+    bool changed = false, animate = false;
     for (auto& result : results) {
         auto* node = FindInlineTreeNode(state, result.path);
         if (!node || node->request != result.request) { RetireCachedEntries(state, result.entries); continue; }
+        if (node->instantRequest != result.request) animate = true;
         if (result.error != ERROR_SUCCESS && g_perf.load(std::memory_order_relaxed))
             Wh_Log(L"[GPU tree] listing failed (%lu): %s", result.error, result.path.c_str());
         node->error = result.error;
@@ -16197,8 +16281,8 @@ void ReceiveInlineTreeResults(ViewState& state) {
     SyncInlineTreeSpinners(state);
     ScheduleInlineTreeBusy(state);
     // Also a rebuild held back while a rename field was open (now closed).
-    if (state.inlineTreeRegraftDeferred && !state.rename.editor) changed = true;
-    if (changed) RegraftInlineTree(state);
+    if (state.inlineTreeRegraftDeferred && !state.rename.editor) changed = animate = true;
+    if (changed) RegraftInlineTree(state, animate);
     // A held rebuild reveals once it runs (the rows are not there yet).
     if (changed && !state.inlineTreeRegraftDeferred) RevealInlineTreeReturn(state);
     // An item created inside an expanded folder: its row is now listed.
@@ -16224,6 +16308,7 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     const bool instantInteraction=state.instantInteractionSort && SameSort(*state.instantInteractionSort,state.sort);
     if (instantInteraction) {
         StopRowTransition(state);
+        state.instantTreeSort = state.instantInteractionSort;
         if (complete && error==ERROR_SUCCESS) state.instantInteractionSort.reset();
     }
     if (complete) TraceSelectionIdentity(state, L"names.before");
@@ -16377,9 +16462,10 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     const bool sortChanged = complete && state.loaded &&
                              !SameSort(oldDisplayedSort, state.sort);
     std::unordered_set<std::wstring> selectedPaths;
+    // The current item, selected or not (Ctrl+arrows, an expand-arrow press),
+    // follows its item through a re-list or re-sort.
     if (state.selected >= 0 && state.selected < state.total &&
-        static_cast<size_t>(state.selected) < state.selectedFlags.size() &&
-        state.selectedFlags[static_cast<size_t>(state.selected)])
+        static_cast<size_t>(state.selected) < state.entries.size())
         focused = state.entries[static_cast<size_t>(state.selected)].path;
     for (size_t i = 0; i < state.selectedFlags.size() && i < state.entries.size(); ++i)
         if (state.selectedFlags[i]) selectedPaths.insert(state.entries[i].path);
@@ -17850,6 +17936,12 @@ void StartGroupingTransition(ViewState& state,
     // bounded by the viewport and never probe Shell/metadata providers.
     state.rowMotionFirst = 0;
     state.groupHeaderMotion.clear();
+    // Old headings by identity (key and title).
+    std::unordered_map<std::wstring, size_t> oldByIdentity;
+    oldByIdentity.reserve(oldHeaders.size());
+    for (size_t i = 0; i < oldHeaders.size(); ++i)
+        oldByIdentity.emplace(oldHeaders[i].key + L'\n' + oldHeaders[i].title, i);
+    std::vector<bool> oldMoves(oldHeaders.size(), false);
     if (!state.sections.empty()) {
         const float pad = kRowTransitionOverscan * row;
         RECT rc{}; ViewClientRect(state, &rc);
@@ -17858,17 +17950,20 @@ void StartGroupingTransition(ViewState& state,
             std::max(0.f, rc.bottom - state.headerPx) + pad;
         const int first = GroupAtDocument(state, from);
         const int pinned = GroupAtDocument(state, state.scrollNow);
-        for (size_t i = static_cast<size_t>(std::max(0, first));
-             i < state.sections.size(); ++i) {
+        for (size_t i = 0; i < state.sections.size(); ++i) {
             const auto& section = state.sections[i];
-            if (section.documentTop > to) break;
-            if (section.documentTop + GroupHeadingHeight(state) < from && static_cast<int>(i) != pinned) continue;
+            const bool shown = static_cast<int>(i) >= first && section.documentTop <= to &&
+                (section.documentTop + GroupHeadingHeight(state) >= from || static_cast<int>(i) == pinned);
+            const auto found = oldByIdentity.find(section.key + L'\n' + section.title);
+            const auto* old = found == oldByIdentity.end() ? nullptr : &oldHeaders[found->second];
+            // Shown now, or shown before and pushed out of view: either way it
+            // moves between where it was and where it is, as rows do. A
+            // heading neither shown before nor now does not move.
+            if (!shown && !(old && old->visible)) continue;
             GroupHeaderMotion motion;
             motion.sectionIndex = static_cast<int>(i);
-            const auto old = std::find_if(oldHeaders.begin(), oldHeaders.end(),
-                [&](const CapturedGroupHeader& g) { return g.key == section.key &&
-                    g.title == section.title; });
-            if (old != oldHeaders.end()) {
+            if (old) {
+                oldMoves[found->second] = true;
                 motion.oldTop = old->oldTop;
                 if (reflow) {
                     motion.oldHeight = old->oldHeight;
@@ -17881,18 +17976,11 @@ void StartGroupingTransition(ViewState& state,
             state.groupHeaderMotion.push_back(motion);
         }
     }
-    // Old headings absent from the new grouping shrink/fade away. The ghosts
-    // have no hit targets and are limited to the old visible viewport.
+    // Shown headings absent from the new grouping shrink/fade away. The
+    // ghosts have no hit targets and are limited to the old visible viewport.
     state.disappearingHeaders.clear();
-    for (auto& old : oldHeaders) {
-        const bool remains = std::any_of(state.groupHeaderMotion.begin(),
-            state.groupHeaderMotion.end(), [&](const GroupHeaderMotion& motion) {
-                const auto& section = state.sections[
-                    static_cast<size_t>(motion.sectionIndex)];
-                return section.key == old.key && section.title == old.title;
-            });
-        if (!remains) state.disappearingHeaders.push_back(std::move(old));
-    }
+    for (size_t i = 0; i < oldHeaders.size(); ++i)
+        if (!oldMoves[i] && oldHeaders[i].visible) state.disappearingHeaders.push_back(std::move(oldHeaders[i]));
     state.disappearingRows.clear();
     for (auto& old : captures)
         if (old.newIndex < 0) state.disappearingRows.push_back(std::move(old));
@@ -23936,10 +24024,25 @@ struct HoverVisual {
     float height = 1.f; // Document rows, including the shorter grid section headings.
 };
 
+// A group heading is laid out as a top-level list row whose icon is its
+// title: the row's leading gap and checkbox space, its chevron in the column
+// of the folders' chevrons, and the row's chevron-to-icon spacing before the
+// title. Headings and rows therefore move together with zoom, DPI, checkboxes
+// and the Name column, in every view.
+struct GroupHeadingLeading { float chevronCenter = 0.f, titleLeft = 0.f; };
+GroupHeadingLeading LayoutGroupHeadingLeading(const ViewState& state) {
+    const bool list = !state.gridView;
+    const float start = list && ColumnsPresented(state) ? NameColumnStart(state) : ListStartX(state);
+    const float slot = start + ListLeadingGap(state) + (list ? ListCheckboxSpace(state) : 0.f);
+    const auto chevron = DisclosureChevron(state, state.fontPx);
+    GroupHeadingLeading leading;
+    leading.chevronCenter = slot + chevron.thickness * .5f + chevron.unit;
+    leading.titleLeft = slot + InlineTreeChevronBox(state) + IconPixelSize(state, true) * .42f;
+    return leading;
+}
 D2D1_RECT_F GroupHeadingTextRect(ViewState& state, float top, float height, float listEnd) {
-    const int dpi = ViewDpi(state);
-    return D2D1::RectF(ListStartX(state) + Scale96(14, dpi) + Scale96(18, dpi),
-        top, listEnd - Scale96(8, dpi), top + height);
+    return D2D1::RectF(LayoutGroupHeadingLeading(state).titleLeft, top,
+        listEnd - Scale96(8, ViewDpi(state)), top + height);
 }
 
 const SectionBadge* GroupSectionBadge(const ViewState& state, const ViewState::GroupSection& section);
@@ -24507,11 +24610,11 @@ void PaintGroupHeading(ViewState& state, const std::wstring& title,
     if (height <= .01f || opacity <= .01f) return;
     const int dpi = ViewDpi(state);
     // The shared disclosure chevron: as tall as the heading text's capitals,
-    // one cap height before the title, like the inline-folder chevrons.
+    // centred in the rows' chevron column (LayoutGroupHeadingLeading).
     const auto chevron = DisclosureChevron(state,
         ThemedHeadingFontSize(GroupHeadingTheme(state),dpi,state.gridView,state.rowPx,state.fontPx).value_or(state.fontPx));
     const float centerXLogical = std::max(ListStartX(state) + chevron.unit,
-        GroupHeadingTextRect(state,top,height,listEnd).left - chevron.gap - chevron.unit * .5f);
+        LayoutGroupHeadingLeading(state).chevronCenter);
     const float centerX = state.rtlLayout ? windowWidth - centerXLogical : centerXLogical;
     const float arrowDirection = state.rtlLayout ? -1.f : 1.f;
     const float centerY = top + height * .5f;
@@ -26864,7 +26967,7 @@ void Paint(ViewState& state) {
         if(!state.zebraSnapshotInitialized || state.zebraSnapshotToken!=state.token || state.startupAnimationsSuppressed ||
             state.zebraSnapshotScroll!=state.scrollNow || state.zebraSnapshotRow!=row ||
             state.zebraSnapshotGrouped!=(!state.sections.empty()) || state.zebraSnapshotEmpty!=emptyRows ||
-            state.groupAnimating || state.zoomAnimating) {
+            state.groupAnimating || state.zoomAnimating || state.rowTransitionActive) {
             state.zebraBands=state.zebraTargetBands=next; state.zebraFromBands.clear();
             state.zebraExtentAnimating=false; state.zebraSnapshotToken=state.token; state.zebraSnapshotInitialized=true;
         } else if(!same(next,state.zebraTargetBands)) {
@@ -26896,6 +26999,44 @@ void Paint(ViewState& state) {
         if(state.zebraExtentAnimating) for(const auto& band:state.zebraFromBands)
             if(findBand(next,band)==next.end() && band.bottom>band.top)
                 zebraPresented.push_back({band.section,band.slot,band.top,band.bottom+(band.top-band.bottom)*progress});
+        // While rows move (expand, collapse, insert, delete, regroup), a
+        // stripe belongs to its row: it is drawn at the row's presented top
+        // with a full row's height and shifts with it, never stretching. Parity
+        // comes from the row's final slot, as the settled stripes do.
+        const bool rowStripes=state.rowTransitionActive && !compositionFrame.Rows();
+        if(rowStripes) {
+            zebraPresented.clear();
+            const int perRow=std::max(1,state.itemsPerRow);
+            const auto sectionOf=[&](int index) -> const ViewState::GroupSection* {
+                const auto it=std::upper_bound(state.sections.begin(),state.sections.end(),index,
+                    [](int i,const ViewState::GroupSection& s) {return i<s.first;});
+                return it==state.sections.begin() ? nullptr : &*std::prev(it);
+            };
+            const auto documentTop=[&](int index) {return LayoutRowVisual(state,index,layoutProgress).top-header+state.scrollNow;};
+            int lastRow=-1;
+            for(const int index:visibleItems) {
+                if(index<0 || index>=state.total || index==lastRow) continue;
+                const auto* section=state.sections.empty() ? nullptr : sectionOf(index);
+                if(!state.sections.empty() && (!section || section->fraction<=0.f || index>=section->end)) continue;
+                const int start=section ? section->first : 0;
+                if((index-start)%perRow) continue; // One stripe per visual row.
+                const int slot=(index-start)/perRow;
+                if(section ? (slot&1) : !(slot&1)) continue;
+                const float top=documentTop(index);
+                zebraPresented.push_back({section ? section->key : std::wstring(),slot,top,top+row});
+                lastRow=index;
+            }
+            // Stripes past the last row (empty rows) shift with that row.
+            for(const auto& band:next) {
+                const ViewState::GroupSection* section=nullptr;
+                if(!state.sections.empty()) for(const auto& s:state.sections) if(s.key==band.section) {section=&s; break;}
+                const int start=section ? section->first : 0, end=section ? section->end : state.total;
+                if(start+band.slot*perRow<end || end<=start) continue;
+                const int last=end-1;
+                const float shift=documentTop(last)-DocumentRowTop(state,last);
+                zebraPresented.push_back({band.section,band.slot,band.top+shift,band.bottom+shift});
+            }
+        }
         // Heading clips include sticky and outgoing headings. Old bands can
         // shift and close gaps, but never fill a collapsed section's space.
         auto& blank=state.zebraBlankScratch; blank.clear();
@@ -26903,6 +27044,7 @@ void Paint(ViewState& state) {
         for(size_t i=size_t(std::max(0,first));i<state.sections.size();++i) {
             const auto& section=state.sections[i];
             if(section.documentTop>high) break;
+            if(rowStripes) break; // Moving headings are clipped below from their presented places.
             if(section.fraction>0.f) bodies.push_back({&section.key,
                 section.documentTop+heading, i+1<state.sections.size()?state.sections[i+1].documentTop:high});
             blank.emplace_back(section.documentTop,section.documentTop+heading);
@@ -26910,6 +27052,13 @@ void Paint(ViewState& state) {
             const auto visual=LayoutGroupHeader(state,i,headerProgress);
             const float top=visual.top-header+state.scrollNow;
             blank.emplace_back(top,top+visual.height);
+        }
+        if(rowStripes) for(size_t i=0;i<state.sections.size();++i) {
+            // Every heading where it is drawn this frame, including those
+            // sliding in or out across the viewport edge.
+            const auto visual=LayoutGroupHeader(state,i,headerProgress);
+            const float top=visual.top-header+state.scrollNow;
+            if(top+visual.height>=low && top<=high) blank.emplace_back(top,top+visual.height);
         }
         if(state.groupingLayoutTransition) for(const auto& old:state.disappearingHeaders) {
             const float top=old.oldTop-RowTransitionScrollDelta(state)+state.scrollNow-header;
@@ -26919,7 +27068,7 @@ void Paint(ViewState& state) {
         auto& fills=state.zebraFillScratch; fills.clear();
         for(const auto& band:zebraPresented) {
             float top=std::max(band.top,low), bottom=std::min(band.bottom,high);
-            if(!state.sections.empty()) {
+            if(!state.sections.empty() && !rowStripes) {
                 const auto body=std::find_if(bodies.begin(),bodies.end(),
                     [&](const auto& candidate) {return *candidate.key==band.section;});
                 if(body==bodies.end()) continue;
@@ -27450,6 +27599,16 @@ void Paint(ViewState& state) {
             if (visual.top+visual.height>header && visual.top<contentBottom)
                 headings.push_back({&section.title,section.collapsed,visual,int(i),&section});
         }
+        // Headings moving between this band and outside it (pushed out of
+        // view, or arriving from outside it) are drawn along their path.
+        if (state.rowTransitionActive && state.groupingLayoutTransition)
+            for (const auto& motion:state.groupHeaderMotion) {
+                const size_t i=size_t(motion.sectionIndex);
+                if (i>=state.sections.size() || (int(i)>=first && state.sections[i].documentTop<=to)) continue;
+                const auto visual=LayoutGroupHeader(state,i,headerProgress);
+                if (visual.top+visual.height>header && visual.top<contentBottom)
+                    headings.push_back({&state.sections[i].title,state.sections[i].collapsed,visual,int(i),&state.sections[i]});
+            }
     }
     if(compositionFrame.Rows()) {
         headings.clear();
@@ -29591,6 +29750,23 @@ void SyncNativeKeyboardCaret(ViewState& state) {
     }
 }
 
+// The current item (caret) moves without changing the selection, as in
+// Dolphin: Ctrl+arrows, and a press on an expand arrow or branch line, which
+// also starts the Shift range there (anchor). The keyboard focus cue shows
+// only for keyboard moves. Every caret consumer (arrows, Shift ranges,
+// type-to-select, the re-sort reveal) then starts from it.
+void MoveCaret(ViewState& state, int index, bool anchor, bool keyboardCue) {
+    if (!DisplayedRow(state, index)) return;
+    state.keyboardSectionKey.reset();
+    state.selected = index;
+    if (anchor) state.anchor = index;
+    state.keyboardCaretVisible = keyboardCue;
+    state.restoredKeyboardRow = state.vacantKeyboardRow = -1;
+    ClearPostDeletionCaret(state);
+    SyncNativeKeyboardCaret(state);
+    Redraw(state);
+}
+
 // One key classification is shared by the Shell-focus dispatcher and GPU
 // handler. Adding a navigation key must not require updating two independent
 // lists (or else it could be handled only when the overlay has focus).
@@ -29852,11 +30028,8 @@ void NavigateKeyboardSelection(ViewState& state, UINT key,
     } else {
         // Ctrl+navigation moves only the focused row. The selection remains
         // unchanged (including disjoint selections); Ctrl+Space toggles it.
-        state.selected = target;
-        state.keyboardCaretVisible = true;
-        ClearPostDeletionCaret(state);
+        MoveCaret(state, target, false, true);
         EnsureVisible(state, target);
-        SyncNativeKeyboardCaret(state);
     }
     Redraw(state);
 }
@@ -41591,6 +41764,9 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     // The arrow only expands or collapses; selection stays.
                     s->mousePressActive = false;
                     s->mousePressRow = -1;
+                    // The current item and Shift anchor move to the folder; the
+                    // selection stays (Dolphin).
+                    MoveCaret(*s, index, true, false);
                     ToggleInlineFolder(*s, index);
                     return 0;
                 }
@@ -41598,6 +41774,9 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     // A branch line collapses the folder it belongs to.
                     s->mousePressActive = false;
                     s->mousePressRow = -1;
+                    // The current item and Shift anchor move to the folder; the
+                    // selection stays (Dolphin).
+                    MoveCaret(*s, branch, true, false);
                     ToggleInlineFolder(*s, branch);
                     UpdateInlineTreeBranchHover(*s, POINT{x, y});
                     return 0;
@@ -42138,11 +42317,17 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             // A second press on the arrow is another toggle, never an Open.
             if (row >= 0 && InlineTreeExpanderHit(*s, row, POINT{x, y})) {
                 ResetMouseClickSequence(*s);
+                // The current item and Shift anchor move to the folder; the
+                // selection stays (Dolphin).
+                MoveCaret(*s, row, true, false);
                 ToggleInlineFolder(*s, row);
                 return 0;
             }
             if (const int branch = InlineTreeBranchAt(*s, POINT{x, y}); branch >= 0) {
                 ResetMouseClickSequence(*s);
+                // The current item and Shift anchor move to the folder; the
+                // selection stays (Dolphin).
+                MoveCaret(*s, branch, true, false);
                 ToggleInlineFolder(*s, branch);
                 UpdateInlineTreeBranchHover(*s, POINT{x, y});
                 return 0;

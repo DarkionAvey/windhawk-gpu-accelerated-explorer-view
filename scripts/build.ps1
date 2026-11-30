@@ -42,43 +42,44 @@ try {
     $readmeHash = (Get-SourceHash $readme)
     Write-Output "Building release $(Get-ModVersion $source) from $source"
     & (Join-Path $root 'tests\repository-regression.ps1')
-    $minified = Join-Path $root ('latest.minified.' + [guid]::NewGuid().ToString('N') + '.tmp')
-    [IO.File]::WriteAllText($minified, (ConvertTo-MinifiedMod $source), [Text.UTF8Encoding]::new($false))
     # A release always runs the complete C++ and DLL-unload suites. Focused test
     # arguments belong to run-regressions.ps1 and cannot accidentally publish.
-    try {
-        & (Join-Path $root 'tests\run-regressions.ps1') -SourceFile $source -WindhawkDirectory $WindhawkDirectory -MinifiedSourceFile $minified -Jobs $Jobs -KeepArtifacts:$KeepArtifacts -Coverage:$Coverage -LlvmToolsDirectory $LlvmToolsDirectory -OutputDirectory $resultDirectory -Diagnostic:$Diagnostic
-        $publish = $true
-        if ($ConfirmPublish) {
-            $choices = @(
-                [System.Management.Automation.Host.ChoiceDescription]::new('&Yes'),
-                [System.Management.Automation.Host.ChoiceDescription]::new('&No')
-            )
-            $publish = $Host.UI.PromptForChoice('All release checks passed', "Publish $(Get-ModVersion $source)?", $choices, 0) -eq 0
+    & (Join-Path $root 'tests\run-regressions.ps1') -SourceFile $source -WindhawkDirectory $WindhawkDirectory -Jobs $Jobs -KeepArtifacts:$KeepArtifacts -Coverage:$Coverage -LlvmToolsDirectory $LlvmToolsDirectory -OutputDirectory $resultDirectory -Diagnostic:$Diagnostic
+    $publish = $true
+    if ($ConfirmPublish) {
+        $choices = @(
+            [System.Management.Automation.Host.ChoiceDescription]::new('&Yes'),
+            [System.Management.Automation.Host.ChoiceDescription]::new('&No')
+        )
+        $publish = $Host.UI.PromptForChoice('All release checks passed', "Publish $(Get-ModVersion $source)?", $choices, 0) -eq 0
+    }
+    if ($publish) {
+        if ((Get-SourceHash $source) -ne $sourceHash -or
+            (Get-SourceHash $readme) -ne $readmeHash) {
+            throw 'Source or README changed since testing began; run the build again before publishing'
         }
-        if ($publish) {
-            if ((Get-SourceHash $source) -ne $sourceHash -or
-                (Get-SourceHash $readme) -ne $readmeHash) {
-                throw 'Source or README changed since testing began; run the build again before publishing'
-            }
-            Publish-ModRelease $root $source $minified
-            $published = $true
-        }
-    } finally {
-        Remove-Item -LiteralPath $minified -Force
+        Publish-ModRelease $root $source
+        $published = $true
     }
     if ($published) {
-        Write-Output "PASS: release finalized at $(Join-Path $root 'latest.cpp'), gpu-accelerated-explorer-view.wh.cpp and read-only gpu-accelerated-explorer-view.minified.wh.cpp; previous-versions retains only the 15 newest source versions."
+        Write-Output "PASS: release finalized at $(Join-Path $root 'latest.cpp') and gpu-accelerated-explorer-view.wh.cpp; previous-versions retains only the 15 newest source versions."
     } else {
         Write-Output "PASS: publication declined. Working source: $source"
     }
     [pscustomobject]@{Status='Pass'; Published=$published; Source=$source} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $resultDirectory 'build-report.json') -Encoding UTF8
 } catch {
-    $status = if ($_.Exception.Message -match '^PENDING:') { 'Pending' } else { 'Fail' }
-    [pscustomobject]@{Status=$status; Published=$published; Source=$source; Error=$_.Exception.Message} |
+    $failure = $_
+    $status = if ($failure.Exception.Message -match '^PENDING:') { 'Pending' } else { 'Fail' }
+    $flakyCheck = $null
+    if (!$published -and $source) {
+        try { $flakyCheck = Test-KnownFlakyOnPublished $root $source $failure.Exception.Message $WindhawkDirectory $resultDirectory }
+        catch { $flakyCheck = "Could not check the published version: $($_.Exception.Message)" }
+        if ($flakyCheck) { Write-Host $flakyCheck }
+    }
+    [pscustomobject]@{Status=$status; Published=$published; Source=$source; Error=$failure.Exception.Message; FlakyCheck=$flakyCheck} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $resultDirectory 'build-report.json') -Encoding UTF8
     $publication = if ($published) { 'release published; subsequent reporting/cleanup failed' } else { 'publication blocked' }
     Write-Host "BUILD $($status.ToUpperInvariant()): $publication. Results: $resultDirectory"
-    throw
+    throw $failure
 }
