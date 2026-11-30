@@ -1,5 +1,13 @@
  # Changelog
 
+## 1.1.24
+- **IMPROVED** A folder's icon now expands and collapses it too, with the mouse and pen as well as touch, so the small arrow is no longer the only target. With item checkboxes on, the checkbox still selects.
+
+- **FIXED** Expanded folders no longer take minutes to show their items when the list is sorted by type, size or another property; their items appear right away and settle into the sorted order moments later.
+- **FIXED** One slow expanded folder no longer holds up the others: the folder you opened last loads first, and closing a folder or moving away stops its work. Before, spinners could keep spinning for the rest of the session.
+- **FIXED** Sorting a list with expanded folders brings you back to the selected item once the folders are re-sorted, also when it is inside an expanded folder. With nothing selected, it shows the folder you expanded last, and the first arrow key starts there.
+- **FIXED** Items inside expanded folders show their latest size and dates when the folder is refreshed, instead of keeping the values from when it was first opened.
+
 ## 1.1.23
 - **ADDED** Right-clicking a folder now offers New, which creates the new folder or file inside that folder, also for folders inside expanded folders. The new item opens for renaming in place; a closed folder opens to show it.
 - **ADDED** Folders inside expanded folders can be renamed while they are open, and keep their contents shown under the new name.

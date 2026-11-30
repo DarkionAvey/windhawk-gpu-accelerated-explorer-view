@@ -442,7 +442,9 @@ static void TestInlineDirsLiveParityCheckboxes(const std::wstring& fixture) {
     const auto click=[&](const wchar_t* item) {
         const int row=live.Row(item);
         const auto visual=LayoutRowVisual(s,row,1.f);
-        const auto box=SelectionCheckboxHitRect(s,LayoutItem(s,visual),visual);
+        // The drawn box: the enlarged hit area reaches the icon, and a
+        // folder's toggle target owns the part between the box and its icon.
+        const auto box=LayoutItem(s,visual).checkbox;
         const POINT point{LONG((box.left+box.right)/2),LONG((box.top+box.bottom)/2)};
         Check(SelectionCheckboxAt(s,point)==row,"the item's checkbox is not where the item draws it");
         const LPARAM at=MAKELPARAM(point.x,point.y);

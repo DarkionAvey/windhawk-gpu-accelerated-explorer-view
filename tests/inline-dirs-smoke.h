@@ -30,6 +30,21 @@ inline std::wstring MakeTree(const std::wstring& fixture,const wchar_t* name) {
     return root;
 }
 
+// The mod's own completion state for expanded folders: no listing queued on
+// either lane (a running job is in no queue; received!=request covers it until
+// it publishes), no result waiting, every node listed in its final order, and
+// no re-sort reveal still waiting for the folders' new order.
+inline bool TreeSettled(ViewState& state) {
+    {
+        ExclusiveSrwLock lock(state.background->directoryLock);
+        if(!state.background->treeJobs.empty() || !state.background->treeSortJobs.empty() ||
+           !state.background->treeResults.empty()) return false;
+    }
+    for(const auto& node:state.inlineTree)
+        if(!node.loaded || node.received!=node.request || node.orderPending) return false;
+    return !state.inlineTreeSortRevealPending;
+}
+
 // A Details tab over a private folder: production listing through the tab's
 // own worker, as in item-drag-hit.
 struct Tab {
@@ -80,8 +95,7 @@ struct Tab {
                 pending=!state.background->treeResults.empty();
             }
             if(pending) { ReceiveInlineTreeResults(state); if(observe) observe(); }
-            for(const auto& node:state.inlineTree) if(!node.loaded) return false;
-            return true;
+            return TreeSettled(state);
         }),"inline folder listing did not arrive");
         StopRowTransition(state);
     }
@@ -478,8 +492,8 @@ static void TestDetailsMetadataMiddleEllipsis(const std::wstring& fixture) {
     std::cout<<"PASS: Details metadata is shortened in the middle only with middle ellipsis Always on\n";
 }
 
-// Touch: the folder icon toggles too (a finger is wider than the arrow); a
-// mouse keeps the icon for selection. Type-to-select finds shown children.
+// The folder icon toggles for every input (mouse and touch); the name
+// selects. Type-to-select finds shown children.
 static void TestInlineDirsTouchAndTypeSearch(const std::wstring& fixture) {
     using namespace InlineDirs;
     StyleFixture::Session style;
@@ -490,12 +504,12 @@ static void TestInlineDirsTouchAndTypeSearch(const std::wstring& fixture) {
     const int alpha=tab.Row(L"alpha");
     const auto item=tab.Item(alpha);
     const POINT icon{LONG((item.icon.left+item.icon.right)*.5f),LONG((item.icon.top+item.icon.bottom)*.5f)};
-    s.pointingDevice=PointingDevice::Mouse;
-    Check(!InlineTreeExpanderHit(s,alpha,icon),"a mouse click on the folder icon toggles the folder");
-    s.pointingDevice=PointingDevice::Touch;
-    Check(InlineTreeExpanderHit(s,alpha,icon),"a touch tap on the folder icon does not toggle the folder");
     const POINT name{LONG(item.text.left+4.f),icon.y};
-    Check(!InlineTreeExpanderHit(s,alpha,name),"a touch tap on the name toggles the folder");
+    for(auto device:{PointingDevice::Mouse,PointingDevice::Touch}) {
+        s.pointingDevice=device;
+        Check(InlineTreeExpanderHit(s,alpha,icon),"a press on the folder icon does not toggle the folder");
+        Check(!InlineTreeExpanderHit(s,alpha,name),"a press on the name toggles the folder");
+    }
     s.pointingDevice=PointingDevice::Mouse;
     tab.Toggle(L"alpha"); tab.Toggle(L"sub");
     Select(s,tab.Row(L"zeta.txt"),true);
@@ -503,5 +517,5 @@ static void TestInlineDirsTouchAndTypeSearch(const std::wstring& fixture) {
     s.typeSearch=L"dee";
     ApplyTypeSearch(s,L'e');
     Check(s.selected==tab.Row(L"deep.txt"),"type-to-select did not reach a shown child");
-    std::cout<<"PASS: touch taps on folder icons toggle (mouse clicks select); type-to-select finds shown children\n";
+    std::cout<<"PASS: presses on folder icons toggle for mouse and touch, names do not; type-to-select finds shown children\n";
 }

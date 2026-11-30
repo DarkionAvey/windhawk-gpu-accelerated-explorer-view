@@ -25,9 +25,12 @@ struct Live {
     }
     // The production overlay's own continuations reach OverlayProc, exactly
     // as they would on the overlay window; everything else is dispatched.
-    void Pump() {
+    // trees=false leaves expanded-folder results to the caller
+    // (ReceiveInlineTreeResults), which then observes each one in order.
+    void Pump(bool trees=true) {
         MSG message{};
         while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) {
+            if(!trees && message.hwnd==state.hwnd && message.message==kMsgInlineTreeReady) continue;
             const bool owned=message.hwnd==state.hwnd && (message.message==kMsgPreparedSelection ||
                 message.message==kMsgFlushDirectoryChanges || message.message==kMsgNativeCatalog ||
                 message.message==kMsgInlineTreeReady || message.message==kMsgAdoptNativeSelectAll ||
@@ -38,16 +41,10 @@ struct Live {
             else { TranslateMessage(&message); DispatchMessageW(&message); }
         }
     }
+    // The mod's own completion state: the open folder and every expanded
+    // folder listed in their final order (InlineDirs::TreeSettled).
     bool Idle() {
-        bool queued=false;
-        {
-            ExclusiveSrwLock lock(state.background->directoryLock);
-            queued=!state.background->treeJobs.empty() || !state.background->treeResults.empty();
-        }
-        if(queued) return false;
-        // A job the worker is running is in neither queue: wait for its listing.
-        for(const auto& node:state.inlineTree) if(!node.loaded || node.received!=node.request) return false;
-        return state.loaded && !state.directoryPending && !state.watchedChangePending;
+        return InlineDirs::TreeSettled(state) && state.loaded && !state.directoryPending && !state.watchedChangePending;
     }
     void Settle(const char* what) {
         Check(Eventually([&] { Pump(); ReceiveDirectoryResults(state); ReceiveInlineTreeResults(state); return Idle(); },30000),what);

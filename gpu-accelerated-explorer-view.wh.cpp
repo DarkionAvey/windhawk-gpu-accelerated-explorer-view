@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.23
+// @version         1.1.24
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -2224,7 +2224,11 @@ using EntryPathIndex = std::vector<std::pair<size_t, int>>;
 using EntryPathUpdates = std::map<size_t, std::set<int>>;
 size_t ContinueSelectionPathHash(size_t hash, std::wstring_view path) noexcept {
     for (wchar_t ch : path) {
-        hash ^= static_cast<size_t>(towlower(ch));
+        // ASCII folds inline (most path characters); only the rest asks the
+        // CRT. Every path hash goes through here, so they stay comparable.
+        const wchar_t lower = ch < 0x80 ? (ch >= L'A' && ch <= L'Z' ? wchar_t(ch + (L'a' - L'A')) : ch) :
+            static_cast<wchar_t>(towlower(ch));
+        hash ^= static_cast<size_t>(lower);
         hash *= static_cast<size_t>(16777619u);
     }
     return hash;
@@ -3044,12 +3048,20 @@ struct InlineTreeJob {
     SortSpec sort;
     ShellVisibilityPolicy visibility;
     unsigned short depth = 1;
+    // Set once the names lane listed it and its order needs providers
+    // (type, property or folder-size sorts): the layout lane sorts it, as
+    // it does for the tab's own folder.
+    bool listed = false;
+    bool refine = false; // Its rows already show; this only refines their order.
+    std::vector<Entry> entries;
+    DWORD error = ERROR_SUCCESS;
 };
 struct InlineTreeResult {
     std::wstring path;
     unsigned long long request = 0;
     std::vector<Entry> entries;
     DWORD error = ERROR_SUCCESS;
+    bool provisional = false; // Shown before its provider order; a final result follows.
 };
 
 struct PreparedNativeSelection {
@@ -3529,8 +3541,11 @@ struct TabBackground : std::enable_shared_from_this<TabBackground> {
     std::atomic<unsigned long long> itemTipListing{0};
     std::deque<DirectoryWatchJob> watchJobs;
     std::deque<DirectoryResult> directoryResults;
-    // Inline folder listings; directoryLock guards both queues.
+    // Inline folder listings; directoryLock guards these queues. The names
+    // lane lists (treeJobs); provider sorts go to the layout lane
+    // (treeSortJobs), so a slow provider never holds later listings.
     std::deque<InlineTreeJob> treeJobs;
+    std::deque<InlineTreeJob> treeSortJobs;
     std::deque<InlineTreeResult> treeResults;
     bool treeNotificationQueued = false;
     using RetiredPayload=std::variant<std::vector<Entry>, RowDetailsCache,
@@ -3901,9 +3916,14 @@ struct WorkerComApartment {
     }
 };
 
+// An inline folder listing sorted on this thread: its own cancellation (the
+// folder closed, re-sorted or left) also ends the shared sort's provider
+// work, which otherwise only observes the tab folder's generation.
+thread_local const std::atomic<bool>* t_treeListingCancelled = nullptr;
 bool DirectoryJobCurrent(const TabBackground& work, unsigned long long token, bool nativeNamespace = false,
                          bool capacity = false) {
     return !work.stopping.load(std::memory_order_acquire) &&
+        !(t_treeListingCancelled && t_treeListingCancelled->load(std::memory_order_acquire)) &&
         (capacity ? work.capacityGeneration : nativeNamespace ? work.nativeRowsGeneration : work.directoryGeneration).load(std::memory_order_acquire) == token;
 }
 
@@ -4639,8 +4659,19 @@ struct ViewState : FolderModel {
         LARGE_INTEGER requestedQpc{}; // First listing request, for the busy indicator.
         LARGE_INTEGER spinnerQpc{};   // When the busy indicator appeared; zero if never.
         DWORD error = ERROR_SUCCESS; // Of the latest listing; shown once loaded.
+        bool orderPending = false; // Rows show in a provisional order; the final order is on its way.
+        // children were replaced by a listing since the rows were last built: its
+        // facts are newer than the presented rows' (HarvestInlineTreeRows).
+        bool listingFresh = false;
     };
     std::vector<InlineTreeNode> inlineTree; // Belongs to inlineTreeFolder only.
+    // The folder expanded last: with nothing selected, a re-sort reveals it
+    // and the first arrow starts there. Valid while its node exists.
+    std::wstring inlineTreeLastExpanded;
+    // A re-sort reveals its target again once the expanded folders arrive in
+    // the new order, unless the view was scrolled since (scroll recorded).
+    bool inlineTreeSortRevealPending = false;
+    float inlineTreeSortRevealScroll = 0.f;
     bool inlineTreeReopenQueued = false; // kMsgInlineTreeReopen is in the queue.
     // A rebuild of the expanded rows held back while a rename field is open
     // (as the open folder's re-list is); run once the field closes.
@@ -6021,6 +6052,7 @@ void PublishGroupIntents(ViewState& state) {
 }
 void RetireSectionBadges(ViewState& state);
 void RebuildGroupSections(ViewState& state, bool preserveCollapse = true) {
+    PipelineScope timing(state.background, L"rows.sections", state.total, state.grouping.enabled ? 1 : 0);
     preserveCollapse = preserveCollapse &&
         SameShellGroup(state.displayedGrouping, state.grouping);
     if(!preserveCollapse) {state.keyboardSectionKey.reset(); RetireSectionBadges(state);}
@@ -11238,6 +11270,9 @@ void ResolveFolderContentSizes(std::vector<Entry>& entries, TabBackground& work,
         e.contentSizeKnown = child && ReadShellSizeValue(binding, child, e.contentSize);
         if (e.contentSizeKnown) learned.emplace_back(e.path, e.contentSize);
     }
+    // The record serves the tab's own folder only; an expanded folder's sort
+    // must not replace it.
+    if (t_treeListingCancelled) return;
     if (learned.empty()) return;
     const std::wstring folder(parentOf(learned.front().first));
     ExclusiveSrwLock lock(work.directoryLock);
@@ -12430,6 +12465,11 @@ bool RefreshSortCheckIdentity(Entry& entry) {
 // Lists one expanded inline folder on the names lane, with the same visibility
 // filter, label policy and sort as the tab's own folder. Returns false when
 // the node was collapsed (or the tab stopped) and nothing should be published.
+// Lists one expanded folder the way the tab's own folder is listed: the
+// names lane enumerates (Win32 only) and sorts what needs no provider; an
+// order that needs providers (type, property, folder size) is sorted on the
+// layout lane, so a slow or recursive provider never holds the listings
+// queued behind it. Returns true when the result is ready to publish.
 bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
                                InlineTreeJob& job, InlineTreeResult& result) {
     const auto current = [&] {
@@ -12437,55 +12477,113 @@ bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
             !job.cancelled->load(std::memory_order_acquire);
     };
     if (!current()) return false;
-    PipelineScope timing(work, L"tree.inline.enumerate", job.request);
+    PipelineScope timing(work, job.listed ? L"tree.inline.sort" : L"tree.inline.enumerate", job.request);
     result.path = job.path;
     result.request = job.request;
-    if (lane.hiddenExtensionsShowAll != job.visibility.showExtensions) {
-        lane.hiddenExtensions.clear();
-        lane.hiddenExtensionsShowAll = job.visibility.showExtensions;
+    if (!job.listed) {
+        if (lane.hiddenExtensionsShowAll != job.visibility.showExtensions) {
+            lane.hiddenExtensions.clear();
+            lane.hiddenExtensionsShowAll = job.visibility.showExtensions;
+        }
+        job.entries.clear();
+        job.error = ERROR_SUCCESS;
+        WIN32_FIND_DATAW data{};
+        HANDLE find = FindFirstFileExW(JoinPath(job.path, L"*").c_str(), FindExInfoBasic,
+            &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (find == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            result.error = error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : error;
+            return current();
+        }
+        size_t visited = 0;
+        do {
+            if ((visited++ & 31u) == 0 && !current()) break;
+            if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0 ||
+                !ShellItemVisible(data.dwFileAttributes, job.visibility, data.cFileName)) continue;
+            Entry e;
+            e.name = data.cFileName;
+            e.path = JoinPath(job.path, e.name);
+            e.folder = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            e.attributes = data.dwFileAttributes;
+            e.lastWrite = data.ftLastWriteTime;
+            e.created = data.ftCreationTime;
+            e.accessed = data.ftLastAccessTime;
+            e.byteSize = (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+            e.byteSizeKnown = true;
+            e.treeDepth = job.depth;
+            ResolveShellFileLabel(e, lane.hiddenExtensions);
+            job.entries.push_back(std::move(e));
+        } while (FindNextFileW(find, &data));
+        const DWORD enumerationError = GetLastError();
+        FindClose(find);
+        if (!current()) return false;
+        if (enumerationError != ERROR_NO_MORE_FILES) job.error = enumerationError;
+        job.listed = true;
+        const bool sizes = job.sort.explicitOrder && SortUsesSize(job.sort);
+        if (lane.lane == TabBackground::Lane::Directory && (SortNeedsProvider(job.sort) || sizes)) {
+            // The rows show at once and never wait on a provider: a property
+            // or type order reads every item (thousands of property stores),
+            // a folder's size can be a recursive scan. Until the layout lane
+            // publishes the real order, they are ordered without providers:
+            // by name, and by the sizes already known.
+            SortSpec immediate = job.sort;
+            if (SortNeedsProvider(immediate)) {
+                immediate.kind = SortKind::Name;
+                immediate.direction = SORT_ASCENDING;
+                immediate.secondary.clear();
+            }
+            const auto generation = work.directoryGeneration.load(std::memory_order_acquire);
+            std::vector<Entry> shown = job.entries;
+            SortDirectoryEntries(shown, immediate, lane.typeNames, work, generation, false, FolderSizeSource::Recorded);
+            if (!current()) return false;
+            result.entries = std::move(shown);
+            result.error = job.error;
+            result.provisional = true;
+            ExclusiveSrwLock lock(work.directoryLock);
+            auto cancelled = job.cancelled; // The caller checks it before publishing.
+            job.refine = true;
+            work.treeSortJobs.push_back(std::move(job));
+            job.cancelled = std::move(cancelled);
+            SetEvent(work.layout.wake);
+            return true;
+        }
     }
-    WIN32_FIND_DATAW data{};
-    HANDLE find = FindFirstFileExW(JoinPath(job.path, L"*").c_str(), FindExInfoBasic,
-        &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (find == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        result.error = error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : error;
-        return current();
+    // Property and size orders read their values through the parent folder's
+    // own columns (one binding, GetDetailsEx), as the tab's own folder does;
+    // without an identity each item would open its property store instead,
+    // running its content handlers. The identities are built from the listing
+    // facts, without touching the disk again, and stay with the rows.
+    if (SortNeedsProvider(job.sort) || (job.sort.explicitOrder && SortUsesSize(job.sort))) {
+        size_t visited = 0;
+        for (auto& e : job.entries) {
+            if ((visited++ & 31u) == 0 && !current()) return false;
+            if (e.shellIdentity) continue;
+            const ShellFindFacts facts{.attributes = e.attributes, .folder = e.folder, .sizeKnown = e.byteSizeKnown,
+                .size = e.byteSize, .created = e.created, .accessed = e.accessed, .modified = e.lastWrite};
+            PIDLIST_ABSOLUTE parsed = nullptr;
+            if (SUCCEEDED(ParseWithFindFacts(e.path, facts, &parsed)) && parsed)
+                e.shellIdentity = SharedPidl(parsed, TaskMemDeleter{});
+            else CoTaskMemFree(parsed);
+        }
     }
-    size_t visited = 0;
-    do {
-        if ((visited++ & 31u) == 0 && !current()) break;
-        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0 ||
-            !ShellItemVisible(data.dwFileAttributes, job.visibility, data.cFileName)) continue;
-        Entry e;
-        e.name = data.cFileName;
-        e.path = JoinPath(job.path, e.name);
-        e.folder = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        e.attributes = data.dwFileAttributes;
-        e.lastWrite = data.ftLastWriteTime;
-        e.created = data.ftCreationTime;
-        e.accessed = data.ftLastAccessTime;
-        e.byteSize = (static_cast<ULONGLONG>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-        e.byteSizeKnown = true;
-        e.treeDepth = job.depth;
-        ResolveShellFileLabel(e, lane.hiddenExtensions);
-        result.entries.push_back(std::move(e));
-    } while (FindNextFileW(find, &data));
-    const DWORD enumerationError = GetLastError();
-    FindClose(find);
-    if (!current()) return false;
-    if (enumerationError != ERROR_NO_MORE_FILES) result.error = enumerationError;
-    // The shared sort observes the tab's directory generation. If the tab's
-    // own folder was re-requested meanwhile, list this node again afterwards
+    // The shared sort observes the tab's directory generation and, through
+    // t_treeListingCancelled, this listing's own cancellation. If the tab's
+    // own folder was re-requested meanwhile, sort this node again afterwards
     // rather than publishing a partially keyed order.
     const auto generation = work.directoryGeneration.load(std::memory_order_acquire);
-    SortDirectoryEntries(result.entries, job.sort, lane.typeNames, work, generation);
+    {
+        const auto* previous = std::exchange(t_treeListingCancelled, job.cancelled.get());
+        SortDirectoryEntries(job.entries, job.sort, lane.typeNames, work, generation);
+        t_treeListingCancelled = previous;
+    }
     if (!current()) return false;
     if (work.directoryGeneration.load(std::memory_order_acquire) != generation) {
         ExclusiveSrwLock lock(work.directoryLock);
-        work.treeJobs.push_back(std::move(job));
+        (lane.lane == TabBackground::Lane::Directory ? work.treeJobs : work.treeSortJobs).push_back(std::move(job));
         return false;
     }
+    result.entries = std::move(job.entries);
+    result.error = job.error;
     return true;
 }
 
@@ -12551,14 +12649,24 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
                 work.directoryJobs.pop_back();
                 haveDirectory = true;
             } else if (namesLane && !work.treeJobs.empty()) {
-                // The tab's own folder always comes first; expanded folders
-                // follow in the order they were opened.
-                treeJob = std::move(work.treeJobs.front());
-                work.treeJobs.pop_front();
+                // The tab's own folder always comes first; then the folder
+                // opened last, as the tab's own listings do: the one the user
+                // is looking at never waits behind folders opened before it.
+                treeJob = std::move(work.treeJobs.back());
+                work.treeJobs.pop_back();
             } else if (layoutLane && !work.layoutJobs.empty()) {
                 directory = std::move(work.layoutJobs.back());
                 work.layoutJobs.pop_back();
                 haveDirectory = true;
+            } else if (layoutLane && !work.treeSortJobs.empty()) {
+                // Expanded folders whose order needs providers, after the
+                // tab's own folder: newest first, and rows still waiting for
+                // their order before orders that only refine rows already shown.
+                auto next = std::find_if(work.treeSortJobs.rbegin(), work.treeSortJobs.rend(),
+                    [](const InlineTreeJob& job) { return !job.refine; });
+                if (next == work.treeSortJobs.rend()) next = work.treeSortJobs.rbegin();
+                treeJob = std::move(*next);
+                work.treeSortJobs.erase(std::next(next).base());
             } else if (lane.lane==TabBackground::Lane::Palette && work.paletteJob) {
                 palette=std::exchange(work.paletteJob,{});
             } else if (columnsLane && work.itemTipJob) {
@@ -13431,6 +13539,7 @@ void InvalidateDetailJobs(ViewState& state) {
 // huge folder or clear thousands of metadata cells during a navigation event.
 template<class Entries>
 bool RetireCachedEntries(ViewState& state, Entries& entries, bool nonblocking = false) {
+    PipelineScope scopeTiming(state.background, L"rows.retire", state.total);
     if constexpr (requires { entries.empty(); }) {
         if (entries.empty()) return true;
     } else if (!entries) return true;
@@ -14331,12 +14440,15 @@ void RevalidateActiveSort(ViewState& state, const std::vector<std::wstring>* ite
 // rebuilds the rows with the usual insert/remove motion, so an unchanged tree
 // shows nothing, and a folder already shown never brings back its spinner.
 void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node);
-void ForceRefresh(ViewState& state) {
+// expandedFolders: also list every expanded folder again (F5, returning to
+// the tab). Explorer's own enumeration events describe its folder only, so
+// they leave expanded folders to their own change notifications.
+void ForceRefresh(ViewState& state, bool expandedFolders = true) {
     InvalidateDetailJobs(state);
     ++state.detailsRefreshEpoch;
     state.columnFitPendingEpoch = 0;
     QueueDirectoryRefresh(state, true, true);
-    if (!state.inlineTree.empty() && _wcsicmp(state.inlineTreeFolder.c_str(), state.folderPath.c_str()) == 0)
+    if (expandedFolders && !state.inlineTree.empty() && _wcsicmp(state.inlineTreeFolder.c_str(), state.folderPath.c_str()) == 0)
         for (auto& node : state.inlineTree) RequestInlineTreeNode(state, node);
     if (state.thisPcGpu) QueueNativeRows(state);
     QueueVisibleDataFrame(state);
@@ -14892,6 +15004,10 @@ void RefreshSortFromExplorer(ViewState& state, bool queueIfChanged, bool force =
         if (SameSort(state.displayedSort,state.sort)) state.displayedSort.userChosen=state.sort.userChosen;
     }
     if (!sortChanged && !groupingChanged) return;
+    if (DiagnosticsEnabled())
+        Wh_Log(L"[GPU sort] EXPLORER_SORT_CHANGED folder=%s sort=%d grouping=%d queue=%d secondary=%zu placement=%d",
+            state.folderPath.c_str(), sortChanged, groupingChanged, queueIfChanged,
+            state.sort.secondary.size(), static_cast<int>(state.sort.placement));
     if (queueIfChanged && state.inScope) {
         if (state.thisPcGpu) QueueNativeRows(state,sortChanged);
         else QueueDirectoryRefresh(state, true, true);
@@ -14954,6 +15070,20 @@ void SortByHeader(ViewState& state, int column) {
     PipelineScope pipeline(state.background,L"native.sort",key.pid,static_cast<int>(direction));
     const HRESULT result=view->SetSortColumns(&requested,1);
     if (SUCCEEDED(result) && current()) {
+        // Explorer completes the sort it accepted (its secondary keys and
+        // placement). Adopt that exact sort when it is the one requested, so
+        // its later sort notification matches and does not list the folder,
+        // and every expanded folder, a second time.
+        if (SortSpec applied; ReadShellSort(state, applied) && current() &&
+            SameProperty(applied.key, sort.key) && applied.direction == sort.direction) {
+            applied.userChosen = true;
+            if (state.instantInteractionSort) state.instantInteractionSort = applied;
+            if (DiagnosticsEnabled() && !SameSort(applied, sort))
+                Wh_Log(L"[GPU sort] HEADER_SORT_ADOPTED folder=%s secondary=%zu->%zu placement=%d->%d",
+                    state.folderPath.c_str(), sort.secondary.size(), applied.secondary.size(),
+                    static_cast<int>(sort.placement), static_cast<int>(applied.placement));
+            sort = std::move(applied);
+        }
         state.trackNativeSort = true;
         state.nativeSortPending = false;
         if (!state.sortInitialized || !SameSort(sort, state.sort)) {
@@ -15229,7 +15359,7 @@ void CancelInlineTreeNode(ViewState::InlineTreeNode& node) {
 }
 // Remembers the departing folder's expansion before its nodes are cleared.
 // Memory for folders the folder cache has since evicted is dropped here.
-void HarvestInlineTreeRows(ViewState& state);
+void HarvestInlineTreeRows(ViewState& state, bool consume = false);
 void ForgetInlineTreeMemory(ViewState& state, std::vector<ViewState::InlineTreeNode>& nodes) {
     for (auto& node : nodes) RetireCachedEntries(state, node.children);
     nodes.clear();
@@ -15300,6 +15430,8 @@ void ClearInlineTreeNodes(ViewState& state) {
     }
     state.inlineTree.clear();
     state.inlineTreeFolder.clear();
+    state.inlineTreeLastExpanded.clear();
+    state.inlineTreeSortRevealPending = false;
     state.inlineTreeChevrons.clear();
     state.inlineTreeSpinners.clear();
     state.inlineTreeShownDepth = 0;
@@ -15394,31 +15526,89 @@ bool PrepareInlineTreeForFolder(ViewState& state) {
         return false;
     }
     for (auto& node : state.inlineTree)
-        if (!SameSort(node.sort, state.sort)) RequestInlineTreeNode(state, node);
+        if (!SameSort(node.sort, state.sort)) {
+            if (DiagnosticsEnabled())
+                Wh_Log(L"[GPU tree] RESORT node=%s explicit=%d->%d key=%lu->%lu dir=%d->%d placement=%d->%d secondary=%zu->%zu",
+                    node.path.c_str(), node.sort.explicitOrder, state.sort.explicitOrder, node.sort.key.pid, state.sort.key.pid,
+                    static_cast<int>(node.sort.direction), static_cast<int>(state.sort.direction),
+                    static_cast<int>(node.sort.placement), static_cast<int>(state.sort.placement),
+                    node.sort.secondary.size(), state.sort.secondary.size());
+            RequestInlineTreeNode(state, node);
+        }
     return true;
 }
 // Returns presented child rows to their nodes, so resolved details and icon
 // state survive the next graft. Copies; the presented rows stay intact.
-void HarvestInlineTreeRows(ViewState& state) {
+// A row of rows by path through its sorted path index (hash, row), as
+// GpuRowForNativePath reads the tab's own: a handful of lookups never build
+// a map of every row's path.
+int IndexedPathRow(const std::vector<Entry>& rows, const EntryPathIndex& index, const std::wstring& path) {
+    const size_t hash = SelectionPathHash(path);
+    auto it = std::lower_bound(index.begin(), index.end(), hash,
+        [](const EntryPathIndex::value_type& entry, size_t key) { return entry.first < key; });
+    for (; it != index.end() && it->first == hash; ++it)
+        if (it->second >= 0 && static_cast<size_t>(it->second) < rows.size() &&
+            !_wcsicmp(rows[size_t(it->second)].path.c_str(), path.c_str())) return it->second;
+    return -1;
+}
+// consume: the presented child rows are discarded right after (a rebuild),
+// so their details move into the listings instead of being copied.
+void HarvestInlineTreeRows(ViewState& state, bool consume) {
+    PipelineScope scopeTiming(state.background, L"tree.harvest", state.total);
     if (state.inlineTree.empty() || state.rootTotal == state.total) return;
-    std::unordered_map<const ViewState::InlineTreeNode*, size_t> cursors;
+    // Presented children usually keep their node's order: the next expected
+    // child is checked first. A listing that arrived in another order (a
+    // re-sort) is matched through a path index built once for that node,
+    // never by rescanning the listing for every row.
+    struct Cursor { size_t at = 0; EntryPathIndex index; bool indexed = false; };
+    std::unordered_map<ViewState::InlineTreeNode*, Cursor> cursors;
     std::wstring parent;
-    for (const Entry& row : state.entries) {
+    for (Entry& row : state.entries) {
         if (!row.treeDepth) continue;
         const size_t slash = row.path.find_last_of(L'\\');
         if (slash == std::wstring::npos) continue;
         parent.assign(row.path, 0, slash == 2 && row.path[1] == L':' ? slash + 1 : slash);
         auto* node = FindInlineTreeNode(state, parent);
         if (!node || !node->loaded) continue;
-        size_t& at = cursors[node];
-        // Presented children keep their node's order; walk forward once.
-        for (size_t probe = at; probe < node->children.size(); ++probe)
-            if (_wcsicmp(node->children[probe].path.c_str(), row.path.c_str()) == 0) {
-                node->children[probe] = row;
-                at = probe + 1;
-                break;
+        Cursor& cursor = cursors[node];
+        size_t found = node->children.size();
+        if (cursor.at < node->children.size() &&
+            _wcsicmp(node->children[cursor.at].path.c_str(), row.path.c_str()) == 0) found = cursor.at;
+        else {
+            if (!cursor.indexed) {
+                cursor.index.reserve(node->children.size());
+                for (size_t i = 0; i < node->children.size(); ++i)
+                    cursor.index.emplace_back(SelectionPathHash(node->children[i].path), static_cast<int>(i));
+                std::sort(cursor.index.begin(), cursor.index.end());
+                cursor.indexed = true;
             }
+            if (const int at = IndexedPathRow(node->children, cursor.index, row.path); at >= 0) found = size_t(at);
+        }
+        if (found == node->children.size()) continue;
+        cursor.at = found + 1;
+        Entry& listed = node->children[found];
+        // The freshest value wins. Without a newer listing, the presented row
+        // is it (resolved details land only there). After a newer listing, an
+        // item whose size and dates are unchanged keeps its resolved details
+        // but takes the listing's own facts (its order keys for the current
+        // sort, name, attributes); a changed item keeps the listing as is, and
+        // its details resolve again on demand.
+        if (node->listingFresh && !SameEntryMetadata(row, listed)) continue;
+        if (node->listingFresh) {
+            row.sortText = std::move(listed.sortText);
+            row.sortNumber = listed.sortNumber;
+            row.sortValueKind = listed.sortValueKind;
+            row.secondarySortValues = std::move(listed.secondarySortValues);
+            if (listed.contentSizeKnown) { row.contentSize = listed.contentSize; row.contentSizeKnown = true; }
+            row.name = std::move(listed.name);
+            row.label = std::move(listed.label);
+            row.attributes = listed.attributes;
+            if (!row.shellIdentity) row.shellIdentity = std::move(listed.shellIdentity);
+        }
+        if (consume) listed = std::move(row);
+        else listed = row;
     }
+    for (auto& node : state.inlineTree) node.listingFresh = false;
 }
 // Children are never grouped themselves: in a grouped folder they take their
 // top-level folder's group, so they stay directly under it inside its section
@@ -15446,6 +15636,7 @@ void AppendInlineTreeChildren(ViewState& state, std::vector<Entry>& out, const s
 // presented index of root row i.
 void ArmNestingAutoRefit(ViewState& state, bool deeper);
 void GraftInlineTree(ViewState& state, std::vector<Entry>& rows, std::vector<int>& rootMap) {
+    PipelineScope timing(state.background, L"tree.graft", rows.size(), state.inlineTree.size());
     rootMap.resize(rows.size());
     size_t extra = 0;
     for (const auto& node : state.inlineTree) extra += node.children.size();
@@ -15511,6 +15702,7 @@ std::wstring InlineRowIdentity(const ViewState& state, std::wstring path) {
     }
     return path;
 }
+void RevealAfterSort(ViewState& state, int firstSelected = -1);
 void RegraftInlineTree(ViewState& state, bool present = true) {
     if (!state.loaded || state.namesPreview || state.presentationOnly) return;
     // An open rename field keeps its rows: the rebuild waits for the field to
@@ -15524,13 +15716,18 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
         return;
     }
     state.inlineTreeRegraftDeferred = false;
+    PipelineScope timing(state.background, L"tree.regraft", state.total, state.rootTotal);
     const bool active = PrepareInlineTreeForFolder(state);
     if (!active && state.rootTotal == state.total) return; // Nothing presented, nothing to add.
-    HarvestInlineTreeRows(state);
     std::vector<CapturedRow> captures;
     // The presented headings too: a grouped tree change moves them (by
     // key), never removes and re-adds headings that only change position.
     std::vector<CapturedGroupHeader> headers;
+    // A re-sort's reveal holds while expanded folders arrive in the new
+    // order, as long as nobody scrolled since it last placed the view.
+    const bool sortReveal = state.inlineTreeSortRevealPending &&
+        fabsf(state.scrollNow - state.inlineTreeSortRevealScroll) < .5f;
+    state.inlineTreeSortRevealPending = false;
     const float oldRowPx = state.rowPx, oldScroll = state.scrollNow;
     if (present && state.visible && state.inScope && state.detailsViewActive && !state.rename.editor &&
         !state.marqueeActive && !state.marqueePossible && !state.optimisticStartedAt && state.rowPx > 0) {
@@ -15563,6 +15760,8 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
         oldDocumentTop.resize(state.entries.size());
         for (size_t i = 0; i < state.entries.size(); ++i) oldDocumentTop[i] = DocumentRowTop(state, static_cast<int>(i));
     }
+    std::optional<PipelineScope> phase;
+    phase.emplace(state.background, L"tree.regraft.index", state.total);
     // Old positions of child rows by path, so rows that come into view after
     // the change start from where they really were, even off screen.
     std::unordered_map<std::wstring, int> oldChildRows;
@@ -15611,7 +15810,12 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     const int selectedRoot = rootOf(state.selected), anchorRoot = rootOf(state.anchor);
     const bool indexed = state.entryPathIndex.size() == state.entries.size();
     std::vector<int> rootMap;
+    phase.reset();
+    // After the last read of the old rows (captures, identities, top row):
+    // the child rows are discarded with them, so their details move.
+    HarvestInlineTreeRows(state, true);
     GraftInlineTree(state, roots, rootMap);
+    phase.emplace(state.background, L"tree.regraft.remap", state.total);
     state.typeSearchCandidates.Reset();
     state.entries.swap(roots);
     state.inlineSelectionCache.failed = false; // Rows rebuilt: identities are asked again.
@@ -15622,13 +15826,24 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
         const int root = rootOf(row);
         return root >= 0 && static_cast<size_t>(root) < rootMap.size() ? rootMap[size_t(root)] : -1;
     };
+    phase.reset();
+    phase.emplace(state.background, L"tree.regraft.lookups", state.entryPathUpdates.size());
     if (indexed) RemapInlineTreeLookups(state.entries, state.entryPathIndex, &state.entryPathUpdates, moved);
     else state.entryPathUpdates.clear();
-    // Child rows are found again by path; bounded by the expanded listings.
+    phase.reset();
+    phase.emplace(state.background, L"tree.regraft.restore", state.total);
+    // Child rows are found again by path, through the remapped path index:
+    // only the few rows asked for (selection, caret, anchor, top, visible)
+    // are looked up. Without an index, one map of the children is built.
     std::unordered_map<std::wstring, int> childRows;
-    for (size_t i = 0; i < state.entries.size(); ++i)
-        if (state.entries[i].treeDepth) childRows.emplace(state.entries[i].path, static_cast<int>(i));
+    if (!indexed)
+        for (size_t i = 0; i < state.entries.size(); ++i)
+            if (state.entries[i].treeDepth) childRows.emplace(state.entries[i].path, static_cast<int>(i));
     const auto childRow = [&](const std::wstring& path) {
+        if (indexed) {
+            const int row = IndexedPathRow(state.entries, state.entryPathIndex, path);
+            return row >= 0 && state.entries[size_t(row)].treeDepth ? row : -1;
+        }
         const auto found = childRows.find(path);
         return found == childRows.end() ? -1 : found->second;
     };
@@ -15659,6 +15874,7 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     state.hovered = -1;
     state.measuredNameIndex = -1;
     state.widthCache.clear();
+    phase.reset();
     // The worker's model describes the native folder's rows only.
     RetireCachedEntries(state, state.presentationEntries);
     state.presentationEntries.reset();
@@ -15671,11 +15887,13 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
             state.scrollNow += shift; state.scrollTarget += shift;
         }
     }
+    if (sortReveal) RevealAfterSort(state);
     // Selected children may have left with a collapse: Explorer's command bar
     // and status bar re-read the selection.
     QueueInlineSelectionNotice(state);
     if (!present) return;
     ClampScroll(state);
+    PipelineScope motionTiming(state.background, L"tree.regraft.motion", captures.size());
     if (!captures.empty()) {
         for (auto& capture : captures)
             capture.newIndex = capture.entry.treeDepth ?
@@ -15780,9 +15998,42 @@ void ToggleInlineFolder(ViewState& state, int index) {
         node.path = path;
         node.depth = static_cast<unsigned short>(std::min<int>(e.treeDepth + 1, 0xFFFF));
         state.inlineTree.push_back(std::move(node));
+        state.inlineTreeLastExpanded = path;
         RequestInlineTreeNode(state, state.inlineTree.back());
     }
     RegraftInlineTree(state);
+}
+// Row of the folder expanded last, or -1 once it is collapsed or gone.
+int InlineTreeLastExpandedRow(const ViewState& state) {
+    const std::wstring& path = state.inlineTreeLastExpanded;
+    if (path.empty() || !InlineTreeActive(state) ||
+        std::none_of(state.inlineTree.begin(), state.inlineTree.end(), [&](const ViewState::InlineTreeNode& node) {
+            return _wcsicmp(node.path.c_str(), path.c_str()) == 0;
+        })) return -1;
+    for (size_t i = 0; i < state.entries.size(); ++i)
+        if (_wcsicmp(state.entries[i].path.c_str(), path.c_str()) == 0)
+            return DisplayedRow(state, static_cast<int>(i)) ? static_cast<int>(i) : -1;
+    return -1;
+}
+// Re-sort policy: the focused selection (centred), else the folder expanded
+// last (at the top, its items below it), else the first row. Expanded
+// folders are listed again in the new order after the open folder; until
+// they all are, each arrival reveals the target again, unless the view was
+// scrolled in between (RegraftInlineTree checks the recorded scroll).
+void RevealAfterSort(ViewState& state, int firstSelected) {
+    int focus = state.selected >= 0 ? state.selected : firstSelected;
+    for (size_t i = 0; focus < 0 && i < state.selectedFlags.size() && i < size_t(std::max(0, state.total)); ++i)
+        if (state.selectedFlags[i]) focus = static_cast<int>(i);
+    if (focus >= 0 && focus < state.total) CenterRow(state, focus);
+    else if (const int folder = InlineTreeLastExpandedRow(state); folder >= 0)
+        SetScrollImmediate(state, DocumentRowTop(state, folder));
+    else SetScrollImmediate(state, 0.f);
+    ClampScroll(state);
+    state.inlineTreeSortRevealPending = InlineTreeActive(state) &&
+        std::any_of(state.inlineTree.begin(), state.inlineTree.end(), [](const ViewState::InlineTreeNode& node) {
+            return node.received != node.request || node.orderPending;
+        });
+    state.inlineTreeSortRevealScroll = state.scrollNow;
 }
 // After a return into an ancestor: select and centre the deepest presented
 // row on the way to the folder we came from, as restored listings arrive.
@@ -15918,6 +16169,7 @@ void RenameInlineTreeItem(ViewState& state, const std::wstring& oldPath, const s
     }
 }
 void ReceiveInlineTreeResults(ViewState& state) {
+    PipelineScope timing(state.background, L"tree.receive");
     if (!state.background) return;
     std::deque<InlineTreeResult> results;
     {
@@ -15933,6 +16185,8 @@ void ReceiveInlineTreeResults(ViewState& state) {
             Wh_Log(L"[GPU tree] listing failed (%lu): %s", result.error, result.path.c_str());
         node->error = result.error;
         node->received = result.request;
+        node->orderPending = result.provisional;
+        node->listingFresh = true;
         RetireCachedEntries(state, node->children);
         node->children = std::move(result.entries);
         node->loaded = true;
@@ -15966,6 +16220,7 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
                          int sortRevealIndex = -1, bool completesDirectoryRequest = true,
                          bool requestData = true) {
     TabTraceSlowScope trace(L"directory names/selection commit", state.hwnd);
+    PipelineScope timing(state.background, L"names.commit", incoming.size(), complete ? 1 : 0);
     const bool instantInteraction=state.instantInteractionSort && SameSort(*state.instantInteractionSort,state.sort);
     if (instantInteraction) {
         StopRowTransition(state);
@@ -15986,7 +16241,16 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     bool grafted = false;
     if (complete && error == ERROR_SUCCESS && InlineTreeActive(state))
         RestoreInlineTreeExpansion(state); // After Back/Forward to a folder left expanded.
-    if (complete && error == ERROR_SUCCESS && state.loaded && PrepareInlineTreeForFolder(state)) {
+    // The open folder's rows came back exactly as shown (order, sort, groups,
+    // metadata): the presented rows stay as they are (the unchanged path
+    // below), so expanded folders are not merged in again only to be
+    // discarded. Their own listings regraft when they arrive.
+    const bool rootsUnchanged = complete && error == ERROR_SUCCESS && state.loaded &&
+        state.rootTotal == incomingRoots && state.displayedOrderHash && state.displayedOrderHash == orderHash &&
+        state.displayedMetadataHash == metadataHash && SameSort(state.displayedSort, state.sort) &&
+        !groupingChanged && SameShellGroup(state.displayedGrouping, state.grouping);
+    const bool treePresented = complete && error == ERROR_SUCCESS && state.loaded && PrepareInlineTreeForFolder(state);
+    if (treePresented && !rootsUnchanged) {
         HarvestInlineTreeRows(state);
         std::vector<int> rootMap;
         GraftInlineTree(state, incoming, rootMap);
@@ -16001,21 +16265,30 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
         // folders are matched here, by path (after renames): the nested
         // structure is stable, so only items that really appeared or left
         // animate in or out, never the whole tree.
+        // Only the captured viewport rows are looked up: through the remapped
+        // path index when there is one, else one map of the children.
+        const bool indexed = incomingIndex.size() == static_cast<size_t>(incomingRoots);
+        if (indexed) RemapInlineTreeLookups(incoming, incomingIndex, nullptr, mapped);
         std::unordered_map<std::wstring, int> childRows;
-        for (size_t i = 0; i < incoming.size(); ++i)
-            if (incoming[i].treeDepth) childRows.emplace(incoming[i].path, static_cast<int>(i));
+        if (!indexed)
+            for (size_t i = 0; i < incoming.size(); ++i)
+                if (incoming[i].treeDepth) childRows.emplace(incoming[i].path, static_cast<int>(i));
         for (auto& row : oldViewport) {
             if (!row.entry.treeDepth) { row.newIndex = mapped(row.newIndex); continue; }
-            const auto found = childRows.find(InlineRowIdentity(state, row.entry.path));
+            const std::wstring identity = InlineRowIdentity(state, row.entry.path);
+            if (indexed) {
+                const int at = IndexedPathRow(incoming, incomingIndex, identity);
+                row.newIndex = at >= 0 && incoming[size_t(at)].treeDepth ? at : -1;
+                continue;
+            }
+            const auto found = childRows.find(identity);
             row.newIndex = found == childRows.end() ? -1 : found->second;
         }
         // A rename older than this listing's request is reflected in it.
         std::erase_if(state.inlineRowRenames, [&](const auto& rename) { return rename.directoryToken < state.directoryToken; });
-        if (incomingIndex.size() == static_cast<size_t>(incomingRoots))
-            RemapInlineTreeLookups(incoming, incomingIndex, nullptr, mapped);
         grafted = true;
     }
-    if (complete && state.loaded && state.total == static_cast<int>(incoming.size()) &&
+    if (complete && state.loaded && (state.total == static_cast<int>(incoming.size()) || (treePresented && rootsUnchanged)) &&
         state.rootTotal == incomingRoots &&
         state.displayedOrderHash && state.displayedOrderHash == orderHash &&
         SameSort(state.displayedSort, state.sort) &&
@@ -16258,13 +16531,10 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
         fabsf(state.scrollNow - viewportCapturedScrollPx) < .5f;
     ClampScroll(state);
     if (sortChanged && state.lastFolderToReveal.empty()) {
-        // Resort policy: reveal the focused selection, otherwise display the
-        // new first row. No old top-row/path anchor is valid across a sort.
-        const int focus = state.selected >= 0 ? state.selected : firstSelectedAfterSort;
-        if (focus >= 0 && focus < state.total)
-            CenterRow(state, focus);
-        else
-            SetScrollImmediate(state, 0.f);
+        // Resort policy (RevealAfterSort): the focused selection, else the
+        // folder expanded last, else the new first row. No old top-row/path
+        // anchor is valid across a sort.
+        RevealAfterSort(state, firstSelectedAfterSort);
     } else if (complete && restoreViewport && sortRevealIndex < 0 && state.lastFolderToReveal.empty()) {
         if (fabsf(state.scrollNow - viewportCapturedScrollPx) >= .5f) {
             // The user scrolled since the request started. Never snap back to
@@ -17405,6 +17675,7 @@ void StopRowTransition(ViewState& state) {
 // of false insertions. Every search below is bounded by the visible sample.
 void StartRowTransition(ViewState& state, std::vector<CapturedRow>&& captures,
                         int oldTotal, float oldRowPx, float oldScroll) {
+    PipelineScope scopeTiming(state.background, L"rows.transition", state.total);
     const bool shaped = std::any_of(captures.begin(),captures.end(),
         [](const CapturedRow& capture) { return capture.shaped; });
     if (state.gridView || shaped) {
@@ -17515,6 +17786,7 @@ void StartRowTransition(ViewState& state, std::vector<CapturedRow>&& captures,
 void StartGroupingTransition(ViewState& state,
     std::vector<CapturedRow>&& captures,
     std::vector<CapturedGroupHeader>&& oldHeaders, float oldRowPx, bool zoomLayout, bool reflow) {
+    PipelineScope scopeTiming(state.background, L"rows.grouping.transition", state.total);
     StopSelectionFade(state);
     // A namespace diff can interrupt a list/grid morph after matching its
     // items by identity. Retain that component geometry through the diff.
@@ -18096,6 +18368,7 @@ void UpdateColumns(ViewState& state) {
 // Update the header once when vertical scrollbar clearance changes; never
 // refit text or disturb an active pointer-driven column gesture.
 void ReconcileColumnViewportAfterRowCount(ViewState& state) {
+    PipelineScope scopeTiming(state.background, L"rows.viewport.reconcile", state.total);
     if (!state.columnsView || state.columns.empty() ||
         state.columnTransitionActive || state.dragDivider >= 0 ||
         state.columnDragArmed || state.columnDragActive ||
@@ -21952,6 +22225,7 @@ bool RequestEntryOverlay(ViewState& state, const Entry& entry,
 }
 
 void RequestVisibleIcons(ViewState& state) {
+    PipelineScope scopeTiming(state.background, L"icons.request.visible", state.total);
     PipelineScope pipeline(state.background,L"viewport.demand",state.iconViewportGeneration,state.iconToken);
     state.viewportDemandPending = false;
     if ((state.iconResultsPending || state.detailResultsPending) &&
@@ -23524,10 +23798,22 @@ bool InlineTreeExpanderHit(ViewState& state, int index, POINT point) {
     const RowVisual visual = LayoutRowVisual(state, index, CurrentRowProgress(state));
     const auto geometry = LayoutItem(state, visual);
     auto rect = InlineTreeExpanderRect(state, geometry);
-    // A finger is wider than the arrow: on touch, the folder's icon toggles
-    // too. (Finder's list view keeps icon clicks for selection, so a mouse
-    // keeps that.)
-    if (state.pointingDevice == PointingDevice::Touch) rect.right = geometry.icon.right;
+    // For every input, the target runs from where the branch lines' target
+    // ends (InlineTreeBranchAt: the deepest guide owns half a level past its
+    // centre) to the end of the folder's icon. A top-level folder has no
+    // guides; its target starts at the row. The name still selects, opens
+    // and drags the folder.
+    const int depth = state.entries[size_t(index)].treeDepth;
+    if (depth > 0) {
+        const float level = InlineTreeLevelWidth(state);
+        const float base = geometry.icon.left - (depth + 1) * level;
+        const float offset = InlineTreeChevronCenter(state, base + level) - base;
+        rect.left = base + offset + (depth - .5f) * level;
+    } else rect.left = std::min(rect.left, geometry.cell.left);
+    // A shown selection checkbox keeps its own box: the target starts after it.
+    if (state.clickPolicy.checkSelect && geometry.checkbox.right > geometry.checkbox.left)
+        rect.left = std::max(rect.left, geometry.checkbox.right);
+    rect.right = geometry.icon.right;
     const float x = static_cast<float>(LogicalX(state, point.x)), y = static_cast<float>(point.y);
     return x >= rect.left && x < rect.right && y >= visual.top && y < visual.top + visual.height;
 }
@@ -28176,6 +28462,7 @@ void RevealNativeSelection(ViewState& state, int index, bool animate = true) {
 
 void ApplyImportedNativeSelection(ViewState& state,
                                   bool revealUnchanged) {
+    PipelineScope scopeTiming(state.background, L"selection.import", state.total);
     if (state.rename.editor || state.nativeSelectionCommitting || NativeSelectionRestorePending(state) ||
         state.nativeSelectionRecoveryPending || state.nativeFileCommandDepth) {
         state.nativeSelectionDirty = true;
@@ -28921,6 +29208,7 @@ bool CapturedSelectionStillCurrent(ViewState& state, const PreparedNativeSelecti
 }
 
 bool SyncNativeSelection(ViewState& state, std::shared_ptr<PreparedNativeSelection> prepared) {
+    PipelineScope scopeTiming(state.background, L"selection.sync", state.total);
     WindowCallbackGuard callback;
     const HWND owner=state.hwnd;
     const auto view=state.folderView;
@@ -29364,7 +29652,11 @@ int KeyboardNavigationTarget(ViewState& state, UINT key, bool useSelectionEdge =
     if (arrow && focused < 0 && origin < 0 &&
         state.restoredKeyboardRow < 0 && state.vacantKeyboardRow < 0) {
         // The first arrow selects the seed itself in every view and grouping.
-        return DisplayedRow(state, state.hovered) ? state.hovered : NextDisplayedRow(state, 0, true);
+        // Seeds, in order: the hovered row (the pointer's current intent), the
+        // folder expanded last (where the user was working), the first row.
+        if (DisplayedRow(state, state.hovered)) return state.hovered;
+        if (const int folder = InlineTreeLastExpandedRow(state); folder >= 0) return folder;
+        return NextDisplayedRow(state, 0, true);
     }
     bool fromBulk = false;
     if (useSelectionEdge && focused<0) {
@@ -40085,7 +40377,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 s->visible && s->inScope && s->detailsViewActive && !s->optimisticStartedAt &&
                 !PresentationMinimized(*s) && TabOwnsActiveView(*s)) {
                 RefreshSortFromExplorer(*s, false, true);
-                if (!ReconcileEmptySnapshot(*s)) ForceRefresh(*s);
+                if (!ReconcileEmptySnapshot(*s)) ForceRefresh(*s, false);
             }
             if (s->folderView && s->inScope && TabOwnsActiveView(*s))
                 QueueNativeSelectionHint(*s);
