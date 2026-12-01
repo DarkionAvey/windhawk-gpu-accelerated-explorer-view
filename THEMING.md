@@ -590,6 +590,33 @@ or the first color of a gradient. Its shape and derived colors are cached.
 </theme>
 ```
 
+## Expanded folder lines
+
+The lines that connect an expanded folder to its items use these styles:
+
+| Element name | State |
+|---|---|
+| `DrawInlineTreeBranch` | Shared style and resting lines |
+| `DrawInlineTreeBranch:hover` | The line under the pointer |
+| `DrawInlineTreeBranch:selected` | The line of the folder holding the current item |
+
+Use `border-width`, `border-color`, `border-opacity`, and `border-style`
+(`solid`, `dashed`, `dotted`, or `none`). Light and dark blocks work in every
+state. Both states inherit the base style; hover takes priority over selected.
+
+Each state draws nothing when its line is turned off: `border-width="0px"`,
+`border-style="none"`, or a fully transparent color. Without a
+`border-color`, a line keeps the built-in color and brightness for its state.
+Without any of these elements, lines keep their built-in look.
+
+```xml
+<theme>
+  <element name="DrawInlineTreeBranch" border-width="1px" border-style="dotted" border-opacity="40%" />
+  <element name="DrawInlineTreeBranch:hover" border-style="solid" border-color="accent" />
+  <element name="DrawInlineTreeBranch:selected" border-width="2px" border-color="accent" border-opacity="70%" />
+</theme>
+```
+
 ## Group by section headers
 
 Use `PaintGroupHeading` for the section titles shown when Explorer is grouped.

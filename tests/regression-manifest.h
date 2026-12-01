@@ -117,6 +117,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("theme-swipe-indicator", PARALLEL, TestThemedAccentSurface(false)),
     REGRESSION("theme-swipe-composition", PARALLEL, TestThemedSwipeComposition()),
     REGRESSION("theme-marquee", PARALLEL, TestThemedMarquee()),
+    REGRESSION("theme-branch-lines", PARALLEL, TestThemedBranchLines()),
     REGRESSION("theme-storage-heights", PARALLEL, TestThemedStorageHeights()),
     REGRESSION("theme-storage-scale", PARALLEL, TestThemeStorageScale()),
     REGRESSION("theme-storage-fill", PARALLEL, TestThemedStoragePaint(true)),
@@ -254,6 +255,10 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("inline-dirs-stripe-motion", PARALLEL, TestInlineDirsStripeMotion(fixture,false)),
     REGRESSION("inline-dirs-stripe-motion-grouped", PARALLEL, TestInlineDirsStripeMotion(fixture,true)),
     REGRESSION("inline-dirs-live-header-sort-instant", PARALLEL, TestInlineDirsLiveHeaderSortInstant(fixture)),
+    REGRESSION("inline-dirs-live-ns-archive", PARALLEL, TestInlineDirsLiveNamespaceArchive(fixture)),
+    REGRESSION("inline-dirs-live-ns-same-item-twice", PARALLEL, TestInlineDirsLiveNamespaceSameItemTwice(fixture)),
+    REGRESSION("inline-dirs-live-ns-drop-targets", PARALLEL, TestInlineDirsLiveNamespaceDropTargets(fixture)),
+    REGRESSION("inline-dirs-live-ns-timing", SERIAL(Regression::QuietCpu), TestInlineDirsLiveNamespaceTiming(fixture)),
     // Styles, refresh, columns and native views.
     REGRESSION("resolved-styles", PARALLEL, TestResolvedStyles()),
     REGRESSION("style-events", PARALLEL, TestStyleEvents(fixture)),

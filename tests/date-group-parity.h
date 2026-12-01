@@ -9,10 +9,13 @@ static void TestDateGroupParity(const std::wstring& fixture) {
     }
     const auto root = std::filesystem::path(fixture) / L"date-groups";
     std::filesystem::create_directory(root);
-    constexpr int offsets[] = {-410,-75,-22,-9,-5,-2,-1,0,0,1,4,12,45,410};
-    constexpr int count = ARRAYSIZE(offsets);
     SYSTEMTIME noon{};
     GetLocalTime(&noon);
+    // The last sample is always in the previous calendar month and older than
+    // last week (today's day of the month + 15 days ago: every month has at
+    // least 28 days), so Explorer's "Last month" group is compared every day.
+    const int offsets[] = {-410,-75,-22,-9,-5,-2,-1,0,0,1,4,12,45,410,-(int(noon.wDay)+15)};
+    constexpr int count = ARRAYSIZE(offsets);
     noon.wHour=12; noon.wMinute=noon.wSecond=noon.wMilliseconds=0;
     FILETIME base{};
     Check(SystemTimeToFileTime(&noon,&base), "fixture calendar date");

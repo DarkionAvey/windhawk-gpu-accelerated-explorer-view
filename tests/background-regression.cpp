@@ -116,9 +116,80 @@ static bool Eventually(Predicate predicate, DWORD timeout = 10000) {
     return predicate();
 }
 
+// Windows' handle tracing for this process (the mechanism behind a debugger's
+// !htrace): when GPU_OVERLAY_HANDLE_TRACE is set, a fixture handle still held at cleanup names
+// the code that opened it. Diagnostics only; it never changes an outcome.
+namespace HandleTrace {
+struct Client { HANDLE process, thread; };
+struct Entry { HANDLE handle; Client client; ULONG type; PVOID stack[16]; };
+struct Query { HANDLE handle; ULONG total; Entry traces[1]; };
+using SetInformation = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
+using GetInformation = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+constexpr ULONG kProcessHandleTracing = 32;
+inline void Enable() {
+    const auto set = reinterpret_cast<SetInformation>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess"));
+    // PROCESS_HANDLE_TRACING_ENABLE_EX: the largest trace (128K slots), so a
+    // long test's early opens are still there at cleanup.
+    struct { ULONG flags, slots; } enable{0, 0x20000};
+    if (set && set(GetCurrentProcess(), kProcessHandleTracing, &enable, sizeof(enable)) < 0) {
+        ULONG flags = 0;
+        set(GetCurrentProcess(), kProcessHandleTracing, &flags, sizeof(flags));
+    }
+}
+// The most recent open of `handle`: each frame as module+offset.
+inline std::wstring Opener(ULONG_PTR handle) {
+    const auto get = reinterpret_cast<GetInformation>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+    if (!get) return L"(no trace API)";
+    std::vector<BYTE> buffer(sizeof(Query) + 4096 * sizeof(Entry));
+    auto& query = *reinterpret_cast<Query*>(buffer.data());
+    query.handle = reinterpret_cast<HANDLE>(handle);
+    ULONG needed = 0;
+    if (get(GetCurrentProcess(), kProcessHandleTracing, buffer.data(), ULONG(buffer.size()), &needed) < 0) return L"(no trace)";
+    for (ULONG i = 0; i < query.total && i < 4096; ++i) {
+        const auto& trace = query.traces[i];
+        if (trace.type != 1 /* HANDLE_TRACE_DB_OPEN */) continue;
+        std::wstring frames;
+        for (PVOID frame : trace.stack) {
+            if (!frame) continue;
+            if (reinterpret_cast<ULONG_PTR>(frame) >= 0xFFFF800000000000ull) { frames += L"\n    (kernel)"; continue; }
+            HMODULE module = nullptr; wchar_t name[MAX_PATH]{};
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    static_cast<LPCWSTR>(frame), &module) && GetModuleFileNameW(module, name, MAX_PATH)) {
+                wchar_t part[MAX_PATH + 32];
+                swprintf_s(part, L"\n    %s+0x%llx", PathFindFileNameW(name),
+                    static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(frame) - reinterpret_cast<ULONG_PTR>(module)));
+                frames += part;
+            } else frames += L"\n    ?";
+        }
+        // The opening thread's start routine, when the thread still runs.
+        std::wstring start = L" start=?";
+        const DWORD threadId = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(trace.client.thread));
+        if (HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, threadId)) {
+            using ThreadInformation = LONG (NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+            const auto queryThread = reinterpret_cast<ThreadInformation>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+            PVOID address = nullptr; HMODULE module = nullptr; wchar_t name[MAX_PATH]{};
+            if (queryThread && queryThread(thread, 9 /* ThreadQuerySetWin32StartAddress */, &address, sizeof(address), nullptr) >= 0 &&
+                GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    static_cast<LPCWSTR>(address), &module) && GetModuleFileNameW(module, name, MAX_PATH)) {
+                wchar_t part[MAX_PATH + 32];
+                swprintf_s(part, L" start=%s+0x%llx", PathFindFileNameW(name),
+                    static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(address) - reinterpret_cast<ULONG_PTR>(module)));
+                start = part;
+            }
+            CloseHandle(thread);
+        }
+        wchar_t head[96]; swprintf_s(head, L" process=%lu (this=%lu) thread=%lu",
+            static_cast<unsigned long>(reinterpret_cast<ULONG_PTR>(trace.client.process)), GetCurrentProcessId(), static_cast<unsigned long>(threadId));
+        frames = start + frames;
+        return std::wstring(L"opened by") + head + frames;
+    }
+    return L"(open not traced)";
+}
+}
+
 // Paths of this process's open file and directory handles at or below root.
 // Only disk handles are named (GetFileType first), so pipes cannot block.
-static std::vector<std::wstring> ProcessHandlesUnder(const std::filesystem::path& root) {
+static std::vector<std::wstring> ProcessHandlesUnder(const std::filesystem::path& root, bool openers = false) {
     struct Entry { PVOID object; ULONG_PTR process, handle; ULONG access; USHORT trace, type; ULONG attributes, reserved; };
     struct Table { ULONG_PTR count, reserved; Entry entries[1]; };
     using Query = LONG (NTAPI*)(ULONG, PVOID, ULONG, PULONG);
@@ -154,7 +225,8 @@ static std::vector<std::wstring> ProcessHandlesUnder(const std::filesystem::path
             // The access mask tells a directory watch (FILE_LIST_DIRECTORY
             // only) from an open enumeration or file.
             wchar_t access[32]{}; swprintf_s(access, L" (access=0x%08lX)", entry.access);
-            held.emplace_back(std::wstring(name) + access);
+            held.emplace_back(std::wstring(name) + access +
+                (openers ? L"\n  " + HandleTrace::Opener(entry.handle) : std::wstring()));
         }
     }
     return held;
@@ -168,6 +240,8 @@ static std::vector<std::wstring> ProcessHandlesUnder(const std::filesystem::path
 static bool ReleasePrivateFixture(const std::filesystem::path& root, DWORD timeout = 10000) {
     std::vector<std::wstring> held;
     const bool released = Eventually([&] { held = ProcessHandlesUnder(root); return held.empty(); }, timeout);
+    // Who opened each held handle (Windows' handle trace), for the diagnosis.
+    if (!released) held = ProcessHandlesUnder(root, true);
     for (const auto& path : held) std::wcout << L"FIXTURE handle held by this process: " << path << L'\n';
     if (!released) return false;
     std::error_code error;
@@ -2041,6 +2115,7 @@ static void TestPreviewInput() {
 #include "inline-dirs-live-sort-smoke.h"
 #include "inline-dirs-live-caret-smoke.h"
 #include "inline-dirs-motion-smoke.h"
+#include "inline-dirs-live-namespace-smoke.h"
 #include "shell-rename-smoke.h"
 #include "new-item-smoke.h"
 #include "rename-appearance-smoke.h"
@@ -2059,6 +2134,7 @@ static void TestPreviewInput() {
 #include "option-effects-smoke.h"
 #include "inline-dirs-spike-smoke.h"
 #include "theme-smoke.h"
+#include "theme-branch-smoke.h"
 #include "native-return-smoke.h"
 #include "view-transition-regression-smoke.h"
 #include "regression-manifest.h"
@@ -2120,6 +2196,11 @@ static const Regression::Test* FindRegression(const wchar_t* name) {
 
 int wmain(int argc,wchar_t** argv) {
     SetUnhandledExceptionFilter(UnhandledCrash);
+    // On request only: with tracing on, Windows raises STATUS_INVALID_HANDLE
+    // for a close of an invalid handle instead of failing it quietly, which
+    // would change outcomes. Set GPU_OVERLAY_HANDLE_TRACE to name the opener
+    // of a handle left open at fixture cleanup.
+    if (GetEnvironmentVariableW(L"GPU_OVERLAY_HANDLE_TRACE", nullptr, 0)) HandleTrace::Enable();
     // Test threads run long synchronous steps between pumps. On a loaded or
     // power-managed machine that exceeds the 5 s hung-window threshold; the
     // window manager then substitutes a ghost, empties the test window's

@@ -358,8 +358,17 @@ static void TestNewItemEditRequest(const std::wstring& fixture, bool nested) {
         Check(s.expectedEditPath.empty(), "a key before the item existed did not cancel its rename");
         HANDLE file = CreateFileW(item.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
         Check(file != INVALID_HANDLE_VALUE, "cancelled item"); CloseHandle(file);
+        const unsigned hints = live.host.shellHints;
         Notify(SHCNE_CREATE, item);
-        live.Flush({nested ? L"alpha" : L""});
+        if (nested) live.Flush({L"alpha"}); // The expanded folder lists the item on its refresh report.
+        else {
+            // The creation report itself, delivered (SHCNF_FLUSH) and received
+            // here. No refresh of the open folder: Explorer's own view, closed
+            // right after this test, keeps a directory handle on a folder it
+            // was told to refresh (docs/1.1.26-new-item-handle.md).
+            Check(Eventually([&] { live.Pump(); return live.host.shellHints > hints; }, 30000),
+                "the Shell's creation report never arrived");
+        }
         SettleOverlay(live, "after the cancelled item");
         Check(!s.rename.editor, "a cancelled request still opened the rename box");
     }

@@ -4,8 +4,6 @@
 # against the published latest.cpp. If they fail there too, the build asks
 # for a Windows restart; if they pass there, the failure is the draft's.
 # One manifest name per line.
-new-item-edit-request
-new-item-edit-request-nested
 created-item-rename
 pane-resize-presentation-grid
 inline-dirs-live-clipboard-commands

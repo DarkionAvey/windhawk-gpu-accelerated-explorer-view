@@ -1,5 +1,17 @@
  # Changelog
 
+## 1.1.26
+- **ADDED** Anything that opens as a folder can now also be expanded in place: archives such as .zip files, the Recycle Bin, libraries, This PC, Control Panel and other special folders. Their items show, sort and open as they do when you open the folder itself, and the list updates when their contents change.
+- **ADDED** Themes can style the lines that connect an expanded folder to its items: width, color, opacity and solid, dashed or dotted lines, separately for resting lines, the line under the pointer and the line of the folder holding the current item. See THEMING.md.
+
+- **FIXED** When the same folder shows in two places (for example a drive in the folder and again inside This PC, or a folder inside a library), expanding one no longer turns the other's arrow, leaves a spinner that never finishes, or moves the view or the selection to the other one.
+- **FIXED** Items no longer slide in from the wrong place or jump when a folder they belong to is also shown somewhere else in the list.
+- **FIXED** Editing a zip file (adding or deleting items) keeps the view on the folder you were working in, instead of jumping elsewhere in the list.
+- **FIXED** A file saved by replacing it (as archivers and many editors do) stays expanded and shows its new contents, instead of collapsing as if it had been deleted.
+- **FIXED** Grouping by date now has Explorer's "Last month" group; items from the previous month were shown under "Earlier this year".
+- **FIXED** Explorer could crash when an expanded archive or special folder changed on disk while its contents were being refreshed.
+- **FIXED** Hovering the lines inside expanded archives and special folders now highlights them and shows their tooltip, as for normal folders.
+
 ## 1.1.25
 - **IMPROVED** Clicking a folder's arrow (or a branch line) now makes that folder the current item, as in Dolphin, without changing what is selected. The next arrow key, Shift+click and sorting all start from there. The current item also stays put through sorting and refreshes when it isn't selected (for example after Ctrl+arrow keys).
 
