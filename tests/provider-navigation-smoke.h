@@ -36,6 +36,10 @@ public:
     HWND window = nullptr;
     unsigned activations = 0;
     DWORD modifiers = 0;
+    // Observes the instant Explorer is asked for the default action; with
+    // `forward`, Explorer's own view then performs it.
+    std::function<void()> atInvoke;
+    bool forward = false;
     explicit View(IFolderView2* value) : native(value) { value->GetFolder(IID_PPV_ARGS(&folder)); menu.Attach(new Menu); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (iid == IID_IShellView || iid == IID_IOleWindow) {
@@ -62,7 +66,8 @@ public:
         if(ModifierFixture::Key(VK_CONTROL)&0x8000) modifiers|=CMIC_MASK_CONTROL_DOWN;
         if(ModifierFixture::Key(VK_SHIFT)&0x8000) modifiers|=CMIC_MASK_SHIFT_DOWN;
         ++activations;
-        return S_OK;
+        if (atInvoke) atInvoke();
+        return forward ? native->InvokeVerbOnSelection(nullptr) : S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetItemObject(UINT flags, REFIID iid, void** out) override {
         ComPtr<IShellView> view;

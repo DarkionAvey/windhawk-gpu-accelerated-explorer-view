@@ -35,7 +35,7 @@ struct Live {
                 message.message==kMsgFlushDirectoryChanges || message.message==kMsgNativeCatalog ||
                 message.message==kMsgInlineTreeReady || message.message==kMsgAdoptNativeSelectAll ||
                 message.message==kMsgInlineTreeReopen || message.message==kMsgInlineSelectionNotice ||
-                message.message==kMsgReleaseShellNotify ||
+                message.message==kMsgReleaseShellNotify || message.message==kMsgDirectoryReady ||
                 message.message==kMsgInlineSelectionRename ||
                 (message.message==WM_TIMER && message.wParam==kInlineTreeBusyTimerId));
             if(owned) OverlayProc(state.hwnd,message.message,message.wParam,message.lParam);

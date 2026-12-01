@@ -24,6 +24,7 @@
 #include "tab-activation-fixture.h"
 #include "repaint-fixture.h"
 #include "layered-pixels-fixture.h"
+#include "view-state-fixture.h"
 #include GPU_OVERLAY_SOURCE
 // Only the mod's own repaint requests are recorded; test code calls USER directly.
 #undef InvalidateRect
@@ -136,18 +137,51 @@ inline void Enable() {
         set(GetCurrentProcess(), kProcessHandleTracing, &flags, sizeof(flags));
     }
 }
+// Recent trace entries (newest first) for `handle`, or for every handle when null.
+inline bool Read(HANDLE handle, std::vector<BYTE>& buffer) {
+    const auto get = reinterpret_cast<GetInformation>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+    if (!get) return false;
+    // The whole trace (handle null) holds up to the 0x20000 slots Enable asks for.
+    buffer.assign(sizeof(Query) + (handle ? 4096 : 0x20000) * sizeof(Entry), 0);
+    reinterpret_cast<Query*>(buffer.data())->handle = handle;
+    ULONG needed = 0;
+    const LONG status = get(GetCurrentProcess(), kProcessHandleTracing, buffer.data(), ULONG(buffer.size()), &needed);
+    if (status < 0) std::wcerr << L"HANDLE TRACE: query status 0x" << std::hex << ULONG(status) << L" needed " << std::dec << needed << L"\n";
+    return status >= 0;
+}
+inline std::wstring Describe(const Entry& trace);
 // The most recent open of `handle`: each frame as module+offset.
 inline std::wstring Opener(ULONG_PTR handle) {
-    const auto get = reinterpret_cast<GetInformation>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
-    if (!get) return L"(no trace API)";
-    std::vector<BYTE> buffer(sizeof(Query) + 4096 * sizeof(Entry));
-    auto& query = *reinterpret_cast<Query*>(buffer.data());
-    query.handle = reinterpret_cast<HANDLE>(handle);
-    ULONG needed = 0;
-    if (get(GetCurrentProcess(), kProcessHandleTracing, buffer.data(), ULONG(buffer.size()), &needed) < 0) return L"(no trace)";
-    for (ULONG i = 0; i < query.total && i < 4096; ++i) {
-        const auto& trace = query.traces[i];
-        if (trace.type != 1 /* HANDLE_TRACE_DB_OPEN */) continue;
+    std::vector<BYTE> buffer;
+    if (!Read(reinterpret_cast<HANDLE>(handle), buffer)) return L"(no trace)";
+    const auto& query = *reinterpret_cast<const Query*>(buffer.data());
+    for (ULONG i = 0; i < query.total && i < 4096; ++i)
+        if (query.traces[i].type == 1 /* HANDLE_TRACE_DB_OPEN */) return L"opened by" + Describe(query.traces[i]);
+    return L"(open not traced)";
+}
+// At an invalid-handle crash: the newest entry is the bad reference; the
+// earlier entries for that value name who opened and closed it.
+inline std::wstring History() {
+    std::vector<BYTE> buffer;
+    if (!Read(nullptr, buffer)) return L"(no trace)";
+    const auto& recent = *reinterpret_cast<const Query*>(buffer.data());
+    // Other threads keep opening handles after the fault: take the newest bad reference.
+    HANDLE bad = nullptr;
+    for (ULONG i = 0; i < recent.total && i < 0x20000 && !bad; ++i)
+        if (recent.traces[i].type == 3 /* HANDLE_TRACE_DB_BADREF */) bad = recent.traces[i].handle;
+    if (!bad) return L"(no bad reference traced)";
+    if (!Read(bad, buffer)) return L"(no trace)";
+    const auto& query = *reinterpret_cast<const Query*>(buffer.data());
+    std::wstring text;
+    static const wchar_t* const kinds[] = {L"?", L"open", L"close", L"bad reference"};
+    for (ULONG i = 0; i < query.total && i < 6; ++i) {
+        wchar_t head[64]; swprintf_s(head, L"\n  handle 0x%llx %s by", static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(bad)),
+            kinds[query.traces[i].type < 4 ? query.traces[i].type : 0]);
+        text += head + Describe(query.traces[i]);
+    }
+    return text;
+}
+inline std::wstring Describe(const Entry& trace) {
         std::wstring frames;
         for (PVOID frame : trace.stack) {
             if (!frame) continue;
@@ -180,10 +214,7 @@ inline std::wstring Opener(ULONG_PTR handle) {
         }
         wchar_t head[96]; swprintf_s(head, L" process=%lu (this=%lu) thread=%lu",
             static_cast<unsigned long>(reinterpret_cast<ULONG_PTR>(trace.client.process)), GetCurrentProcessId(), static_cast<unsigned long>(threadId));
-        frames = start + frames;
-        return std::wstring(L"opened by") + head + frames;
-    }
-    return L"(open not traced)";
+        return head + start + frames;
 }
 }
 
@@ -210,6 +241,16 @@ static std::vector<std::wstring> ProcessHandlesUnder(const std::filesystem::path
     if (error || prefix.empty()) return held;
     const auto& table = *reinterpret_cast<const Table*>(buffer.data());
     const ULONG_PTR self = GetCurrentProcessId();
+    // Snapshot values can be closed by Shell threads before they are probed.
+    // Without tracing the probe just fails; with tracing (GPU_OVERLAY_HANDLE_TRACE)
+    // Windows raises STATUS_INVALID_HANDLE, and continuing returns that failure.
+    static thread_local bool probing = false;
+    static const PVOID staleProbe = AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* info) -> LONG {
+        return probing && info->ExceptionRecord->ExceptionCode == STATUS_INVALID_HANDLE ?
+            EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    });
+    (void)staleProbe;
+    struct Probe { Probe() { probing = true; } ~Probe() { probing = false; } } probe;
     for (ULONG_PTR i = 0; i < table.count; ++i) {
         const auto& entry = table.entries[i];
         if (entry.process != self) continue;
@@ -2103,6 +2144,8 @@ static void TestPreviewInput() {
 #include "preprocessing-benchmark.h"
 #include "profile-identity-smoke.h"
 #include "provider-navigation-smoke.h"
+#include "open-latency-smoke.h"
+#include "open-latency-benchmark.h"
 #include "special-view-smoke.h"
 #include "paste-focus-smoke.h"
 #include "selection-ui-smoke.h"
@@ -2186,6 +2229,9 @@ static LONG WINAPI UnhandledCrash(EXCEPTION_POINTERS* exception) {
         exception->ExceptionRecord->ExceptionCode, GetCurrentThreadId());
     ReportCrash("unhandled exception", std::string(detail) + " at " +
         CrashLocation(exception->ExceptionRecord->ExceptionAddress));
+    // Raised only with handle tracing on: name who opened and closed the value.
+    if (exception->ExceptionRecord->ExceptionCode == STATUS_INVALID_HANDLE)
+        std::wcerr << L"HANDLE TRACE:" << HandleTrace::History() << std::endl;
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

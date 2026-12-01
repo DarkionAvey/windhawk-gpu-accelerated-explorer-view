@@ -125,8 +125,11 @@ struct Browser {
     void Pump() {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            // The overlay's own continuations, as its window receives them in
+            // Explorer (a listing's arrival also releases a clicked folder).
             if (message.hwnd == state.hwnd && (message.message == kMsgPreparedSelection ||
-                message.message == kMsgFlushDirectoryChanges || message.message == kMsgNativeCatalog)) {
+                message.message == kMsgFlushDirectoryChanges || message.message == kMsgNativeCatalog ||
+                message.message == kMsgDirectoryReady)) {
                 OverlayProc(state.hwnd, message.message, message.wParam, message.lParam);
             }
             else { TranslateMessage(&message); DispatchMessageW(&message); }

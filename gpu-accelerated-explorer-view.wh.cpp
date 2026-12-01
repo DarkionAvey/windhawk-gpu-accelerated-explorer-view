@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.26
+// @version         1.1.27
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -4639,6 +4639,28 @@ struct ViewState : FolderModel {
     std::wstring optimisticDestination;
     ULONGLONG optimisticStartedAt = 0;
     HWND optimisticSourceView = nullptr;
+    // A clicked folder shows from its own listing first; Explorer's default
+    // action (its navigation) runs once the listing has published rows.
+    struct EarlyOpen {
+        ComPtr<IFolderView2> view;   // The departing native view and its selection.
+        HWND native = nullptr;
+        unsigned long long token = 0; // The provisional generation it belongs to.
+        std::wstring destination;
+    };
+    std::optional<EarlyOpen> earlyOpen;
+    // Where a folder's order came from before Explorer's view could report it.
+    enum class SortSource : unsigned char { None, Cached, Saved, Learned, TypeDefault };
+    SortSource sortPrediction = SortSource::None;
+    GUID sortPredictionType{};
+    unsigned sortPredictionHits = 0, sortPredictionMisses = 0; // Diagnostics and tests.
+    // Click-to-folder timeline (QPC), written to the log once both the first
+    // populated frame and Explorer's confirmation have happened.
+    struct OpenTimeline {
+        LONGLONG input = 0, verified = 0, early = 0, rows = 0, paint = 0,
+            invokeStart = 0, invokeEnd = 0, rebind = 0;
+        bool deferred = false, reported = false; // deferred: Explorer waited for the rows.
+        std::wstring destination;
+    } openTimeline;
     // Optional Shell navigation subscriptions are adapters into one shared
     // destination/lifecycle dispatcher. Missing interfaces are not fatal.
     ComPtr<IExplorerBrowser> explorerNavigation;
@@ -11213,9 +11235,39 @@ struct ShellFindFacts {
     FILETIME created{}, accessed{}, modified{};
 };
 
+HRESULT FindFactsContext(const std::wstring& path, const ShellFindFacts& facts, ComPtr<IBindCtx>& context);
+// Parse with the listing's facts, without touching the disk again.
 HRESULT ParseWithFindFacts(const std::wstring& path, const ShellFindFacts& facts,
                            PIDLIST_ABSOLUTE* out) {
     *out = nullptr;
+    ComPtr<IBindCtx> context;
+    HRESULT hr = FindFactsContext(path, facts, context);
+    if (FAILED(hr)) return hr;
+    hr = SHParseDisplayName(path.c_str(), context.Get(), out, 0, nullptr);
+    context->RevokeObjectParam(const_cast<LPOLESTR>(STR_FILE_SYS_BIND_DATA));
+    return hr;
+}
+// The same, through a parent folder object, so the child's identity extends
+// the parent's own (e.g. Explorer's known-folder path rather than a reparse).
+HRESULT ParseChildWithFindFacts(IShellFolder* parent, PCIDLIST_ABSOLUTE parentIdentity, const std::wstring& path,
+                                const ShellFindFacts& facts, PIDLIST_ABSOLUTE* out) {
+    *out = nullptr;
+    if (!parent || !parentIdentity) return E_INVALIDARG;
+    ComPtr<IBindCtx> context;
+    HRESULT hr = FindFactsContext(path, facts, context);
+    if (FAILED(hr)) return hr;
+    std::wstring leaf(PathFindFileNameW(path.c_str()));
+    PIDLIST_RELATIVE child = nullptr;
+    hr = parent->ParseDisplayName(nullptr, context.Get(), leaf.data(), nullptr, &child, nullptr);
+    context->RevokeObjectParam(const_cast<LPOLESTR>(STR_FILE_SYS_BIND_DATA));
+    if (SUCCEEDED(hr) && child) {
+        *out = ILCombine(parentIdentity, child);
+        if (!*out) hr = E_OUTOFMEMORY;
+    }
+    CoTaskMemFree(child);
+    return hr;
+}
+HRESULT FindFactsContext(const std::wstring& path, const ShellFindFacts& facts, ComPtr<IBindCtx>& context) {
     WIN32_FIND_DATAW data{};
     data.dwFileAttributes = facts.attributes ? facts.attributes :
         facts.folder ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
@@ -11228,17 +11280,12 @@ HRESULT ParseWithFindFacts(const std::wstring& path, const ShellFindFacts& facts
     const wchar_t* leaf = PathFindFileNameW(path.c_str());
     if (!leaf || !*leaf || wcslen(leaf) >= ARRAYSIZE(data.cFileName)) return E_INVALIDARG;
     wcscpy_s(data.cFileName, leaf);
-    ComPtr<IBindCtx> context;
     HRESULT hr = CreateBindCtx(0, &context);
     if (FAILED(hr)) return hr;
     ComPtr<IFileSystemBindData> bindData;
     bindData.Attach(new (std::nothrow) FindDataBindData(data));
     if (!bindData) return E_OUTOFMEMORY;
-    hr = context->RegisterObjectParam(const_cast<LPOLESTR>(STR_FILE_SYS_BIND_DATA), bindData.Get());
-    if (FAILED(hr)) return hr;
-    hr = SHParseDisplayName(path.c_str(), context.Get(), out, 0, nullptr);
-    context->RevokeObjectParam(const_cast<LPOLESTR>(STR_FILE_SYS_BIND_DATA));
-    return hr;
+    return context->RegisterObjectParam(const_cast<LPOLESTR>(STR_FILE_SYS_BIND_DATA), bindData.Get());
 }
 
 // Resolves the item's child ID within binding.folder. `owned` keeps a parsed
@@ -15049,6 +15096,23 @@ void ProbeShellSortState(ViewState& state, IFolderView2* view, const wchar_t* ou
         sortText.c_str(),sortVisible,visible,all,columnText.c_str());
 }
 
+// One conversion from Explorer's sort columns, live or saved. Empty entries
+// carry no order; the remaining real keys keep their sequence.
+bool SortFromColumns(std::vector<SORTCOLUMN> columns, SortSpec& out) {
+    std::erase_if(columns,[](const SORTCOLUMN& column) {
+        return IsEqualGUID(column.propkey.fmtid,GUID_NULL) || !column.propkey.pid;
+    });
+    if (columns.empty()) return false;
+    const auto& column=columns.front();
+    out.key = column.propkey;
+    out.direction = column.direction == SORT_DESCENDING ? SORT_DESCENDING : SORT_ASCENDING;
+    out.kind = ClassifySort(out.key);
+    out.placement = g_folderPlacement.load(std::memory_order_relaxed);
+    out.explicitOrder = true;
+    out.secondary.assign(columns.begin()+1,columns.end());
+    return true;
+}
+
 bool ReadShellSort(ViewState& state, SortSpec& out) {
     if (!state.folderView) return false;
     const auto view = state.folderView;
@@ -15123,7 +15187,6 @@ bool ReadShellSort(ViewState& state, SortSpec& out) {
     const SORTCOLUMN emptySample=firstEmpty!=columns.end() ? *firstEmpty : SORTCOLUMN{};
     std::erase_if(columns,emptyKey);
     if (columns.empty()) return unsorted(&emptySample);
-    const auto& column=columns.front();
     state.sortReadLogKey=0;
     // A read that recovers an earlier failure records the view it recovered
     // on. Ordinary navigation adds no diagnostic Shell calls.
@@ -15131,26 +15194,268 @@ bool ReadShellSort(ViewState& state, SortSpec& out) {
         state.sortOkLoggedToken=token;
         ProbeShellSortState(state,view.Get(),L"ok",columns);
     }
-    out.key = column.propkey;
-    out.direction = column.direction == SORT_DESCENDING ? SORT_DESCENDING : SORT_ASCENDING;
-    out.kind = ClassifySort(out.key);
-    out.placement = g_folderPlacement.load(std::memory_order_relaxed);
-    out.explicitOrder = true;
-    out.secondary.assign(columns.begin()+1,columns.end());
-    return true;
+    return SortFromColumns(columns, out);
 }
 
-void InitializeFolderSort(ViewState& state, const std::wstring& path, bool provisional = false) {
+// Explorer's saved view state for a folder, read before its view exists.
+// The bag is opened through the documented SHGetViewStatePropertyBag with
+// Explorer's own identity of the folder (its parent's PIDL plus the child), so
+// it resolves to the same saved state Explorer's view will load. The value
+// names and the Sort layout (a 16-byte header, a column count, then
+// SORTCOLUMN records) are those Explorer writes.
+namespace SortForecast {
+struct TypeDefaults { std::vector<SORTCOLUMN> sort; ShellGroupSpec grouping; };
+struct Catalog {
+    std::unordered_map<std::wstring, GUID> byName; // CanonicalName (lower case).
+    std::map<GUID, TypeDefaults, decltype([](const GUID& a, const GUID& b) { return memcmp(&a, &b, sizeof(GUID)) < 0; })> defaults;
+};
+// {5C4F28B5-F869-4E84-8E60-F11DB97C5CC7}: Explorer's General items type.
+constexpr GUID kGenericType{0x5c4f28b5,0xf869,0x4e84,{0x8e,0x60,0xf1,0x1d,0xb9,0x7c,0x5c,0xc7}};
+INIT_ONCE g_catalogOnce = INIT_ONCE_STATIC_INIT;
+Catalog* g_catalog = nullptr; // Immutable once published; freed at unload.
+std::mutex g_learnedMutex;
+std::map<GUID, TypeDefaults, decltype([](const GUID& a, const GUID& b) { return memcmp(&a, &b, sizeof(GUID)) < 0; })> g_learned;
+
+// "prop:-System.DateModified;System.ItemNameDisplay" -> sort columns.
+std::vector<SORTCOLUMN> ParseSortList(std::wstring_view text) {
+    std::vector<SORTCOLUMN> columns;
+    if (text.starts_with(L"prop:")) text.remove_prefix(5);
+    while (!text.empty()) {
+        const size_t end = text.find(L';');
+        std::wstring name(text.substr(0, end));
+        text = end == std::wstring_view::npos ? std::wstring_view() : text.substr(end + 1);
+        SORTCOLUMN column{};
+        column.direction = SORT_ASCENDING;
+        if (!name.empty() && name.front() == L'-') { column.direction = SORT_DESCENDING; name.erase(0, 1); }
+        if (!name.empty() && SUCCEEDED(PSGetPropertyKeyFromName(name.c_str(), &column.propkey)))
+            columns.push_back(column);
+    }
+    return columns;
+}
+std::wstring ReadString(HKEY key, const wchar_t* value) {
+    wchar_t text[512]{}; DWORD bytes = sizeof(text) - sizeof(wchar_t);
+    return RegGetValueW(key, nullptr, value, RRF_RT_REG_SZ, nullptr, text, &bytes) == ERROR_SUCCESS ? text : L"";
+}
+// Folder types and their default views (FolderTypes\{id}\TopViews), read once.
+BOOL CALLBACK BuildCatalog(PINIT_ONCE, PVOID, PVOID*) {
+    auto catalog = std::make_unique<Catalog>();
+    HKEY types = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FolderTypes",
+            0, KEY_READ, &types) == ERROR_SUCCESS) {
+        wchar_t name[64];
+        for (DWORD i = 0;; ++i) {
+            DWORD length = ARRAYSIZE(name);
+            if (RegEnumKeyExW(types, i, name, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            GUID id{};
+            HKEY type = nullptr;
+            if (FAILED(CLSIDFromString(name, &id)) || RegOpenKeyExW(types, name, 0, KEY_READ, &type) != ERROR_SUCCESS) continue;
+            std::wstring canonical = ReadString(type, L"CanonicalName");
+            if (!canonical.empty()) {
+                CharLowerBuffW(canonical.data(), static_cast<DWORD>(canonical.size()));
+                catalog->byName.emplace(std::move(canonical), id);
+            }
+            HKEY views = nullptr;
+            if (RegOpenKeyExW(type, L"TopViews", 0, KEY_READ, &views) == ERROR_SUCCESS) {
+                // The type's own view: Explorer lists exactly one for folder
+                // types; the first is used if a type ever lists several.
+                wchar_t view[64]; DWORD viewLength = ARRAYSIZE(view);
+                HKEY first = nullptr;
+                if (RegEnumKeyExW(views, 0, view, &viewLength, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS &&
+                    RegOpenKeyExW(views, view, 0, KEY_READ, &first) == ERROR_SUCCESS) {
+                    TypeDefaults defaults;
+                    defaults.sort = ParseSortList(ReadString(first, L"SortByList"));
+                    const std::wstring group = ReadString(first, L"GroupBy");
+                    DWORD ascending = 1, bytes = sizeof(ascending);
+                    if (RegGetValueW(first, nullptr, L"GroupAscending", RRF_RT_REG_DWORD, nullptr, &ascending, &bytes) != ERROR_SUCCESS)
+                        ascending = 1;
+                    if (!group.empty() && SUCCEEDED(PSGetPropertyKeyFromName(group.c_str(), &defaults.grouping.key))) {
+                        defaults.grouping.enabled = true;
+                        defaults.grouping.ascending = ascending != 0;
+                    }
+                    catalog->defaults.emplace(id, std::move(defaults));
+                    RegCloseKey(first);
+                }
+                RegCloseKey(views);
+            }
+            RegCloseKey(type);
+        }
+        RegCloseKey(types);
+    }
+    g_catalog = catalog.release();
+    return TRUE;
+}
+const Catalog& Types() {
+    InitOnceExecuteOnce(&g_catalogOnce, BuildCatalog, nullptr, nullptr);
+    return *g_catalog;
+}
+void Release() {
+    delete std::exchange(g_catalog, nullptr);
+    InitOnceInitialize(&g_catalogOnce);
+    std::lock_guard lock(g_learnedMutex);
+    g_learned.clear();
+}
+ComPtr<IPropertyBag> Bag(PCIDLIST_ABSOLUTE folder, const wchar_t* name) {
+    ComPtr<IPropertyBag> bag;
+    if (FAILED(SHGetViewStatePropertyBag(folder, name, SHGVSPB_FOLDERNODEFAULTS, IID_PPV_ARGS(&bag)))) bag.Reset();
+    return bag;
+}
+bool ReadBag(IPropertyBag* bag, const wchar_t* name, VARIANT& value) {
+    VariantInit(&value);
+    if (SUCCEEDED(bag->Read(name, &value, nullptr))) return true;
+    VariantClear(&value);
+    return false;
+}
+bool BagText(IPropertyBag* bag, const wchar_t* name, std::wstring& text) {
+    VARIANT value;
+    if (!ReadBag(bag, name, value)) return false;
+    const bool ok = SUCCEEDED(VariantChangeType(&value, &value, 0, VT_BSTR)) && value.bstrVal;
+    if (ok) text.assign(value.bstrVal, SysStringLen(value.bstrVal));
+    VariantClear(&value);
+    return ok;
+}
+bool BagNumber(IPropertyBag* bag, const wchar_t* name, LONG& number) {
+    VARIANT value;
+    if (!ReadBag(bag, name, value)) return false;
+    // Explorer stores these as DWORDs; -1 (0xFFFFFFFF) is its TRUE/descending.
+    const bool ok = SUCCEEDED(VariantChangeType(&value, &value, 0, VT_UI4));
+    if (ok) number = static_cast<LONG>(value.ulVal);
+    VariantClear(&value);
+    return ok;
+}
+// The folder type Explorer recorded for this folder (sniffed or chosen);
+// General items when it never recorded one.
+GUID FolderType(PCIDLIST_ABSOLUTE folder) {
+    GUID type = kGenericType;
+    std::wstring name;
+    if (const auto bag = Bag(folder, L"Shell"); bag && BagText(bag.Get(), L"SniffedFolderType", name)) {
+        CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
+        const auto& types = Types();
+        if (const auto found = types.byName.find(name); found != types.byName.end()) type = found->second;
+    }
+    return type;
+}
+// The sort and grouping Explorer saved for this folder and type, if any.
+bool ReadSaved(PCIDLIST_ABSOLUTE folder, const GUID& type, std::vector<SORTCOLUMN>& sort, ShellGroupSpec& grouping) {
+    wchar_t id[40]{};
+    if (!StringFromGUID2(type, id, ARRAYSIZE(id))) return false;
+    const auto bag = Bag(folder, (std::wstring(L"Shell\\") + id).c_str());
+    if (!bag) return false;
+    VARIANT value;
+    if (!ReadBag(bag.Get(), L"Sort", value)) return false;
+    bool parsed = false;
+    if (value.vt == (VT_ARRAY | VT_UI1) && value.parray && SafeArrayGetDim(value.parray) == 1) {
+        const ULONG size = value.parray->rgsabound[0].cElements;
+        const BYTE* data = nullptr;
+        if (SUCCEEDED(SafeArrayAccessData(value.parray, reinterpret_cast<void**>(const_cast<BYTE**>(&data))))) {
+            constexpr ULONG kHeader = 16, kRecord = sizeof(PROPERTYKEY) + sizeof(DWORD);
+            DWORD count = 0;
+            if (size >= kHeader + sizeof(DWORD)) memcpy(&count, data + kHeader, sizeof(count));
+            if (count <= kMaxShellColumns && size == kHeader + sizeof(DWORD) + count * kRecord) {
+                sort.clear();
+                for (DWORD i = 0; i < count; ++i) {
+                    SORTCOLUMN column{};
+                    const BYTE* record = data + kHeader + sizeof(DWORD) + i * kRecord;
+                    memcpy(&column.propkey, record, sizeof(PROPERTYKEY));
+                    int direction = 0; memcpy(&direction, record + sizeof(PROPERTYKEY), sizeof(direction));
+                    column.direction = direction < 0 ? SORT_DESCENDING : SORT_ASCENDING;
+                    sort.push_back(column);
+                }
+                parsed = true;
+            }
+            SafeArrayUnaccessData(value.parray);
+        }
+    }
+    VariantClear(&value);
+    if (!parsed) return false;
+    grouping = ShellGroupSpec{};
+    LONG grouped = 0, ascending = 1, property = 0;
+    std::wstring fmtid;
+    GUID key{};
+    BagNumber(bag.Get(), L"GroupView", grouped);
+    BagNumber(bag.Get(), L"GroupByDirection", ascending);
+    if (grouped && BagText(bag.Get(), L"GroupByKey:FMTID", fmtid) && SUCCEEDED(CLSIDFromString(fmtid.c_str(), &key)) &&
+        !IsEqualGUID(key, GUID_NULL) && BagNumber(bag.Get(), L"GroupByKey:PID", property) && property > 0) {
+        grouping.key = PROPERTYKEY{key, static_cast<DWORD>(property)};
+        grouping.enabled = true;
+        grouping.ascending = ascending > 0;
+    }
+    return true;
+}
+// Best knowledge of the order Explorer will give `folder`: its saved state;
+// else what this session last saw Explorer use for the same folder type;
+// else the type's registered default view.
+ViewState::SortSource Predict(PCIDLIST_ABSOLUTE folder, SortSpec& sort, ShellGroupSpec& grouping, GUID& type) {
+    type = FolderType(folder);
+    std::vector<SORTCOLUMN> columns;
+    ViewState::SortSource source = ViewState::SortSource::None;
+    if (ReadSaved(folder, type, columns, grouping)) source = ViewState::SortSource::Saved;
+    if (source == ViewState::SortSource::None) {
+        std::lock_guard lock(g_learnedMutex);
+        if (const auto learned = g_learned.find(type); learned != g_learned.end()) {
+            columns = learned->second.sort; grouping = learned->second.grouping;
+            source = ViewState::SortSource::Learned;
+        }
+    }
+    if (source == ViewState::SortSource::None) {
+        const auto& types = Types();
+        const auto defaults = types.defaults.find(type);
+        columns = defaults != types.defaults.end() ? defaults->second.sort : std::vector<SORTCOLUMN>{};
+        grouping = defaults != types.defaults.end() ? defaults->second.grouping : ShellGroupSpec{};
+        source = ViewState::SortSource::TypeDefault;
+    }
+    // A type with no registered order lists by name, as Explorer does.
+    if (columns.empty()) columns.push_back(SORTCOLUMN{PKEY_ItemNameDisplay, SORT_ASCENDING});
+    return SortFromColumns(columns, sort) ? source : ViewState::SortSource::None;
+}
+// Explorer's confirmed order for a folder without saved state of its own
+// becomes the expectation for the next unvisited folder of that type.
+void Learn(const GUID& type, const SortSpec& sort, const ShellGroupSpec& grouping) {
+    if (!sort.explicitOrder) return;
+    TypeDefaults learned;
+    learned.sort.push_back(SORTCOLUMN{sort.key, sort.direction});
+    learned.sort.insert(learned.sort.end(), sort.secondary.begin(), sort.secondary.end());
+    learned.grouping = grouping;
+    std::lock_guard lock(g_learnedMutex);
+    g_learned[type] = std::move(learned);
+}
+const wchar_t* Name(ViewState::SortSource source) {
+    switch (source) {
+    case ViewState::SortSource::Cached: return L"cached";
+    case ViewState::SortSource::Saved: return L"saved";
+    case ViewState::SortSource::Learned: return L"learned";
+    case ViewState::SortSource::TypeDefault: return L"type-default";
+    default: return L"none";
+    }
+}
+}
+
+void InitializeFolderSort(ViewState& state, const std::wstring& path, bool provisional = false,
+                          PCIDLIST_ABSOLUTE destination = nullptr) {
     state.instantInteractionSort.reset(); state.instantTreeSort.reset();
     state.sort = DefaultSort();
     state.sortInitialized = state.trackNativeSort = state.nativeSortPending = false;
+    state.sortPrediction = ViewState::SortSource::None;
     SortSpec cached;
     if (CachedFolderSort(state, path, cached, provisional ? &state.grouping : nullptr)) {
         state.sort = cached;
         state.sortInitialized = cached.explicitOrder;
         state.trackNativeSort = cached.explicitOrder;
+        if (provisional) state.sortPrediction = ViewState::SortSource::Cached;
     }
     if (provisional) {
+        // No snapshot of this folder yet: order its first rows as Explorer's
+        // view will (saved state, then type defaults), so they need not move
+        // when the view confirms. Registry-backed reads, warm in Explorer.
+        if (!state.sortInitialized && destination && IsTargetPath(path)) {
+            SortSpec predicted;
+            ShellGroupSpec grouping;
+            state.sortPrediction = SortForecast::Predict(destination, predicted, grouping, state.sortPredictionType);
+            if (state.sortPrediction != ViewState::SortSource::None) {
+                state.sort = std::move(predicted);
+                state.grouping = grouping;
+                state.sortInitialized = state.trackNativeSort = true;
+            }
+        }
         state.nativeSortPending = !state.sortInitialized;
         return;
     }
@@ -33478,8 +33783,129 @@ bool ForwardInlineMenuMessage(ViewState& state, UINT msg, WPARAM wParam, LPARAM 
     return false;
 }
 
+void MaybeDisplayEarlyDestination(HWND overlay, const std::wstring& destination, const wchar_t* reason,
+                                  bool shellDestination, const SharedPidl& destinationIdentity);
+void RollbackOptimisticNavigation(HWND overlay, const std::wstring& destination);
+LONGLONG QpcNow() { LARGE_INTEGER now{}; QueryPerformanceCounter(&now); return now.QuadPart; }
+
+// A folder that opens in this same view from a local disk, by Explorer's own
+// default action: the only case whose destination is known before Explorer
+// acts. Anything else (archives, namespace items, a new window, modifier
+// keys, removable or network volumes) keeps Explorer's normal order.
+bool EarlyOpenCandidate(const ViewState& state, int index) {
+    if (index < 0 || static_cast<size_t>(index) >= state.entries.size() || state.namespaceIdentities ||
+        !IsTargetPath(state.folderPath)) return false;
+    const Entry& e = state.entries[size_t(index)];
+    if (!e.folder || e.shellContainer || !state.folder || (e.attributes & FILE_ATTRIBUTE_SYSTEM) ||
+        !IsTargetPath(e.path) || e.treeDepth) return false;
+    size_t selected = 0;
+    for (size_t i = 0; i < state.selectedFlags.size() && selected < 2; ++i) selected += state.selectedFlags[i] != 0;
+    if (selected != 1) return false;
+    for (const int key : {VK_CONTROL, VK_SHIFT, VK_MENU}) if (GetKeyState(key) & 0x8000) return false;
+    CABINETSTATE cabinet{};
+    if (!ReadCabinetState(&cabinet, sizeof(cabinet)) || cabinet.fNewWindowMode) return false;
+    wchar_t root[MAX_PATH]{};
+    if (wcsncpy_s(root, e.path.c_str(), _TRUNCATE) || !PathStripToRootW(root)) return false;
+    const UINT drive = GetDriveTypeW(root);
+    return drive == DRIVE_FIXED || drive == DRIVE_RAMDISK;
+}
+
+// Hands Explorer the default action the click asked for, once: when the
+// early rows are published, or at once when there is nothing to wait for.
+void FinishEarlyOpen(ViewState& state) {
+    if (!state.earlyOpen) return;
+    auto open = std::move(*state.earlyOpen);
+    state.earlyOpen.reset();
+    if (state.token != open.token || !state.optimisticStartedAt ||
+        _wcsicmp(state.optimisticDestination.c_str(), open.destination.c_str())) return; // Superseded.
+    if (state.nativeHwnd != open.native || state.folderView.Get() != open.view.Get() ||
+        !TabOwnsActiveView(state) || g_unloading.load(std::memory_order_acquire)) {
+        // The view the click was meant for is gone: never leave its preview.
+        if (!g_unloading.load(std::memory_order_acquire)) RollbackOptimisticNavigation(state.hwnd, open.destination);
+        return;
+    }
+    // The rows are on screen before Explorer's navigation occupies this thread.
+    if (state.total && PresentationVisible(state)) UpdateWindow(state.hwnd);
+    const HWND owner = state.hwnd;
+    const auto lifetime = state.lifetimeToken;
+    state.openTimeline.invokeStart = QpcNow();
+    HRESULT hr;
+    {
+        NativeFileCommandScope commandScope(&state);
+        PipelineScope invocation(state.background, L"folder.early.invoke", state.token, 0);
+        hr = open.view->InvokeVerbOnSelection(nullptr);
+    }
+    auto* live = State(owner);
+    if (!live || live->lifetimeToken != lifetime) return;
+    live->openTimeline.invokeEnd = QpcNow();
+    if (FAILED(hr)) {
+        Wh_Log(L"[GPU selection] default command failed hr=0x%08X", static_cast<unsigned>(hr));
+        if (live->optimisticStartedAt && live->token == open.token)
+            RollbackOptimisticNavigation(owner, open.destination);
+    }
+}
+
+// Shows the clicked folder from its own listing, then lets Explorer navigate.
+// Returns false when it did not start; the caller then runs the normal path.
+bool BeginEarlyOpen(ViewState& state, int index) {
+    if (!EarlyOpenCandidate(state, index) || !state.folderView) return false;
+    const Entry& e = state.entries[size_t(index)];
+    const std::wstring destination = e.path;
+    // Explorer's identity of the child: its own folder object's identity plus
+    // the child parsed with the listing's facts (no disk access). The folder's
+    // saved view state is found through this identity, as Explorer finds it.
+    SharedPidl identity = e.shellIdentity;
+    if (!identity) {
+        PIDLIST_ABSOLUTE parent = nullptr, child = nullptr;
+        const ShellFindFacts facts{.attributes = e.attributes, .folder = true, .sizeKnown = e.byteSizeKnown,
+            .size = e.byteSize, .created = e.created, .accessed = e.accessed, .modified = e.lastWrite};
+        if (SUCCEEDED(SHGetIDListFromObject(state.folder.Get(), &parent)) &&
+            SUCCEEDED(ParseChildWithFindFacts(state.folder.Get(), parent, destination, facts, &child)))
+            identity = SharedPidl(child, TaskMemDeleter{});
+        else CoTaskMemFree(child);
+        CoTaskMemFree(parent);
+    }
+    if (!identity) return false;
+    ViewState::EarlyOpen open{state.folderView, state.nativeHwnd, 0, destination};
+    MaybeDisplayEarlyDestination(state.hwnd, destination, L"Open", true, identity);
+    if (!state.optimisticStartedAt || _wcsicmp(state.optimisticDestination.c_str(), destination.c_str())) return false;
+    open.token = state.token;
+    state.openTimeline.early = QpcNow();
+    state.openTimeline.deferred = !state.loaded;
+    state.earlyOpen = std::move(open);
+    // Rows already in memory were painted by the early display itself.
+    if (state.loaded || !state.directoryPending) FinishEarlyOpen(state);
+    return true;
+}
+
+// One line per click into a folder, once its rows are painted and Explorer's
+// view has confirmed it: where the time between the click and the folder went.
+void ReportOpenTimeline(ViewState& state) {
+    auto& t = state.openTimeline;
+    if (t.reported || !t.input || !t.paint || !t.rebind) return;
+    t.reported = true;
+    if (!g_perf.load(std::memory_order_relaxed)) return;
+    LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency);
+    const auto ms = [&](LONGLONG at) { return at ? double(at - t.input) * 1000.0 / double(frequency.QuadPart) : -1.0; };
+    Wh_Log(L"[GPU navigation] OPEN_TIMELINE early=%d waited-for-rows=%d selection-verified=%.1f early-display=%.1f "
+        L"rows-ready=%.1f explorer-invoke=%.1f..%.1f first-paint=%.1f explorer-confirmed=%.1f (ms since click) folder=%s",
+        t.early != 0, t.deferred, ms(t.verified), ms(t.early), ms(t.rows), ms(t.invokeStart), ms(t.invokeEnd),
+        ms(t.paint), ms(t.rebind), t.destination.c_str());
+}
+
+// Waiting ends with the first published rows, an enumeration error, or the
+// user's next input: a click never stays unanswered behind a slow listing.
+void ContinueEarlyOpen(ViewState& state) {
+    if (state.earlyOpen && (state.total || state.loaded || !state.directoryPending || state.enumerationError != ERROR_SUCCESS)) {
+        if (!state.openTimeline.rows) state.openTimeline.rows = QpcNow();
+        FinishEarlyOpen(state);
+    }
+}
+
 void Open(ViewState& state, int index, bool newTab = false) {
     WindowCallbackGuard callback;
+    state.openTimeline = {};
+    state.openTimeline.input = QpcNow();
     // Middle-click on the open folder's own row always takes the native path
     // below (it selects that row alone), even while a selection with inline
     // children is held.
@@ -33540,14 +33966,20 @@ void Open(ViewState& state, int index, bool newTab = false) {
         if (state.pendingNativeSelection) {state.deferredSelectionKeys.push_back(key); return;}
         if (!synced) return;
     }
+    state.openTimeline.verified = QpcNow();
+    state.openTimeline.destination = path;
     // Files, folders, drives and Recycle Bin items all delegate their selected
-    // group's default action to Shell. Navigation notifications own previews;
-    // activation never guesses a destination or forces a browser disposition.
+    // group's default action to Shell. A local folder opening in this view is
+    // shown from its own listing first; Explorer's default action still
+    // performs the navigation, and a different outcome replaces the preview.
+    if (!newTab && BeginEarlyOpen(state, index)) return;
     ComPtr<IShellView> native;
     if (FAILED(view.As(&native)) && state.shellBrowser)
         state.shellBrowser->QueryActiveShellView(&native);
     if (!current()) return;
+    state.openTimeline.invokeStart = QpcNow();
     const HRESULT hr=InvokeNativeFileKey(state,native.Get(),key);
+    state.openTimeline.invokeEnd = QpcNow();
     if (FAILED(hr)) Wh_Log(L"[GPU selection] %s command failed hr=0x%08X",
         newTab ? L"new-tab" : L"default",static_cast<unsigned>(hr));
 }
@@ -40452,6 +40884,13 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     WindowCallbackGuard callback;
     MessageProfileScope profileMessage(L"overlay",hwnd,msg,wParam);
     auto* s = State(hwnd);
+    // New input while a clicked folder is still listing: Explorer gets the
+    // click's navigation now, so nothing waits on a slow volume.
+    if (s && s->earlyOpen && (msg == WM_KEYDOWN || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
+            msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN || msg == WM_POINTERDOWN || msg == WM_MOUSEWHEEL)) {
+        FinishEarlyOpen(*s);
+        if (!(s = State(hwnd))) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
     if (s && s->inlineMenu) {
         LRESULT handled = 0;
         if (ForwardInlineMenuMessage(*s, msg, wParam, lParam, handled)) return handled;
@@ -41235,6 +41674,13 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         // F2 on a large set: Explorer now holds it; open the editor.
                         BeginRename(*live, live->selected, false, true);
                         continue;
+                    }
+                    if (key.key == VK_RETURN && !key.newTab && !key.modifiers) {
+                        // A click or Enter whose selection Explorer has just confirmed.
+                        live->openTimeline.verified = QpcNow();
+                        if (live->selected >= 0 && static_cast<size_t>(live->selected) < live->entries.size())
+                            live->openTimeline.destination = live->entries[size_t(live->selected)].path;
+                        if (BeginEarlyOpen(*live, live->selected)) break;
                     }
                     const HRESULT hr = InvokeNativeFileKey(*live,native.Get(),key);
                     if (FAILED(hr)) Wh_Log(L"[GPU selection] deferred %s command failed hr=0x%08X",
@@ -42101,6 +42547,10 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             s->pendingNavigationPaint = 0;
             s->navigationStartedAt = 0;
             s->shellViewConfirmedAt = 0;
+            if (s->openTimeline.input && !s->openTimeline.paint) {
+                s->openTimeline.paint = QpcNow();
+                ReportOpenTimeline(*s);
+            }
         }
         return 0;
     }
@@ -42754,6 +43204,9 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 s->visible && s->inScope && s->detailsViewActive &&
                 TabOwnsActiveView(*s) && IsWindowVisible(hwnd) && SuppressNativeContent(*s))
                 UpdateWindow(hwnd);
+            // A clicked folder's first rows are painted: Explorer may now navigate.
+            ContinueEarlyOpen(*s);
+            if (!(s = State(hwnd))) return 0;
             if (s->rowTransitionActive) return 0;
             if (!s->optimisticStartedAt && s->visible && s->nativePresentationPending &&
                 !ApplyNativePresentation(*s))
@@ -43953,6 +44406,7 @@ void ResetForNewDirectory(ViewState& state, const std::wstring& path,
                           bool cachedPreviewOnly,
                           const SharedPidl& destinationIdentity) {
     TraceUiState(state,L"ui.navigation.depart[layout,native,header,selected]");
+    state.earlyOpen.reset(); // A later navigation supersedes a click still listing.
     state.renamePreviewPath.clear(); state.renamePreviewName.clear(); state.renamePreviewToken = 0;
     state.nativeRenameText.clear(); state.nativeRenameToken = 0;
     state.nativeRenameHold = 0; state.nativeRenameSelectionDeferred = false;
@@ -43991,7 +44445,7 @@ void ResetForNewDirectory(ViewState& state, const std::wstring& path,
     state.clickPolicy = ReadShellClickPolicy();
     state.checkboxRevealStarted = {};
     state.visibilitySelectionSyncPending = false;
-    InitializeFolderSort(state, path, cachedPreviewOnly);
+    InitializeFolderSort(state, path, cachedPreviewOnly, cachedPreviewOnly ? destinationIdentity.get() : nullptr);
     state.nativeSelectionImportPending = false;
     state.nativeSelectionAllPending = false;
     state.nativeSelectionAllCount = -1;
@@ -45564,7 +46018,20 @@ void AttachView(HWND native, ComPtr<IFolderView2>& view,
             // The already-painted name snapshot belongs to this destination:
             // KEEP it. Resetting it here would recreate the 200ms blank wait.
             s->folder = folder;
+            const SortSpec predictedSort = s->sort;
+            const ShellGroupSpec predictedGrouping = s->grouping;
+            const auto prediction = std::exchange(s->sortPrediction, ViewState::SortSource::None);
             RefreshSortFromExplorer(*s, false, true);
+            if (prediction != ViewState::SortSource::None && s->sortInitialized) {
+                const bool hit = SameSort(predictedSort, s->sort) && SameShellGroup(predictedGrouping, s->grouping);
+                // Saved state is the folder's own; anything else teaches its type.
+                if (prediction != ViewState::SortSource::Saved && prediction != ViewState::SortSource::Cached && s->directoryFolderIdentity)
+                    SortForecast::Learn(SortForecast::FolderType(s->directoryFolderIdentity.get()), s->sort, s->grouping);
+                ++(hit ? s->sortPredictionHits : s->sortPredictionMisses);
+                if (g_perf.load(std::memory_order_relaxed))
+                    Wh_Log(L"[GPU sort] PREDICTION %s source=%s folder=%s", hit ? L"hit" : L"miss",
+                        SortForecast::Name(prediction), path.c_str());
+            }
             s->directoryFolderIdentity.reset();
             WatchDirectory(*s);
             // Revalidate on the confirmed binding. Path-only announcements
@@ -45641,9 +46108,15 @@ void AttachView(HWND native, ComPtr<IFolderView2>& view,
             ClearNavigationProbe(*s);
             SetTimer(overlay, kTimerId, 250, nullptr);
         }
-        if (changedView || changedPath || wasOutside)
+        if (changedView || changedPath || wasOutside) {
             Wh_Log(L"[GPU overlay] rebound tab-owned surface %p to %s (native=%p)",
                    overlay, path.c_str(), native);
+            auto& timeline = s->openTimeline;
+            if (timeline.input && !timeline.rebind && !_wcsicmp(timeline.destination.c_str(), path.c_str())) {
+                timeline.rebind = QpcNow();
+                ReportOpenTimeline(*s);
+            }
+        }
         if (s->visible) ApplyNativePresentation(*s);
         if ((changedView || changedPath || wasOutside) && IsWindow(overlay) && State(overlay)==s)
             PostMessageW(overlay,kMsgBindShellViewEvents,reinterpret_cast<WPARAM>(s->nativeHwnd),static_cast<LPARAM>(s->token));
@@ -46825,6 +47298,14 @@ bool HandleNativeFileKey(const MSG& msg, ViewState* owner) {
         auto* live=State(hwnd);
         if (!live || live->lifetimeToken!=lifetime || live->token!=viewToken ||
             live->nativeHwnd!=target) return true;
+        if (key.key==VK_RETURN && !key.modifiers) {
+            // Enter on a selected folder opens it as a click does.
+            live->openTimeline = {};
+            live->openTimeline.input = live->openTimeline.verified = QpcNow();
+            if (live->selected>=0 && static_cast<size_t>(live->selected)<live->entries.size())
+                live->openTimeline.destination = live->entries[size_t(live->selected)].path;
+            if (BeginEarlyOpen(*live, live->selected)) return true;
+        }
         const HRESULT hr=InvokeNativeFileKey(*live,native.Get(),key);
         if (FAILED(hr)) Wh_Log(L"[GPU selection] file shortcut failed key=0x%X hr=0x%08X",static_cast<unsigned>(key.key),static_cast<unsigned>(hr));
         return true;
@@ -48200,6 +48681,8 @@ BOOL Wh_ModInit() {
     return TRUE;
 }
 void Wh_ModAfterInit() {
+    // Folder types and their default views, read once off Explorer's UI threads.
+    SortForecast::Types();
     StartColdAttachObserver();
 }
 void Wh_ModSettingsChanged() {
@@ -48244,6 +48727,7 @@ void Wh_ModUninit() {
     ReleaseSRWLockExclusive(&g_tabRegistryLock);
     ShutDownFrames();
     ShutDownBackgroundWorkers();
+    SortForecast::Release();
     g_galleryFolderIdentity.reset();
     Theme::Publish({});
     g_systemRelativeTime.Reset();

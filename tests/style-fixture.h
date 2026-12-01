@@ -48,6 +48,14 @@ inline void WINAPI ShellSettings(LPSHELLSTATE value,DWORD mask,BOOL set) {
     if(mask & SSF_SHOWALLOBJECTS) value->fShowAllObjects=showHidden;
     if(mask & SSF_SHOWSUPERHIDDEN) value->fShowSuperHidden=showProtected;
 }
+// Folder Options' "Open each folder in its own window". Live Shell fixtures
+// pin the Windows default (same window) as they pin the click policy.
+inline thread_local bool newWindow=false;
+inline BOOL WINAPI CabinetState(CABINETSTATE* value,int length) {
+    const BOOL read=::ReadCabinetState(value,length);
+    if(read && (enabled || doubleClickPins)) value->fNewWindowMode=newWindow;
+    return read;
+}
 inline LONG WINAPI ShellRegistry(LPCWSTR path,LPCWSTR name,LPDWORD type,void* value,
         LPDWORD bytes,BOOL ignore,void* fallback,DWORD fallbackBytes) {
     if(!enabled) return ::SHRegGetUSValueW(path,name,type,value,bytes,ignore,fallback,fallbackBytes);
@@ -162,7 +170,7 @@ struct Session {
     Session() {enabled=true; highContrast=failApp=failSystem=false; dpi=96; wheel=3;
         activations=fontQueries=fillQueries=0; accentStatus=S_OK; accent=0xFF0078D7;
         themeQueries=systemColorQueries=accentQueries=0;
-        visibilityQueries=clickQueries=0; showHidden=showProtected=singleClick=false;
+        visibilityQueries=clickQueries=0; showHidden=showProtected=singleClick=newWindow=false;
         iconUnderline=2; browserUnderline=L"yes";
         window=RGB(255,255,255); text=RGB(0,0,0);
         appBg={255,24,24,24}; appFg={255,240,240,240}; appAccent={255,0x2E,0x7D,0x32};
@@ -183,3 +191,4 @@ struct Session {
 #define RoActivateInstance StyleFixture::Activate
 #define SHGetSetSettings StyleFixture::ShellSettings
 #define SHRegGetUSValueW StyleFixture::ShellRegistry
+#define ReadCabinetState StyleFixture::CabinetState

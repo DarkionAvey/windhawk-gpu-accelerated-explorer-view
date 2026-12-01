@@ -1,5 +1,9 @@
  # Changelog
 
+## 1.1.27
+- **IMPROVED** Opening a folder by clicking it, or with Enter, shows its contents right away instead of waiting for Explorer to switch folders (about a fifth of a second). It already worked this way when going back.
+- **IMPROVED** A folder opened for the first time appears in the order Explorer will use for it (its saved sort and grouping, or the default for its folder type), so items don't rearrange once Explorer catches up.
+
 ## 1.1.26
 - **ADDED** Anything that opens as a folder can now also be expanded in place: archives such as .zip files, the Recycle Bin, libraries, This PC, Control Panel and other special folders. Their items show, sort and open as they do when you open the folder itself, and the list updates when their contents change.
 - **ADDED** Themes can style the lines that connect an expanded folder to its items: width, color, opacity and solid, dashed or dotted lines, separately for resting lines, the line under the pointer and the line of the folder holding the current item. See THEMING.md.

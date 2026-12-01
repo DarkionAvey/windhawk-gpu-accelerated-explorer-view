@@ -71,6 +71,10 @@
   test. If a test fails only in parallel, find and isolate the shared state
   (private fixture, substituted API, per-process observation); never declare
   Serial to hide it, and never relax or retry an assertion.
+- To check the whole suite, run `test-mod.bat` (it keeps going after ordinary
+  failures and lists them all in one run). Do not run the full gate, fix the
+  first failure and rerun everything again one failure at a time. Use
+  focused `-Tests` runs only for the tests being changed.
 - After draft confirmation and before reporting a release, run the new test
   alone (`--test name`) and with the full suite at the default parallelism.
   The scripts derive it per machine
