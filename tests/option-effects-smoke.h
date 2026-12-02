@@ -224,8 +224,14 @@ struct Canvas {
             // The overlay's column fit (auto-fit) reaches OverlayProc, as on its window.
             for(MSG m{}; PeekMessageW(&m,state.hwnd,kMsgColumnFitReady,kMsgColumnFitReady,PM_REMOVE);)
                 OverlayProc(state.hwnd,m.message,m.wParam,m.lParam);
+            // Highlight opacities and colours are drawn from the palette the
+            // worker rebuilds after a settings change; wait for this revision's.
+            for(MSG m{}; PeekMessageW(&m,state.hwnd,kMsgPaletteReady,kMsgPaletteReady,PM_REMOVE);)
+                OverlayProc(state.hwnd,m.message,m.wParam,m.lParam);
             host.Pump(); ReceiveDirectoryResults(state);
-            return state.loaded && !state.directoryPending;},30000),"option canvas did not settle after a change");
+            const bool palette=!state.paletteRevision ||
+                (state.contrastPalette && state.contrastPalette->revision==state.paletteRevision);
+            return state.loaded && !state.directoryPending && palette;},30000),"option canvas did not settle after a change");
         AdvanceRowHeight(state,true); StopRowTransition(state); StopScrollAnimation(state);
         StopHoverAnimation(state); StopKeyboardSelectionAnimation(state); FinishColumnTransition(state);
         state.hovered=-1;
@@ -812,7 +818,14 @@ static void TestAppearance(const std::wstring& fixture) {
                 const RECT band=canvas.RowBand(other);
                 const int x=rtl ? 4 : client.right-Scale96(30,96);
                 const float expected=255.f*(selected ? std::min(100,both) : hover)/100.f;
-                Check(std::abs(image.Alpha(x,(band.top+band.bottom)/2)-expected)<=4.f,
+                const float actual=image.Alpha(x,(band.top+band.bottom)/2);
+                if(std::abs(actual-expected)>4.f)
+                    std::cout<<"HOVER rtl="<<rtl<<" selected="<<selected<<" hover="<<hover<<" both="<<both
+                        <<" expected="<<expected<<" actual="<<actual<<" x="<<x<<" band="<<band.top<<".."<<band.bottom
+                        <<" scroll="<<state.scrollNow<<" columns-moving="<<state.columnTransitionActive
+                        <<" at-startup="<<state.columnTransitionAtStartup<<" startup="<<state.startupAnimationsSuppressed
+                        <<" selection-fade="<<state.selectionFadeActive<<" rows-moving="<<state.rowTransitionActive<<std::endl;
+                Check(std::abs(actual-expected)<=4.f,
                     selected ? "hover over a selected item did not use its configured opacity" :
                                "hover highlight did not use the configured opacity");
             }

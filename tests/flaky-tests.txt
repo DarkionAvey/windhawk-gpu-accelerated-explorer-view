@@ -8,3 +8,4 @@ created-item-rename
 pane-resize-presentation-grid
 inline-dirs-live-clipboard-commands
 icon-queue-isolation
+graphics-isolation

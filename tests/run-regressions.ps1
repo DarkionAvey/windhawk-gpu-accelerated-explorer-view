@@ -245,6 +245,16 @@ try {
                 }
                 $unknown = @($Tests | Where-Object { $_ -ne 'unload' -and !$known.ContainsKey($_) })
                 if ($unknown.Count) { throw "Unknown regression(s): $($unknown -join ', ')" }
+                # Known-flaky tests (tests/flaky-tests.txt) start first, so a
+                # run that ends on one of them ends early. Order is otherwise
+                # kept; Serial entries still run after every Parallel one.
+                $flakyList = Join-Path $testDirectory 'flaky-tests.txt'
+                if (Test-Path -LiteralPath $flakyList) {
+                    $flaky = @(Get-Content -LiteralPath $flakyList | ForEach-Object { $_.Trim() } |
+                        Where-Object { $_ -and !$_.StartsWith('#') })
+                    $testTasks = @($testTasks | Where-Object { $flaky -contains $_.Name }) +
+                        @($testTasks | Where-Object { $flaky -notcontains $_.Name })
+                }
             }
         }
         Invoke-RegressionGate -Tasks $testTasks -OutputDirectory $outputDirectory -Jobs $Jobs -TimeoutSeconds $TestTimeoutSeconds -ObserveInterference -Diagnostic:$Diagnostic -ProgressAction $ProgressAction

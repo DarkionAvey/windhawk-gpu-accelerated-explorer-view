@@ -1,5 +1,11 @@
  # Changelog
 
+## 1.1.28
+- **IMPROVED** When a new window or tab opens a folder, the columns now glide to their fitted widths instead of jumping.
+
+- **FIXED** Explorer could freeze and restart when opening a window together with other mods that add content to the Home page (for example "Devices and drives in Explorer Home").
+- **FIXED** Opening a folder from Home, or in a new window or tab, no longer flashes Explorer's own file list or a black area before the view appears.
+
 ## 1.1.27
 - **IMPROVED** Opening a folder by clicking it, or with Enter, shows its contents right away instead of waiting for Explorer to switch folders (about a fifth of a second). It already worked this way when going back.
 - **IMPROVED** A folder opened for the first time appears in the order Explorer will use for it (its saved sort and grouping, or the default for its folder type), so items don't rearrange once Explorer catches up.

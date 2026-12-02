@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.27
+// @version         1.1.28
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -1132,6 +1132,10 @@ constexpr wchar_t kViewToggleOwnerProperty[] = L"WindhawkExplorerGpuViewToggleOw
 constexpr wchar_t kDragPreviewProperty[] = L"WindhawkGpuDragPreview";
 constexpr wchar_t kRenameEditorProperty[] = L"WindhawkExplorerGpuRenameEditor"; // Frame-child EDIT in a GPU stack.
 constexpr wchar_t kSuppressedHostProperty[] = L"WindhawkGpuSuppressedFolderHost";
+// A suppressed host kept visible until its new overlay's first frame: its
+// lists are collapsed, so the view's own background shows (hiding the host
+// with nothing composited yet shows black while Explorer holds the thread).
+constexpr wchar_t kNativeHostHeldProperty[] = L"WindhawkGpuNativeHostHeld";
 constexpr wchar_t kNativeViewportProperty[] = L"WindhawkGpuNativeViewport";
 constexpr wchar_t kNativeVisibilityIntentProperty[] = L"WindhawkGpuNativeVisibilityIntent";
 constexpr wchar_t kNativeLayoutQueuedProperty[] = L"WindhawkGpuNativeLayoutQueued";
@@ -4538,6 +4542,9 @@ struct ViewState : FolderModel {
     unsigned long long horizontalScrollbarAdmittedSequence = 0;
     bool columnVerticalBarVisible = false; // Last layout's scrollbar clearance.
     bool columnTransitionActive = false;
+    // A column fit started while startup animations are suppressed: the
+    // first-folder auto-fit still glides from the initial widths.
+    bool columnTransitionAtStartup = false;
     bool columnTransitionSpring = false;
     bool columnModeTransition = false;
     bool columnPresentationPending = false; // Settled geometry must be accepted by rendering.
@@ -5451,6 +5458,14 @@ struct ViewState : FolderModel {
     const unsigned long long lifetimeToken = g_nextToken.fetch_add(1);
     ULONGLONG startupStartedAt = 0;
     ULONGLONG firstContentSubmittedAt = 0;
+    // The presenter has put this overlay's first content frame on its surface
+    // (its receipt), not merely accepted a scene.
+    bool firstFramePresented = false;
+    // Attached while Explorer shows or paints the view (cold start, a folder
+    // opened from Home): until its first frame the overlay stays hidden and
+    // the view's host is held visible with collapsed lists, so neither black
+    // nor native items show while Explorer's navigation holds the thread.
+    bool holdUntilFirstFrame = false;
     // Armed only for a newly attached tab, never by refresh/provider results.
     // Explicit view input/commands or departure from its first folder ends it.
     bool startupAnimationsSuppressed = false;
@@ -5704,7 +5719,7 @@ struct SwipeFeedbackSnapshot {
     X(itemsPerRow) X(itemWidth) X(columns) X(columnEpoch) X(propertyEpoch) X(columnContentWidth) \
     X(imageMemoryAllowance) X(imageCacheFloor) \
     X(scrollbarLayoutMotion) X(columnVerticalBarVisible) X(horizontalScroll) X(horizontalScrollbarAdmitted) X(horizontalScrollbarPublished) \
-    X(columnTransitionActive) X(columnTransitionSpring) \
+    X(columnTransitionActive) X(columnTransitionSpring) X(columnTransitionAtStartup) \
     X(columnModeTransition) X(columnPresentationPending) X(columnHeaderFrom) X(columnHeaderTo) \
     X(columnTransitionStartedQpc) X(columnMotion) X(disappearingColumns) X(columnDragArmed) X(columnDragActive) \
     X(columnDragKey) X(columnDragSource) X(columnDragDestination) X(columnDragPointerX) X(columnDragGrabOffset) \
@@ -6378,8 +6393,8 @@ float EaseOutCubic(float progress) {
 
 float UiTransitionProgress(const ViewState& state, LARGE_INTEGER started,
                            ULONGLONG durationMs = kUiTransitionDurationMs,
-                           LARGE_INTEGER sampled = {}) {
-    if (state.startupAnimationsSuppressed || !started.QuadPart || state.qpcFrequency <= 0.) return 1.f;
+                           LARGE_INTEGER sampled = {}, bool duringStartup = false) {
+    if ((state.startupAnimationsSuppressed && !duringStartup) || !started.QuadPart || state.qpcFrequency <= 0.) return 1.f;
     LARGE_INTEGER now=sampled;
     if (!now.QuadPart) QueryPerformanceCounter(&now);
     const double elapsedMs = (now.QuadPart - started.QuadPart) *
@@ -7448,9 +7463,10 @@ BOOL SetPresentationVisibility(HWND hwnd, bool visible, bool asynchronous = fals
         (asynchronous ? SWP_ASYNCWINDOWPOS : 0));
 }
 
+// Suppressed and hidden. A held host (kNativeHostHeldProperty) stays visible.
 bool IsSuppressedNativeHost(HWND hwnd) {
     const HWND owner = static_cast<HWND>(GetPropW(hwnd, kSuppressedHostProperty));
-    return owner && IsWindow(owner);
+    return owner && IsWindow(owner) && !GetPropW(hwnd, kNativeHostHeldProperty);
 }
 void RecordNativeVisibilityIntent(HWND hwnd, bool visible) {
     if (!t_nativeVisibilityInternal)
@@ -7713,6 +7729,7 @@ LRESULT CALLBACK NativeHostSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
     }
     if (msg == WM_NCDESTROY) {
         RemovePropW(hwnd, kSuppressedHostProperty);
+        RemovePropW(hwnd, kNativeHostHeldProperty);
         RemovePropW(hwnd, kNativeVisibilityIntentProperty);
         RemovePropW(hwnd, kNativeLayoutQueuedProperty);
         RemoveWindowSubclass(hwnd, NativeHostSubclass, id);
@@ -7722,7 +7739,8 @@ LRESULT CALLBACK NativeHostSubclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         if (msg == WM_WINDOWPOSCHANGING && lp) {
             auto& position = *reinterpret_cast<WINDOWPOS*>(lp);
             position.flags = ConstrainNativePosition(hwnd, position.flags, false);
-        } else if (msg == WM_STYLECHANGING && wp == static_cast<WPARAM>(GWL_STYLE) && lp) {
+        } else if (msg == WM_STYLECHANGING && wp == static_cast<WPARAM>(GWL_STYLE) && lp &&
+                   !GetPropW(hwnd, kNativeHostHeldProperty)) {
             auto& style = *reinterpret_cast<STYLESTRUCT*>(lp);
             if ((style.styleOld ^ style.styleNew) & WS_VISIBLE)
                 RecordNativeVisibilityIntent(hwnd, (style.styleNew & WS_VISIBLE) != 0);
@@ -7983,11 +8001,17 @@ bool SuppressNativeContent(ViewState& state, HWND native = nullptr) {
                     return TRUE;
                 }, reinterpret_cast<LPARAM>(&state));
                 PreserveNativeContentLayout(state, native, host);
-                return !(GetWindowLongPtrW(host, GWL_STYLE) & WS_VISIBLE);
+                return GetPropW(host, kNativeHostHeldProperty) || !(GetWindowLongPtrW(host, GWL_STYLE) & WS_VISIBLE);
             }
             ++it;
         }
     }
+    // A new overlay with no frame yet holds the host visible (lists collapsed
+    // below); ReleaseHeldNativeHosts hides it with the first presented frame.
+    // The presenter lane can start after this first suppression; either way
+    // the overlay's first frame (receipt, or a direct paint) releases it.
+    // A minimized frame shows nothing, so there is no gap to cover.
+    const bool hold = state.holdUntilFirstFrame && !state.presentationOnly && !PresentationMinimized(state);
     const bool wasVisible = (GetWindowLongPtrW(host, GWL_STYLE) & WS_VISIBLE) != 0 ||
         (PresentationMinimized(state) && NativeViewAvailable(native));
     if (!SetPropW(host, kSuppressedHostProperty, state.hwnd)) return false;
@@ -8000,15 +8024,17 @@ bool SuppressNativeContent(ViewState& state, HWND native = nullptr) {
     }
     // Save ownership before the visibility transaction can reenter a message.
     state.suppressedNativeHosts.push_back({host, state.frameHwnd, wasVisible});
-    SetPresentationVisibility(host, false);
+    if (hold && wasVisible) SetPropW(host, kNativeHostHeldProperty, reinterpret_cast<HANDLE>(1));
+    else SetPresentationVisibility(host, false);
     EnumChildWindows(native, [](HWND child, LPARAM context) -> BOOL {
         SuppressNativeViewport(*reinterpret_cast<ViewState*>(context), child);
         return TRUE;
     }, reinterpret_cast<LPARAM>(&state));
     PreserveNativeContentLayout(state, native, host);
     if (g_perf.load(std::memory_order_relaxed))
-        Wh_Log(L"[GPU host] HIDDEN host=%p native=%p owner=%p", host, native, state.hwnd);
-    return !(GetWindowLongPtrW(host, GWL_STYLE) & WS_VISIBLE);
+        Wh_Log(L"[GPU host] %s host=%p native=%p owner=%p", GetPropW(host, kNativeHostHeldProperty) ? L"HELD" : L"HIDDEN",
+            host, native, state.hwnd);
+    return GetPropW(host, kNativeHostHeldProperty) || !(GetWindowLongPtrW(host, GWL_STYLE) & WS_VISIBLE);
 }
 
 void RestoreNativeContent(ViewState& state) {
@@ -8061,6 +8087,7 @@ void RestoreNativeContent(ViewState& state) {
         const bool requestedVisible = selectedMinimizedHost ||
             GetPropW(item.host, kNativeVisibilityIntentProperty) == reinterpret_cast<HANDLE>(1);
         RemovePropW(item.host, kSuppressedHostProperty);
+        RemovePropW(item.host, kNativeHostHeldProperty);
         RemovePropW(item.host, kNativeVisibilityIntentProperty);
         RemovePropW(item.host, kNativeLayoutQueuedProperty);
         const BOOL restored = SetPresentationVisibility(item.host, requestedVisible);
@@ -8071,6 +8098,30 @@ void RestoreNativeContent(ViewState& state) {
                 item.host, state.hwnd, requestedVisible, visible, restored, error);
     }
     state.emptyNative = false;
+}
+
+// The overlay's first frame is presented: hide the hosts held visible until
+// now, in the same message that shows the overlay.
+void ReleaseHeldNativeHosts(ViewState& state) {
+    for (const auto& item : state.suppressedNativeHosts) {
+        if (!IsWindow(item.host) || !RemovePropW(item.host, kNativeHostHeldProperty) ||
+            GetPropW(item.host, kSuppressedHostProperty) != state.hwnd) continue;
+        SetPresentationVisibility(item.host, false);
+        if (g_perf.load(std::memory_order_relaxed))
+            Wh_Log(L"[GPU host] HIDDEN host=%p owner=%p (first frame)", item.host, state.hwnd);
+    }
+}
+
+bool ApplyNativePresentation(ViewState& state);
+// The overlay's first frame is on its surface: show the overlay held hidden
+// until now (ApplyNativePresentation), then hide the hosts held visible.
+void CompleteFirstFrame(ViewState& state) {
+    if (state.firstFramePresented) return;
+    state.firstFramePresented = true;
+    if (!std::exchange(state.holdUntilFirstFrame, false)) return;
+    if (state.visible && state.inScope && TabOwnsActiveView(state) && !PresentationVisible(state))
+        ApplyNativePresentation(state);
+    if (PresentationVisible(state) || !state.visible || !state.inScope) ReleaseHeldNativeHosts(state);
 }
 
 // Each tab owns a distinct HWND, swap chain and ViewState. All overlay HWNDs
@@ -19185,6 +19236,7 @@ void StopColumnTransition(ViewState& state) {
     if (viewMode) state.headerPx = state.columnHeaderTo;
     state.columnModeTransition = false;
     state.columnTransitionActive = false;
+    state.columnTransitionAtStartup = false;
     state.columnMotion.clear();
     state.disappearingColumns.clear();
     for (auto& column : state.columns) column.opacity = 1.f;
@@ -19206,14 +19258,16 @@ float EaseColumnReorder(float progress) {
         kColumnReorderSpring * t * t;
 }
 
+// fit: a column fit (auto-fit on arrival included), the one column change
+// that animates while other startup motion is suppressed.
 void StartColumnTransition(ViewState& state,
                            const std::vector<ExplorerColumn>& previous,
-                           bool spring = false, bool viewMode = false) {
+                           bool spring = false, bool viewMode = false, bool fit = false) {
     PipelineScope pipeline(state.background,L"columns.transition",previous.size(),state.columns.size());
     const float headerFrom = state.headerPx;
     StopColumnTransition(state);
     state.scrollbarLayoutMotion.columnMode = false;
-    if (state.startupAnimationsSuppressed || !state.visible || !state.detailsViewActive ||
+    if ((state.startupAnimationsSuppressed && !fit) || !state.visible || !state.detailsViewActive ||
         (!state.columnsView && !viewMode) ||
         (!viewMode && (previous.empty() || state.columns.empty()))) return;
     const float headerTo = state.columnsView ?
@@ -19273,6 +19327,7 @@ void StartColumnTransition(ViewState& state,
     if (!changed) { state.columnMotion.clear(); return; }
     StopKeyboardSelectionAnimation(state);
     state.columnTransitionActive = true;
+    state.columnTransitionAtStartup = state.startupAnimationsSuppressed;
     state.columnPresentationPending = true;
     state.columnTransitionSpring = spring && !viewMode;
     state.columnModeTransition = viewMode;
@@ -19292,7 +19347,8 @@ void PlaceDraggedColumn(ViewState& state);
 
 bool AdvanceColumnTransition(ViewState& state) {
     if (!state.columnTransitionActive) return false;
-    const float progress = UiTransitionProgress(state, state.columnTransitionStartedQpc);
+    const float progress = UiTransitionProgress(state, state.columnTransitionStartedQpc, kUiTransitionDurationMs, {},
+        state.columnTransitionAtStartup);
     const float eased = state.columnTransitionSpring ?
         EaseColumnReorder(progress) : EaseOutCubic(progress);
     const bool viewMode = state.columnModeTransition;
@@ -20554,7 +20610,7 @@ void RefitColumns(ViewState& state, const std::vector<ExplorerColumn>& previous)
         column.start += state.horizontalScroll - previousScroll;
         column.end += state.horizontalScroll - previousScroll;
     }
-    StartColumnTransition(state, from);
+    StartColumnTransition(state, from, false, false, true);
     state.widthCache.clear();
     state.measuredNameIndex = -1;
     Redraw(state);
@@ -28615,6 +28671,8 @@ void Paint(ViewState& state) {
                 PipelineEvent(*state.background,{.operation=L"view.mode.commit",.a=state.token,
                     .b=state.layoutNativeMode,.v={static_cast<double>(state.layoutIconSize),static_cast<double>(state.total)}});
             }
+            // Without a presenter lane this paint itself put the frame on screen.
+            if (!state.presentationOnly && !state.presenter && visibleContent) CompleteFirstFrame(state);
             if (!state.presentationOnly && !state.firstContentSubmittedAt && visibleContent) {
                 state.firstContentSubmittedAt = GetTickCount64();
                 QueueFeatureInitialization(state);
@@ -34488,7 +34546,8 @@ void UpdateDirectory(ViewState& state) {
     }
 }
 
-void ScanShellWindow(HWND explorerFrame, HWND requestedTab = nullptr, HWND expectedNative = nullptr);
+void ScanShellWindow(HWND explorerFrame, HWND requestedTab = nullptr, HWND expectedNative = nullptr,
+                     IShellBrowser* knownBrowser = nullptr);
 
 ViewState* State(HWND hwnd) {
     // A process-wide foreground/WinEvent can name another Explorer UI thread.
@@ -34754,6 +34813,16 @@ bool ApplyNativePresentation(ViewState& state) {
     if (!PositionOverlayOverNative(state)) {
         // Pending native geometry/suppression must not turn GPU mode off.
         // PositionOverlayOverNative preserves the surface and owns the paced retry.
+        return true;
+    }
+    // A new overlay has no pixels yet, and a child window without a
+    // redirection surface shows black until its first frame: a long wait
+    // when Explorer's own navigation holds this thread. Keep it hidden (its
+    // native host is held visible with collapsed lists, SuppressNativeContent)
+    // and keep presentation pending so the presenter still draws; the first
+    // presented frame shows it (CompleteFirstFrame).
+    if (!PresentationVisible(state) && state.holdUntilFirstFrame) {
+        state.nativePresentationPending = true;
         return true;
     }
     if (!PresentationVisible(state))
@@ -37775,17 +37844,45 @@ void HandleColdAttach(HWND frame, HWND requestedTab = nullptr) {
     RemovePropW(key, kBootstrapQueuedProperty);
 }
 
-template<class Scan = decltype(&ScanShellWindow)>
-void AttachBeforeFirstNativePaint(HWND child, Scan scan = ScanShellWindow) {
+void PostColdAttach(HWND frame, HWND requestedTab = nullptr);
+// Set while a view is attached from inside Explorer's show/paint of it: the
+// new overlay holds the view's host until its first frame (holdUntilFirstFrame).
+thread_local bool t_coldViewAttach = false;
+// Explorer's tab window returns its own IShellBrowser for this message
+// (CWM_GETISHELLBROWSER, used by Shell extensions); no reference is added.
+constexpr UINT kGetShellBrowserMessage = WM_USER + 7;
+// A paint is dispatched inside other code (DirectUI's UpdateWindow, sent
+// messages). Shell discovery through ShellWindows calls other threads' objects
+// and, from here, can wait on a thread that is itself waiting on this one
+// (observed with Home page WinUI content). Attach before the first native
+// frame only through the tab's own browser, which lives on this thread;
+// otherwise the full scan runs from the frame's queued wake.
+void ScanFromPaint(HWND frame, HWND tab, HWND native) {
+    const HWND requested = tab == frame ? nullptr : tab;
+    ComPtr<IShellBrowser> browser;
+    if (GetWindowThreadProcessId(tab, nullptr) == GetCurrentThreadId())
+        browser = reinterpret_cast<IShellBrowser*>(SendMessageW(tab, kGetShellBrowserMessage, 0, 0));
+    if (browser) ScanShellWindow(frame, requested, native, browser.Get());
+    if (!OverlayForTab(tab)) PostColdAttach(frame, requested);
+}
+
+// showing: Explorer is making the file list visible (WM_WINDOWPOSCHANGING with
+// SWP_SHOWWINDOW). Navigating from Home creates and shows a new classic view
+// before its first paint; attaching here collapses the list before it is ever
+// on screen. An attempt here that cannot confirm the view yet leaves the
+// first paint free to try again.
+template<class Scan = decltype(&ScanFromPaint)>
+void AttachBeforeFirstNativePaint(HWND child, Scan scan = ScanFromPaint, bool showing = false) {
     if (!child || g_unloading.load(std::memory_order_relaxed) ||
         !g_textRuntimeReady.load(std::memory_order_acquire)) return;
     wchar_t cls[64]{};
     if (!GetClassNameW(child,cls,ARRAYSIZE(cls))) return;
-    HWND native=child;
-    if (!_wcsicmp(cls,L"DirectUIHWND") || !_wcsicmp(cls,L"SysListView32")) {
-        native=GetParent(child);
-        if (!GetClassNameW(native,cls,ARRAYSIZE(cls))) return;
-    }
+    // Only a file list's own show or paint. Home hosts WinUI content in the
+    // same view window and has no list to replace; it is scanned normally,
+    // without Shell queries inside its content's paint.
+    if (_wcsicmp(cls,L"DirectUIHWND") && _wcsicmp(cls,L"SysListView32")) return;
+    const HWND native=GetParent(child);
+    if (!GetClassNameW(native,cls,ARRAYSIZE(cls))) return;
     if (_wcsicmp(cls,L"SHELLDLL_DefView") || GetPropW(native,kColdAttachPaintCheckedProperty) ||
         GetPropW(native,kColdAttachPaintPendingProperty) ||
         !IsWindowVisible(native) || GetWindowThreadProcessId(native,nullptr)!=GetCurrentThreadId()) return;
@@ -37795,10 +37892,15 @@ void AttachBeforeFirstNativePaint(HWND child, Scan scan = ScanShellWindow) {
     if (!IsWindow(tab) || OverlayForTab(tab)) return;
     // ScanShellWindow guards reentry. Rearm unresolved discovery on Shell readiness.
     if (!SetPropW(native,kColdAttachPaintPendingProperty,reinterpret_cast<HANDLE>(1))) return;
-    scan(frame,tab,native);
+    {
+        ScopedFlag coldView(t_coldViewAttach);
+        scan(frame,tab,native);
+    }
+    const bool attached=OverlayForTab(tab)!=nullptr;
+    if (showing && !attached) RemovePropW(native,kColdAttachPaintPendingProperty);
     if (g_perf.load(std::memory_order_relaxed))
-        Wh_Log(L"[GPU startup] COLD_PREPAINT frame=%p tab=%p native=%p attached=%d",
-            frame,tab,native,OverlayForTab(tab)!=nullptr);
+        Wh_Log(L"[GPU startup] COLD_PREPAINT frame=%p tab=%p native=%p attached=%d at=%s",
+            frame,tab,native,attached,showing ? L"show" : L"paint");
 }
 
 LRESULT CALLBACK ColdAttachPaintHook(int code, WPARAM wp, LPARAM lp) {
@@ -37806,6 +37908,9 @@ LRESULT CALLBACK ColdAttachPaintHook(int code, WPARAM wp, LPARAM lp) {
     if (code>=0 && lp) {
         const auto& msg=*reinterpret_cast<const CWPSTRUCT*>(lp);
         if (msg.message==WM_PAINT) AttachBeforeFirstNativePaint(msg.hwnd);
+        else if (msg.message==WM_WINDOWPOSCHANGING && msg.lParam &&
+                 (reinterpret_cast<const WINDOWPOS*>(msg.lParam)->flags & SWP_SHOWWINDOW))
+            AttachBeforeFirstNativePaint(msg.hwnd, ScanFromPaint, true);
     }
     return CallNextHookEx(nullptr,code,wp,lp);
 }
@@ -37828,7 +37933,7 @@ LRESULT CALLBACK ColdAttachGetMessageHook(int code, WPARAM removal, LPARAM data)
     return CallNextHookEx(nullptr, code, removal, data);
 }
 
-void PostColdAttach(HWND frame, HWND requestedTab = nullptr) {
+void PostColdAttach(HWND frame, HWND requestedTab) {
     if(!PrepareTextRuntime()) return; // Pending cold-attach retries retain demand on failure.
     // The observer is the only writer setting this property; the owner STA
     // clears it after handling the queued scan, including failure paths.
@@ -39545,7 +39650,11 @@ bool StartPresentation(ViewState& state) {
     if(!EnsureDirectoryWorker(state,true) || !StartTabWorker(state.background,state.background->presentation,
         PresentationWorkerProc,THREAD_PRIORITY_NORMAL)) {
         state.background->presentationSnapshots.store(false,std::memory_order_release);
-        state.background->presenter.reset(); return false;
+        state.background->presenter.reset();
+        // No lane can draw the hidden overlay: stop waiting for its first
+        // frame so the overlay shows and paints on this thread.
+        CompleteFirstFrame(state);
+        return false;
     }
     lane->wake=state.background->presentation.wake; state.presenter=lane;
     state.graphicsReady=true; state.graphicsSuspended=false;
@@ -39708,6 +39817,7 @@ void ConsumePresentation(ViewState& state) {
         // it. A loading frame or a departing-directory receipt cannot.
         if(!state.firstContentSubmittedAt) state.firstContentSubmittedAt=GetTickCount64();
         state.preparingTab=false;
+        CompleteFirstFrame(state);
         if(state.deferColumnProviders) {
             state.deferColumnProviders=false; state.lastColumnsProbe=0;
             PipelineEvent(*state.background,{.operation=L"columns.providers.ready[step,dirty,rows,first]",
@@ -46141,6 +46251,7 @@ void AttachView(HWND native, ComPtr<IFolderView2>& view,
     auto* s = new ViewState();
     s->startupStartedAt = GetTickCount64();
     s->startupAnimationsSuppressed = true;
+    s->holdUntilFirstFrame = t_coldViewAttach;
     s->nativeHwnd = native;
     s->frameHwnd = frame;
     s->activeTabHost = tabHost;
@@ -46185,7 +46296,7 @@ void AttachView(HWND native, ComPtr<IFolderView2>& view,
     SetTimer(overlay, kTimerId, 250, nullptr);
 }
 
-void ScanShellWindow(HWND explorerFrame, HWND requestedTab, HWND expectedNative) {
+void ScanShellWindow(HWND explorerFrame, HWND requestedTab, HWND expectedNative, IShellBrowser* knownBrowser) {
     if (g_unloading.load() || !g_textRuntimeReady.load(std::memory_order_acquire) || !IsWindow(explorerFrame) ||
         GetPropW(explorerFrame, kShellScanProperty)) return;
     struct ScanGuard {
@@ -46312,23 +46423,36 @@ void ScanShellWindow(HWND explorerFrame, HWND requestedTab, HWND expectedNative)
             }
         }
     }
+    // ShellWindows is a process-wide registry on another thread; its entries
+    // are proxies to other windows' threads. A browser handed over by this
+    // thread's own tab (knownBrowser) needs none of those cross-thread calls.
     ComPtr<IShellWindows> wins;
-    const HRESULT windowsResult = CoCreateInstance(CLSID_ShellWindows,nullptr,CLSCTX_ALL,
-                                IID_PPV_ARGS(&wins));
-    if (g_unloading.load(std::memory_order_acquire)) return;
-    stage.Mark(L"CoCreate ShellWindows");
-    if (FAILED(windowsResult) || !wins) return;
     long count=0;
-    const HRESULT countResult = wins->get_Count(&count);
-    if (g_unloading.load(std::memory_order_acquire)) return;
-    stage.Mark(L"ShellWindows get_Count");
-    if (FAILED(countResult)) return;
+    if (!knownBrowser) {
+        const HRESULT windowsResult = CoCreateInstance(CLSID_ShellWindows,nullptr,CLSCTX_ALL,
+                                    IID_PPV_ARGS(&wins));
+        if (g_unloading.load(std::memory_order_acquire)) return;
+        stage.Mark(L"CoCreate ShellWindows");
+        if (FAILED(windowsResult) || !wins) return;
+        const HRESULT countResult = wins->get_Count(&count);
+        if (g_unloading.load(std::memory_order_acquire)) return;
+        stage.Mark(L"ShellWindows get_Count");
+        if (FAILED(countResult)) return;
+    }
     // Newly registered tabs are usually at the end. Prefer them, and never
     // impose a process-wide 64-tab discovery ceiling.
-    for (long i = count; i-- > 0;) {
+    for (long i = knownBrowser ? 1 : count; i-- > 0;) {
         if (g_unloading.load(std::memory_order_acquire)) return;
-        VARIANT index{}; index.vt=VT_I4; index.lVal=i;
         ComPtr<IDispatch> disp;
+        ComPtr<IShellBrowser> shellBrowser;
+        if (knownBrowser) {
+            shellBrowser = knownBrowser;
+            // The tab's own automation object, for navigation events.
+            ComPtr<IServiceProvider> services;
+            if (SUCCEEDED(shellBrowser.As(&services)))
+                services->QueryService(SID_SWebBrowserApp, IID_PPV_ARGS(&disp));
+        } else {
+        VARIANT index{}; index.vt=VT_I4; index.lVal=i;
         if (FAILED(wins->Item(index,disp.GetAddressOf())) || !disp) {
             stage.Mark(L"ShellWindows Item (failed)");
             continue;
@@ -46344,13 +46468,13 @@ void ScanShellWindow(HWND explorerFrame, HWND requestedTab, HWND expectedNative)
             reinterpret_cast<HWND>(browserHwnd)!=explorerFrame) continue;
         ComPtr<IServiceProvider> provider;
         if (FAILED(disp.As(&provider)) || !provider) continue;
-        ComPtr<IShellBrowser> shellBrowser;
         if (FAILED(provider->QueryService(SID_STopLevelBrowser,
             IID_PPV_ARGS(&shellBrowser))) || !shellBrowser) {
             stage.Mark(L"QueryService (failed)");
             continue;
         }
         stage.Mark(L"QueryService");
+        }
         // ShellWindows exposes one entry per Explorer tab but each entry's
         // IWebBrowser2::HWND is the same frame. Reject other tab browsers
         // before view/property COM work, including explicit cold preparation.
@@ -46407,7 +46531,7 @@ void ScanShellWindow(HWND explorerFrame, HWND requestedTab, HWND expectedNative)
             AttachView(native,view,folder,shellBrowser,path,preparing);
             stage.Mark(L"AttachView discovered tab");
             if (HWND overlay = OverlayForTab(targetTab))
-                if (ViewState* state = State(overlay))
+                if (ViewState* state = State(overlay); state && disp)
                     BindShellAutomation(*state, disp.Get());
             stage.Mark(L"AttachShellAutomationEvents/SelectionChanged");
         } else if (HWND overlay = OverlayForTab(targetTab)) {

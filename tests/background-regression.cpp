@@ -25,6 +25,7 @@
 #include "repaint-fixture.h"
 #include "layered-pixels-fixture.h"
 #include "view-state-fixture.h"
+#include "shell-windows-fixture.h"
 #include GPU_OVERLAY_SOURCE
 // Only the mod's own repaint requests are recorded; test code calls USER directly.
 #undef InvalidateRect
@@ -2146,6 +2147,7 @@ static void TestPreviewInput() {
 #include "provider-navigation-smoke.h"
 #include "open-latency-smoke.h"
 #include "open-latency-benchmark.h"
+#include "cold-view-switch-smoke.h"
 #include "special-view-smoke.h"
 #include "paste-focus-smoke.h"
 #include "selection-ui-smoke.h"

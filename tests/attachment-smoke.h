@@ -1,4 +1,4 @@
-// Exercise production attachment, messages, rendering, and native suppression
+﻿// Exercise production attachment, messages, rendering, and native suppression
 // together. Only the Shell view's COM responses are substituted; file I/O and
 // the renderer are real. All test windows stay off screen and never take focus.
 #include <functional>
@@ -182,6 +182,21 @@ static void TestColdAttachWake() {
     std::cout << "PASS: startup wake survives message filtering without DispatchMessage or input, including minimized enable and repeated observer shutdown/restart\n";
 }
 
+static bool CollapsedNativeViewport(HWND list, const RECT& intent) {
+    const auto* viewport=static_cast<const ViewState::NativeViewportOwnership*>(GetPropW(list,kNativeViewportProperty));
+    RECT actual{}; GetClientRect(list,&actual);
+    return viewport && !IsWindowVisible(list) && actual.right==0 && actual.bottom==0 &&
+        EqualRect(&viewport->bounds,&intent);
+}
+
+// Collapsed in place: the overlay owns the list and it has no area to paint,
+// while its view's host may still be held visible until the first GPU frame.
+static bool ZeroSizedNativeViewport(HWND list, const RECT& intent) {
+    const auto* viewport=static_cast<const ViewState::NativeViewportOwnership*>(GetPropW(list,kNativeViewportProperty));
+    RECT actual{}; GetClientRect(list,&actual);
+    return viewport && actual.right==0 && actual.bottom==0 && EqualRect(&viewport->bounds,&intent);
+}
+
 static void TestColdAttachFirstPaint(const std::wstring& directory) {
     Check(SUCCEEDED(OleInitialize(nullptr)) && PrepareTextRuntime(),"cold paint runtime");
     WNDCLASSW cls{};
@@ -192,9 +207,10 @@ static void TestColdAttachFirstPaint(const std::wstring& directory) {
         RegisterClassW(&cls);
     }
     cls.lpszClassName=L"SHELLDLL_DefView"; RegisterClassW(&cls);
+    cls.lpszClassName=L"DirectUIHWND"; RegisterClassW(&cls);
     cls.lpfnWndProc=OverlayProc; cls.lpszClassName=kOverlayClass; RegisterClassW(&cls);
     struct {
-        HWND frame=nullptr, home=nullptr, destination=nullptr;
+        HWND frame=nullptr, home=nullptr, destination=nullptr, list=nullptr;
         ComPtr<IFolderView2> folderView;
         ComPtr<IShellFolder> folder;
         ComPtr<IShellBrowser> browser;
@@ -206,12 +222,19 @@ static void TestColdAttachFirstPaint(const std::wstring& directory) {
     FocusFixture::Session focus(fixture.frame,nullptr);
     FocusFixture::foreground=nullptr;
     const auto focusSets=FocusFixture::sets;
-    const auto createView=[&] {
+    // As in Explorer: a folder view paints through its file list child
+    // (DirectUIHWND); Home hosts other content in the view window itself.
+    const auto createView=[&](bool list) {
         const HWND host=CreateWindowExW(0,L"CtrlNotifySink",L"",WS_CHILD|WS_VISIBLE,
             0,0,640,480,fixture.frame,nullptr,cls.hInstance,nullptr);
         const HWND view=CreateWindowExW(0,L"SHELLDLL_DefView",L"",WS_CHILD|WS_VISIBLE,
             0,0,640,480,host,nullptr,cls.hInstance,nullptr);
         Check(host && view,"cold paint native hierarchy");
+        if (list) {
+            fixture.list=CreateWindowExW(0,L"DirectUIHWND",L"",WS_CHILD|WS_VISIBLE,
+                0,0,640,480,view,nullptr,cls.hInstance,nullptr);
+            Check(fixture.list!=nullptr,"cold paint file list");
+        }
         return view;
     };
     ComPtr<IShellItem> item;
@@ -221,12 +244,12 @@ static void TestColdAttachFirstPaint(const std::wstring& directory) {
     auto* response=new AttachmentFolderView;
     fixture.folderView.Attach(response);
     response->folder=fixture.folder;
-    const auto paint=[&](HWND view) {
+    const auto paint=[&](HWND view, HWND painted) {
         Check(IsWindowVisible(view),"native fixture was hidden before the pre-paint check");
-        ::InvalidateRect(view,nullptr,FALSE);
+        ::InvalidateRect(painted,nullptr,FALSE);
         MSG msg{};
-        Check(PeekMessageW(&msg,view,WM_PAINT,WM_PAINT,PM_REMOVE) &&
-            msg.hwnd==view,"USER did not queue paint for the native view");
+        Check(PeekMessageW(&msg,painted,WM_PAINT,WM_PAINT,PM_REMOVE) &&
+            msg.hwnd==painted,"USER did not queue paint for the native view");
         AttachBeforeFirstNativePaint(msg.hwnd,[&](HWND frame,HWND tab,HWND candidate) {
             Check(frame==fixture.frame && tab==frame && candidate==view,
                 "first paint scan escaped its owning tab or native view");
@@ -234,22 +257,25 @@ static void TestColdAttachFirstPaint(const std::wstring& directory) {
             const std::wstring path=candidate==fixture.home ? L"shell:HomeFolder" : directory;
             AttachView(candidate,fixture.folderView,fixture.folder,fixture.browser,path);
         });
-        Check(bool(IsWindowVisible(view))==(view==fixture.home),
-            "native visibility at the first paint dispatch boundary was wrong");
+        // A folder's file list is collapsed before its first paint (its host
+        // stays visible until the overlay's first frame); Home is untouched.
+        Check(IsWindowVisible(view) && (view==fixture.home || ZeroSizedNativeViewport(painted,{0,0,640,480})),
+            "native items were visible at the first paint dispatch boundary");
         DispatchMessageW(&msg);
     };
-    fixture.home=createView();
-    paint(fixture.home);
-    paint(fixture.home);
-    Check(fixture.scans==1,"unsupported view had zero or repeated first paint scans");
+    // Home's content paints in the view window: never scanned inside that paint.
+    fixture.home=createView(false);
+    paint(fixture.home,fixture.home);
+    paint(fixture.home,fixture.home);
+    Check(fixture.scans==0,"a view without a file list was scanned inside its paint");
     Check(IsWindowVisible(fixture.home) && !OverlayForTab(fixture.frame),
         "unsupported view was suppressed or acquired an overlay");
     ShowWindow(GetParent(fixture.home),SW_HIDE);
-    fixture.destination=createView();
-    paint(fixture.destination);
+    fixture.destination=createView(true);
+    paint(fixture.destination,fixture.list);
     auto* state=State(OverlayForTab(fixture.frame));
-    Check(fixture.scans==2 && state && state->nativeHwnd==fixture.destination &&
-        !IsWindowVisible(fixture.destination),
+    Check(fixture.scans==1 && state && state->nativeHwnd==fixture.destination &&
+        ZeroSizedNativeViewport(fixture.list,{0,0,640,480}) && !PresentationVisible(*state),
         "supported destination reached native paint before suppression");
     Check(FocusFixture::sets==focusSets,"cold paint attachment changed focus");
     DestroyWindow(fixture.frame);
@@ -282,12 +308,6 @@ static void CheckNestedGraphicsMessages(State& state) {
 }
 
 // An owned native list is hidden at 0x0 and records its real layout as intent.
-static bool CollapsedNativeViewport(HWND list, const RECT& intent) {
-    const auto* viewport=static_cast<const ViewState::NativeViewportOwnership*>(GetPropW(list,kNativeViewportProperty));
-    RECT actual{}; GetClientRect(list,&actual);
-    return viewport && !IsWindowVisible(list) && actual.right==0 && actual.bottom==0 &&
-        EqualRect(&viewport->bounds,&intent);
-}
 
 static void TestAttachedLifecycle(const std::wstring& directory) {
     Check(SUCCEEDED(OleInitialize(nullptr)), "attachment STA initialization");
