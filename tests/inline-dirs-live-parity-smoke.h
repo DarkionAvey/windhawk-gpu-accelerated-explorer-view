@@ -72,7 +72,7 @@ inline void Present(Live& live) {
     // (nothing pending, no result waiting) although a row is not ready, which
     // fails at once. The deadline only guards against a hung worker.
     bool done=false;
-    Check(Eventually([&] {
+    const bool finished=Eventually([&] {
         live.Pump(); ReceiveDirectoryResults(s); ReceiveInlineTreeResults(s);
         MSG message{};
         bool delivered=false;
@@ -88,7 +88,16 @@ inline void Present(Live& live) {
         const bool inFlight=delivered || s.detailResultsPending || s.iconResultsPending ||
             std::any_of(s.entries.begin(),s.entries.end(),[](const Entry& e) {return e.detailsPending;});
         return done || !inFlight;
-    },30000),"the details worker never finished (hung)");
+    },30000);
+    if(!finished) {
+        size_t pending=0,ready=0;
+        for(const auto& e:s.entries) {pending+=e.detailsPending; ready+=e.detailsReady;}
+        std::cout<<"PARITY stalled: settled="<<InlineDirs::TreeSettled(s)<<" loaded="<<s.loaded<<" directoryPending="<<s.directoryPending
+            <<" watchedChange="<<s.watchedChangePending<<" watch="<<s.watchReceivedToken<<"/"<<s.watchToken
+            <<" detailResults="<<s.detailResultsPending<<" iconResults="<<s.iconResultsPending
+            <<" rows="<<s.entries.size()<<" ready="<<ready<<" pending="<<pending<<std::endl;
+    }
+    Check(finished,"the details worker never finished (hung)");
     if(!done) {
         RECT client{}; GetClientRect(s.hwnd,&client);
         std::cout<<"PARITY rows without details (view "<<live.root.size()<<" chars, client height "<<client.bottom
@@ -352,7 +361,32 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
             <<" (5: session locked or not interactive)"<<std::endl;
         Check(opened,"the real clipboard is unavailable to this session");
     }
+    // PRECONDITION: the clipboard is free. Windows' clipboard history (and
+    // Explorer's own clipboard listener, or any clipboard manager) opens it
+    // right after each Copy/Cut to record the entry; a read or Paste then
+    // fails. Wait for that reader to close it; the outcome is judged once after.
+    const auto waitFree=[&] {
+        const ULONGLONG since=GetTickCount64();
+        bool free=false;
+        while(!(free=realOpen(nullptr)!=FALSE) && GetTickCount64()-since<5000) Sleep(1);
+        if(free) realClose();
+        if(!free) {
+            // The holder, by its window's process image (another test process
+            // is an isolation bug; a clipboard manager is the machine's own).
+            const HWND holder=GetOpenClipboardWindow();
+            DWORD pid=0; if(holder) GetWindowThreadProcessId(holder,&pid);
+            wchar_t image[MAX_PATH]{}; DWORD size=MAX_PATH;
+            if(const HANDLE process=pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid) : nullptr) {
+                QueryFullProcessImageNameW(process,0,image,&size); CloseHandle(process);
+            }
+            wchar_t cls[128]{}; if(holder) GetClassNameW(holder,cls,ARRAYSIZE(cls));
+            std::wcout<<L"PARITY clipboard holder window="<<holder<<L" class="<<cls<<L" pid="<<pid
+                <<L" self="<<(pid==GetCurrentProcessId())<<L" image="<<image<<std::endl;
+        }
+        Check(free,"PRECONDITION: another program kept the clipboard open after Copy/Cut");
+    };
     const auto clipboard=[&] {
+        waitFree();
         ComPtr<IDataObject> held;
         auto paths=SUCCEEDED(OleGetClipboard(&held)) && held ? DropPaths(held.Get()) : std::vector<std::wstring>{};
         for(auto& p:paths) CharLowerBuffW(p.data(),DWORD(p.size()));
@@ -367,16 +401,28 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
     };
     const auto paste=[&](const wchar_t* target) {
         live.SelectOnly({target});
-        // PRECONDITION: the clipboard is free. Windows' clipboard history (and
-        // any clipboard manager) opens it right after each Copy/Cut to record
-        // the entry; a Paste then gets CLIPBRD_E_CANT_OPEN. Wait for that
-        // reader to close it; the Paste itself is judged once below.
+        // The mod's own command lines are kept and shown only if it fails.
+        std::vector<std::wstring> lines;
+        // PRECONDITION retry: a clipboard reader (Explorer's own listener
+        // opens it several times after a Cut) can take the clipboard between
+        // the check and the Paste. The Shell then reports CLIPBRD_E_CANT_OPEN
+        // and pastes nothing; only that step is repeated, once the clipboard
+        // is free again. Its outcome is judged once by the caller.
         const ULONGLONG since=GetTickCount64();
-        bool free=false;
-        while(!(free=realOpen(nullptr)!=FALSE) && GetTickCount64()-since<5000) Sleep(1);
-        if(free) realClose();
-        Check(free,"PRECONDITION: another program kept the clipboard open after Copy/Cut");
-        if(InvokeInlineSelectionCommand(s,"paste",kQuiet)) return;
+        for(;;) {
+            waitFree();
+            lines.clear();
+            {
+                SelectionLogFixture::Session session(lines);
+                struct Scope { const bool perf=g_perf.exchange(true); ~Scope() {g_perf=perf; SelectionLogFixture::prefix=nullptr;} } scope;
+                SelectionLogFixture::prefix=L"[GPU tree] command";
+                if(InvokeInlineSelectionCommand(s,"paste",kQuiet)) return;
+            }
+            const bool busy=std::any_of(lines.begin(),lines.end(),[](const std::wstring& line) {
+                return line.find(L"hr=0x800401D0")!=std::wstring::npos;});
+            if(!busy || GetTickCount64()-since>=5000) break;
+        }
+        for(const auto& line:lines) std::cout<<"PARITY mod: "<<Narrow(line)<<std::endl;
         // GAP report: Explorer's own menu object for the same target and verb.
         ComPtr<IContextMenu> menu;
         Check(InlineSelectionMenu(s,menu),"the target folder's menu");

@@ -207,7 +207,19 @@ static void TestInlineDirsLiveRenameBridgeTarget(const std::wstring& fixture) {
         renameQueued(),"the Shell's rename of a selected own row did not start the selection's rename");
     Check(!BridgeInlineRename(s.folderView.Get(),SVSI_SELECT,nullptr,reinterpret_cast<PCUITEMID_CHILD>(own.get())),
         "a plain selection request was taken for a rename");
-    std::cout<<"PASS: Explorer's edit request starts the selection's rename only for a selected item\n";
+    // New in the open folder names its item as a selected child is named
+    // (a.txt): the open folder's new item keeps Explorer's own rename box.
+    {
+        const HANDLE file=CreateFileW(live.Path(L"a.txt").c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
+        Check(file!=INVALID_HANDLE_VALUE,"create the same-named new item");
+        CloseHandle(file);
+    }
+    const auto sameName=child(root,L"a.txt");
+    Check(!BridgeInlineRename(s.folderView.Get(),SVSI_EDIT|SVSI_DESELECTOTHERS,nullptr,
+        reinterpret_cast<PCUITEMID_CHILD>(sameName.get())) && !renameQueued(),
+        "editing a new item named like a selected child renamed the selection instead");
+    std::cout<<"PASS: Explorer's edit request starts the selection's rename only for a selected item, "
+        "and never for an open-folder item sharing a selected child's name\n";
 }
 
 // The Shell's folder refresh report (SHCNE_UPDATEDIR: F5 in other windows,

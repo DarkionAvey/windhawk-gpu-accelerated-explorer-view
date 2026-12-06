@@ -57,6 +57,7 @@ inline const Coverage kCoverage[]={
     {L"Columns.folderPlacement",L"option-live-sweep-details"},
     {L"Columns.autoRefitColumns",L"resize-auto-refit"},
     {L"Columns.expandableFolders",L"inline-dirs-expand-collapse"},
+    {L"Columns.millerColumns",L"miller-first-column-motion"},
     {L"enableLogging",L"option-live-sweep-details"},
 };
 
@@ -472,6 +473,8 @@ static void TestListLayouts(const std::wstring& fixture) {
         Regression::Scope scope("dpi="+std::to_string(dpi)+(rtl ? " RTL" : " LTR"));
         Canvas canvas(folder,int(names.size())+1,dpi,rtl);
         PrepareProbe(canvas,settings);
+        // Classic List: column view (on by default) is covered by the miller-* tests.
+        canvas.Apply(settings,L"Columns.millerColumns",L"false");
         for(UINT mode:{UINT(FVM_DETAILS),UINT(FVM_LIST)}) {
             Regression::Scope view(std::string("view=")+ModeName(mode,16));
             canvas.Layout(mode,16);

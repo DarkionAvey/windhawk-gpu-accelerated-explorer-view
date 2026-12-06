@@ -36,7 +36,7 @@ struct Live {
                 message.message==kMsgInlineTreeReady || message.message==kMsgAdoptNativeSelectAll ||
                 message.message==kMsgInlineTreeReopen || message.message==kMsgInlineSelectionNotice ||
                 message.message==kMsgReleaseShellNotify || message.message==kMsgDirectoryReady ||
-                message.message==kMsgInlineSelectionRename ||
+                message.message==kMsgInlineSelectionRename || message.message==kMsgPaletteReady ||
                 (message.message==WM_TIMER && message.wParam==kInlineTreeBusyTimerId));
             if(owned) OverlayProc(state.hwnd,message.message,message.wParam,message.lParam);
             else { TranslateMessage(&message); DispatchMessageW(&message); }
@@ -45,7 +45,10 @@ struct Live {
     // The mod's own completion state: the open folder and every expanded
     // folder listed in their final order (InlineDirs::TreeSettled).
     bool Idle() {
-        return InlineDirs::TreeSettled(state) && state.loaded && !state.directoryPending && !state.watchedChangePending;
+        // The folder's change watch is in place too: a change made before its
+        // Shell registration exists is never reported.
+        return InlineDirs::TreeSettled(state) && state.loaded && !state.directoryPending && !state.watchedChangePending &&
+            (!state.watchToken || state.watchReceivedToken==state.watchToken);
     }
     void Settle(const char* what) {
         Check(Eventually([&] { Pump(); ReceiveDirectoryResults(state); ReceiveInlineTreeResults(state); return Idle(); },30000),what);

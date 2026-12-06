@@ -261,7 +261,7 @@ static void TestUiFeedbackAudit(const std::wstring& directory) {
         state.animationActive && state.scrollTarget<state.scrollNow,
         "viewport ownership prevented a genuine external selection reveal");
     QueryPerformanceCounter(&state.smoothStartedQpc);
-    state.smoothStartedQpc.QuadPart-=static_cast<LONGLONG>(state.qpcFrequency*.181);
+    state.smoothStartedQpc.QuadPart-=static_cast<LONGLONG>(state.qpcFrequency*(kScrollSmoothingDurationMs+1.)/1000.);
     AdvanceScroll(state);
     state.directoryModePinned=true;
     state.hoverAnimationActive=true; state.lastInteractionTick=0; view->queries=0;

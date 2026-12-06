@@ -185,7 +185,13 @@ void GroupAnimationClock(bool rtl,bool grid) {
         output.sections=input.sections; output.groupAnimating=true;
         output.presentationGroupIntents=input.presentationGroupIntents;
         const float target=expanded-(collapse ? body : 0.f);
-        for(double progress:{.975,.999,1.,4.}) {
+        // The first frame whose eased height already rests within .01 px of the
+        // target while time remains: the old height-only wait race, on whatever
+        // curve the mod ships.
+        double nearTerminal=.5;
+        while(nearTerminal<.999 && body*(1.f-EaseOutCubic(float(nearTerminal)))>.01f) nearTerminal+=.0005;
+        Check(nearTerminal<.999,"PRECONDITION: the curve never rests before its duration ends");
+        for(double progress:{nearTerminal,.9995,1.,4.}) {
             LARGE_INTEGER sample{};
             sample.QuadPart=1000000+LONGLONG(kUiTransitionDurationMs*1000*progress);
             output.itemOpacityNow=sample;
@@ -194,7 +200,7 @@ void GroupAnimationClock(bool rtl,bool grid) {
             const auto receipt=bridge.Receipt();
             Check(receipt && receipt->accepted && receipt->groups==(progress<1.),
                 "group completion used rounded easing instead of elapsed duration");
-            if(progress==.975) Check(fabsf(receipt->documentHeight-target)<.02f && receipt->groups,
+            if(progress==nearTerminal) Check(fabsf(receipt->documentHeight-target)<.02f && receipt->groups,
                 "near-terminal frame did not reproduce the old height-only wait race");
             ConsumePresentation(input);
             Check(input.itemOpacityNow.QuadPart==sample.QuadPart,

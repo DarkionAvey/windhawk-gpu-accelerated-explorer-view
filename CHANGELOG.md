@@ -1,5 +1,57 @@
  # Changelog
 
+## 1.1.29
+- **ADDED** Column view in List view (new option, on by default): folders show as columns side by side. Selecting a folder slides its contents in as the next column, and the open folders stay highlighted. Each column scrolls on its own and lists its folder in the order Explorer saved for it.
+- **ADDED** With both expandable folders and column view on, switching between Details and List keeps the same folders open: expanded folders become columns, and columns become expanded folders.
+- **ADDED** Each column groups its items the way Explorer saved for that folder, with its own collapsible groups.
+- **ADDED** In a column, Ctrl+A selects that column's items, Ctrl+V pastes into that column's folder, and right-clicking empty space opens that folder's own menu (New, Paste and the rest).
+- **ADDED** When the columns don't fit, a scroll bar along the bottom moves them sideways, and dragging files near the left or right edge scrolls them too. Columns that close slide out.
+- **ADDED** Right-click empty space in any column after the first to sort or group that column. The choice is saved for that folder, so Explorer opens it the same way later.
+- **ADDED** Drag files from one column and drop them on another column's empty space or on a folder in it.
+- **ADDED** Themes can style the thin line between columns with the new `DrawMillerColumnDivider` element. See THEMING.md.
+- **ADDED** In column view, when the view gets narrower (for example when you open the Preview or Details pane), the columns scroll so the one with your selection sits right next to it.
+
+- **IMPROVED** Expandable folders are now on by default. You can still turn them off under Columns and sorting.
+- **IMPROVED** Scrolling sideways with a touchpad or touch no longer turns into a Back/Forward swipe when it reaches the end. A swipe now has to start as a swipe.
+- **IMPROVED** Renaming many selected items at once no longer stalls Explorer after the rename finishes.
+- **IMPROVED** A newly created item that never appears in its folder no longer makes Explorer list that folder again every second.
+- **IMPROVED** Tabs release decoded icons over their memory budget without waiting for the next mouse move or key press.
+- **IMPROVED** In column view, the Right arrow key now moves into the next open column even when a file is selected.
+- **IMPROVED** Folder arrows now use the same text color as their item, so they follow selection, hover and your theme.
+- **IMPROVED** Zooming with Ctrl+wheel or a pinch keeps its quick, responsive timing instead of the longer transition animation.
+- **IMPROVED** Expandable folders now work in This PC in Details view: drives and folders there open in place like anywhere else.
+- **IMPROVED** Switching between Details and column view now animates: expanded items fold into their columns (and back), and the folder arrows slide out to the nearest edge.
+- **IMPROVED** Switching views keeps your place. Leaving column view scrolls Details to the item you selected in a column. Entering column view moves the selection to its column and scrolls the columns to show it.
+- **IMPROVED** A column only makes room for its scroll bar while it can scroll, and the space eases in and out. While you resize the window, this waits until you let go.
+- **IMPROVED** Each column's scroll bar reacts to the pointer on its own.
+- **IMPROVED** When the file list loses focus, the selection stays visible in your accent color, as faint as Explorer draws its own unfocused selection. This applies to every view.
+- **IMPROVED** Animations use a smoother, more natural motion curve. Scrolling and hover keep their own quicker timing, so dragging the scroll bar and moving the pointer stay responsive.
+- **IMPROVED** In column view, a new column slides in right behind the column making room for it, instead of the two overlapping.
+
+- **FIXED** Group headings in This PC ("Devices and drives", "Network locations") and the "Unspecified" group now show in your Windows language.
+- **FIXED** Renaming a file and pressing Enter right away could open it under its old name ("file not found").
+- **FIXED** Deleting or moving a file inside a column or expanded folder opened from This PC, a library or another special location left it on screen.
+- **FIXED** Creating a new item in the open folder while a same-named file was selected inside an expanded folder renamed that file instead of the new item.
+- **FIXED** An expanded folder sorted by type, size or another property could occasionally stay in name order.
+- **FIXED** With "Folder order when sorting" set to Explorer's default, folders now go where Explorer puts them. Sorting from Explorer's Sort by menu keeps folders first, even in descending order.
+- **FIXED** Sorting or grouping a column other than the first now animates, as it does in the first column.
+- **FIXED** Swiping two fingers on a touch screen to scroll the columns sideways no longer jumps back to the start or shows the Back/Forward swipe.
+- **FIXED** Dropping files into a zip file (or another special folder) shown in the list could open the "Copy here / Move here" menu as if you had dragged with the right mouse button.
+- **FIXED** Turning hidden items or file name extensions on or off now updates expanded folders too, not only the open folder.
+- **FIXED** An expanded zip file kept showing its old contents (or none) after being renamed.
+- **FIXED** Commands such as Delete from the command bar could act on fewer items than were selected when part of the selection was inside expanded folders. They now do nothing until every selected item is ready.
+- **FIXED** A sync or shortcut badge could disappear when Windows briefly failed to report it.
+- **FIXED** Ctrl+A during a tab switch could select items in the wrong tab.
+- **FIXED** Choosing a column from the header menu could undo a column change made while the menu was open.
+- **FIXED** Typing a character with AltGr (such as @ on some keyboards) now jumps to matching items like other letters.
+- **FIXED** Two items whose names differ only in letter case could be confused, selecting or opening the wrong one.
+- **FIXED** Sorting a folder that mixes ordinary files with Shell-only items could order the list inconsistently.
+- **FIXED** Folder sizes from a folder you just left could replace the sizes of the folder you opened.
+- **FIXED** The "(None)" group, the "More..." column menu entry and the size group names now follow your Windows language.
+- **FIXED** Folders expanded inside a library (inline or as columns) sometimes missed renames, new files and deletions made in them.
+- **FIXED** Miller columns opened in This PC stayed on screen after moving to a List-view folder from the navigation pane.
+- **FIXED** A background tab could keep extra graphics memory after its window had been made larger and then smaller again.
+
 ## 1.1.28
 - **IMPROVED** When a new window or tab opens a folder, the columns now glide to their fitted widths instead of jumping.
 

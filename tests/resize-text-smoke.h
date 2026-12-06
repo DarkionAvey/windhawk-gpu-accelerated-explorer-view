@@ -294,7 +294,7 @@ static void TestResizeText(HWND frame) {
                 static_cast<LPARAM>(std::lround(logf(1.08f)*65536.f)));
             else OverlayProc(state.hwnd,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,WHEEL_DELTA),0);
             Check(state.zoomAnimating,"metadata zoom input did not start its animation");
-            for(double ms : {45.,90.,181.}) {
+            for(double ms : {45.,90.,kScrollSmoothingDurationMs+1.}) {
                 QueryPerformanceCounter(&state.zoomStartedQpc);
                 state.zoomStartedQpc.QuadPart-=static_cast<LONGLONG>(ms*state.qpcFrequency/1000.);
                 AdvanceRowHeight(state);

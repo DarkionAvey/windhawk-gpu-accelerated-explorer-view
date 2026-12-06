@@ -243,8 +243,8 @@ static void TestItemOpacityTransitions(HWND frame, const std::wstring& fixture) 
         state.entries[0].attributes=0; paint();
         Check(rows.at(first).from>=kDimmedItemContentOpacity && rows.at(first).from<=middle &&
             rows.at(first).to==1,"opacity reversal jumped back to an endpoint");
-        age(181); paint();
-        Check(alpha(first)==1 && !state.itemOpacityAnimating,"180 ms hidden fade did not settle");
+        age(kUiTransitionDurationMs+1.); paint();
+        Check(alpha(first)==1 && !state.itemOpacityAnimating,"hidden fade did not settle within the UI transition duration");
     }
     // The same clipboard identities can switch between Copy and Cut. Exercise
     // WM_CLIPBOARDUPDATE rather than recording a local Copy/Cut command.
@@ -253,24 +253,24 @@ static void TestItemOpacityTransitions(HWND frame, const std::wstring& fixture) 
         state.columnsView=mode==0; state.gridView=mode==2;
         const auto copied=first+L'\0'+hidden;
         testClipboard.Seed(DROPEFFECT_COPY,copied);
-        OverlayProc(state.hwnd,WM_CLIPBOARDUPDATE,0,0); paint(); age(181); paint();
+        OverlayProc(state.hwnd,WM_CLIPBOARDUPDATE,0,0); paint(); age(kUiTransitionDurationMs+1.); paint();
         Check(alpha(first)==1 && alpha(hidden)==kDimmedItemContentOpacity && !state.itemOpacityAnimating,
             "external Copy faded list/grid content or compounded hidden alpha");
         testClipboard.Seed(DROPEFFECT_MOVE,copied);
         OverlayProc(state.hwnd,WM_CLIPBOARDUPDATE,0,0); paint();
         Check(rows.at(first).from==1 && rows.at(first).to==kDimmedItemContentOpacity &&
             !rows.at(hidden).started.QuadPart,"same-path Copy to Cut did not fade exclusively for Cut");
-        age(181); paint();
+        age(kUiTransitionDurationMs+1.); paint();
         testClipboard.Seed(DROPEFFECT_COPY,copied);
         OverlayProc(state.hwnd,WM_CLIPBOARDUPDATE,0,0);
         Check(state.itemOpacityAnimating,"same-path Cut to Copy lost its inverse-fade wake");
         paint();
         Check(rows.at(first).from==kDimmedItemContentOpacity && rows.at(first).to==1,
             "same-path Cut to Copy retained dimmed content");
-        age(181); paint();
+        age(kUiTransitionDurationMs+1.); paint();
         Check(alpha(first)==1 && !state.itemOpacityAnimating,"Cut to Copy fade failed to settle");
     }
-    testClipboard.Seed(DROPEFFECT_MOVE,cut); RefreshClipboardItems(state); paint(); age(181); paint();
+    testClipboard.Seed(DROPEFFECT_MOVE,cut); RefreshClipboardItems(state); paint(); age(kUiTransitionDurationMs+1.); paint();
     // Clipboard replacement changes both sets in the same paint; overlap with
     // hidden state has no second dimming level or redundant transition.
     testClipboard.Seed(DROPEFFECT_MOVE,first+L'\0'+hidden); RefreshClipboardItems(state); paint();
@@ -283,7 +283,7 @@ static void TestItemOpacityTransitions(HWND frame, const std::wstring& fixture) 
     const auto firstStart=rows.at(first).started.QuadPart;
     std::swap(state.entries[0],state.entries[2]); paint();
     Check(rows.at(first).started.QuadPart==firstStart,"row reorder restarted identity-owned opacity");
-    age(181); paint();
+    age(kUiTransitionDurationMs+1.); paint();
     RefreshClipboardItems(state,true); paint();
     Check(rows.at(first).from==kDimmedItemContentOpacity && rows.at(first).to==1 &&
         !rows.at(hidden).started.QuadPart,"Cut cancellation failed to fade in or animated a still-hidden item");
@@ -292,7 +292,7 @@ static void TestItemOpacityTransitions(HWND frame, const std::wstring& fixture) 
     state.graphicsReady=true;
     ApplyViewLayout(state,{FVM_DETAILS,48},false); Paint(state);
     for(const UINT mode : {UINT(FVM_ICON),UINT(FVM_DETAILS)}) {
-        testClipboard.Seed(DROPEFFECT_MOVE,first); RefreshClipboardItems(state); Paint(state); age(181); Paint(state);
+        testClipboard.Seed(DROPEFFECT_MOVE,first); RefreshClipboardItems(state); Paint(state); age(kUiTransitionDurationMs+1.); Paint(state);
         ApplyViewLayout(state,{mode,48},true); Paint(state);
         Check(state.modeRootAttached,"Cut mode fixture bypassed the compositor transition");
         SetWindowLongPtrW(state.hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&state));
@@ -306,7 +306,7 @@ static void TestItemOpacityTransitions(HWND frame, const std::wstring& fixture) 
         Paint(state);
         Check(state.clipboardPaths.empty() && rows.at(first).to==1 && !state.clipboardIconsVisible,
             "view switch/Escape desynchronized Cut wiggle and opacity target");
-        age(181); Paint(state);
+        age(kUiTransitionDurationMs+1.); Paint(state);
         Check(alpha(first)==1 && alpha(hidden)==kDimmedItemContentOpacity && !state.itemOpacityAnimating,
             "view switch/Escape retained Cut opacity after its fade completed");
         FinishColumnTransition(state);
@@ -358,5 +358,5 @@ static void TestItemOpacityTransitions(HWND frame, const std::wstring& fixture) 
     RefreshClipboardItems(state,true);
     SetWindowLongPtrW(state.hwnd,GWLP_USERDATA,0);
     UnregisterAnimationWindow(state.hwnd); DropTarget(state); DestroyWindow(state.hwnd);
-    std::cout<<"PASS: 180 ms list/grid opacity, initial hidden/Cut baseline, reversal/replacement/cancel, actual compositor view switch/Escape wake and settlement, hidden overlap, reorder, navigation/hide reset and bounded history\n";
+    std::cout<<"PASS: list/grid opacity, initial hidden/Cut baseline, reversal/replacement/cancel, actual compositor view switch/Escape wake and settlement, hidden overlap, reorder, navigation/hide reset and bounded history\n";
 }

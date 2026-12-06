@@ -243,8 +243,19 @@ static void TestNewItemFolderMenu(const std::wstring& fixture, bool nested) {
     ShellRenameFixture::CheckRenameBoxShown(s, item, "folder New rename box");
     Check(s.entries[size_t(s.rename.index)].treeDepth == (nested ? 2 : 1), "the rename box is not on the nested row");
     CancelRename(s);
+    // Explorer populates a menu again for its default command only (no New):
+    // that population's commands never reach the New menu added before.
+    {
+        const HMENU defaults = CreatePopupMenu();
+        Check(SUCCEEDED(presented->QueryContextMenu(defaults, 0, 1, 0x7FFF, CMF_DEFAULTONLY)), "default-only population");
+        const auto before = Children(live.Path(target));
+        const HRESULT again = presented->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&invoke));
+        DestroyMenu(defaults);
+        Check(FAILED(again) && Children(live.Path(target)) == before,
+            "a default-only population still ran New from the previous population");
+    }
     std::cout << "PASS: New in a folder's menu" << (nested ? " (inside an expanded folder)" : "")
-              << " creates inside it, expands it and shows the rename box on the new row\n";
+              << " creates inside it, expands it and shows the rename box on the new row; a default-only population has no New\n";
 }
 
 // Windows 11's menu runs New as CNewItemSubCommand::Invoke(items), which then

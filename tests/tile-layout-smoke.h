@@ -221,9 +221,9 @@ static void TestCompactRows(const std::wstring&) {
         ReconcileCompactRows(state);
         Check(state.zoomAnimating && std::fabs(state.rowPx - row) < .01f, "Compact view did not zoom from the presented row");
         Check(state.headerPx==normalHeader,"Compact view jumped to the new header height");
-        AnimationClockFixture::instant.QuadPart+=std::llround(state.qpcFrequency*.090);
+        AnimationClockFixture::instant.QuadPart+=std::llround(state.qpcFrequency*kScrollSmoothingDurationMs*.5/1000.);
         AdvanceRowHeight(state);
-        Check(std::abs(state.headerPx-(normalHeader+(compactHeader-normalHeader)*.875f))<.1f,
+        Check(std::abs(state.headerPx-(normalHeader+(compactHeader-normalHeader)*EaseScrollSmoothing(.5f)))<.1f,
             "header height did not share Compact view's eased animation");
         AdvanceRowHeight(state, true);
         Check(state.rowPx == std::round(row * 27.f / 37.f), "Compact rows differ from Explorer's measured 27/37 fraction");

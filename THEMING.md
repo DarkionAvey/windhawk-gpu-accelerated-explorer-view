@@ -590,6 +590,21 @@ or the first color of a gradient. Its shape and derived colors are cached.
 </theme>
 ```
 
+## Column view dividers
+
+`DrawMillerColumnDivider` styles the line between columns in column view. It
+runs the full height of the view at each column's trailing edge.
+
+Use `border-width`, `border-color`, `border-opacity`, and `border-style`
+(`solid`, `dashed`, `dotted`, or `none`). Light and dark blocks work. The
+divider draws nothing when it is turned off: `border-width="0px"`,
+`border-style="none"`, or a fully transparent color. Without a
+`border-color`, it keeps the built-in faint text color.
+
+```xml
+<element name="DrawMillerColumnDivider" border-color="accent" border-opacity="40%" />
+```
+
 ## Expanded folder lines
 
 The lines that connect an expanded folder to its items use these styles:

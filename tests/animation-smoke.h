@@ -234,7 +234,7 @@ static void TestColumnViewTransition(HWND frame) {
                 fabsf(caption->second.height - fullHeader) < .01f,
                 "collapsing header reflowed caption height each frame");
         }
-        tick(181.);
+        tick(kUiTransitionDurationMs+1.);
         Paint(state);
         Check(!state.modeComposition.started.QuadPart,"settled mode retained its composition planes");
         Check(!state.columnTransitionActive && state.headerPx == 0.f &&
@@ -266,7 +266,7 @@ static void TestColumnViewTransition(HWND frame) {
         }
         checkSlide();
         header = state.headerPx; secondary = state.columns[1].start;
-        for (double ms : {30., 60., 90., 120., 150., 181.}) {
+        for (double ms : {30., 60., 90., 120., 150., kUiTransitionDurationMs+1.}) {
             tick(ms);
             Check(state.headerPx >= header && state.columns[1].start <= secondary + .01f,
                 "Details expansion or secondary-column entry rebounded");
@@ -306,7 +306,7 @@ static void TestColumnViewTransition(HWND frame) {
         UnregisterAnimationWindow(state.hwnd); Stop(state.background);
         DropTarget(state); DestroyWindow(state.hwnd);
     }
-    std::cout << "PASS: whole Details/List/grid header uses a fixed-DIP vertical slide/fade on 180 ms pacing; compositor source pixels, reversal, scrolling, maintenance, pending descriptors, LTR/RTL and tab isolation\n";
+    std::cout << "PASS: whole Details/List/grid header uses a fixed-DIP vertical slide/fade on the UI transition pacing; compositor source pixels, reversal, scrolling, maintenance, pending descriptors, LTR/RTL and tab isolation\n";
 }
 
 static void TestColumnEntrance(HWND frame) {
@@ -343,16 +343,16 @@ static void TestColumnEntrance(HWND frame) {
         state.columnFitPendingEpoch = state.columnEpoch;
         Check(state.columnTransitionActive && !state.columnTransitionSpring &&
               state.columnMotion.back().entering, "column add did not start its ordinary entrance");
-        const float slide=static_cast<float>(Scale96(kColumnSlideDistance96,DpiOf(state.hwnd)));
+        const float slide=static_cast<float>(Scale96(SharedAxis::kSlideDistance96,DpiOf(state.hwnd)));
         Check(fabsf(state.columnMotion.back().fromStart-state.columnMotion.back().toStart-slide)<.01f &&
-              state.columns.back().opacity==0.f,"column entrance did not use fixed-DIP travel with zero starting alpha");
+              state.columns.back().opacity==0.f,"column entrance did not use the shared-axis fixed-DIP travel with zero starting alpha");
         auto tick = [&](double ms) {
             QueryPerformanceCounter(&state.columnTransitionStartedQpc);
             state.columnTransitionStartedQpc.QuadPart -= static_cast<LONGLONG>(state.qpcFrequency*ms/1000.);
             AdvanceColumnTransition(state);
         };
         float last = state.columns.back().start, alpha=0.f;
-        for (double ms : {30., 60., 90., 120., 150., 181.}) {
+        for (double ms : {30., 60., 90., 120., 150., kUiTransitionDurationMs+1.}) {
             tick(ms);
             Check(state.columns.back().start <= last+.01f,
                   "fixed-target column entrance overshot or reversed");
@@ -395,7 +395,7 @@ static void TestColumnEntrance(HWND frame) {
               fabsf(motion.back().toStart-motion.back().fromStart-slide)<.01f,
               "removed column disappeared instead of using fixed-DIP slide/fade");
         alpha=1.f;
-        for (double ms : {30., 90., 150., 181.}) {
+        for (double ms : {30., 90., 150., kUiTransitionDurationMs+1.}) {
             tick(ms);
             for (size_t i = 0; i < state.columns.size()+state.disappearingColumns.size(); ++i)
             {
@@ -405,7 +405,8 @@ static void TestColumnEntrance(HWND frame) {
                       "column removal acquired overshoot");
             }
             if(!state.disappearingColumns.empty()) {
-                Check(state.disappearingColumns.back().opacity<alpha,
+                // Strictly fading until it is gone; a front-loaded curve may finish early.
+                    Check(state.disappearingColumns.back().opacity<alpha || (alpha==0.f && state.disappearingColumns.back().opacity==0.f),
                     "removed column alpha did not decrease");
                 alpha=state.disappearingColumns.back().opacity;
             }
@@ -686,7 +687,7 @@ static void TestBatchedDeletion(State& state, const std::wstring& fixture) {
                       << " standby=" << state.graphicsStandby << " animation=" << state.animationActive
                       << " paints=" << state.paintCalls << std::endl;
         Check(retargeted, "retargeted frame did not submit");
-        state.rowTransitionStartedQpc.QuadPart -= static_cast<LONGLONG>(state.qpcFrequency*.2);
+        state.rowTransitionStartedQpc.QuadPart -= static_cast<LONGLONG>(state.qpcFrequency*(kUiTransitionDurationMs+1.)/1000.);
         Check(Eventually([&] { frame(); return !state.rowTransitionActive; }),
               "settled submitted frame retained structural animation");
         Check(state.disappearingRows.empty() && state.total == 56,
@@ -748,7 +749,7 @@ static void TestBatchedDeletion(State& state, const std::wstring& fixture) {
         OverlayProc(state.hwnd, WM_LBUTTONUP, 0, MAKELPARAM(x, y+160));
         Check(!state.draggingScrollbar, "thumb release lost");
         const float completedTarget = state.scrollTarget;
-        state.smoothStartedQpc.QuadPart -= static_cast<LONGLONG>(state.qpcFrequency*.2);
+        state.smoothStartedQpc.QuadPart -= static_cast<LONGLONG>(state.qpcFrequency*(kScrollSmoothingDurationMs+1.)/1000.);
         MoveScroll(state, completedTarget+50.f);
         Check(state.scrollNow == completedTarget && state.animationActive,
               "completed segment jumped to its replacement target during retarget");

@@ -62,7 +62,7 @@ static void TestZoomHeaderLayering(HWND frame) {
         };
         for(int height : {24,48,96,24}) {
             ApplyRowHeight(state,height);
-            for(double ms : {1.,45.,90.,179.,181.}) {
+            for(double ms : {1.,45.,90.,kScrollSmoothingDurationMs-1.,kScrollSmoothingDurationMs+1.}) {
                 QueryPerformanceCounter(&state.zoomStartedQpc);
                 state.zoomStartedQpc.QuadPart-=static_cast<LONGLONG>(ms*state.qpcFrequency/1000.);
                 AdvanceRowHeight(state);
@@ -224,18 +224,19 @@ static void TestHighlightLayering(HWND frame) {
                     const int selected=state.selected,hovered=state.hovered;
                     for(HWND focused : {edit,chromeControl,HWND{}}) {
                         FocusFixture::focus=focused; RefreshInputFocusIndicators(state); paint();
-                        if((feedback==1 || feedback==2) && unfocusedFeedback.empty()) {
+                        if(feedback<=2 && unfocusedFeedback.empty()) {
                             unfocusedFeedback=pixels(state.backbuffer.Get());
-                            if(feedback==1)
-                                Check(unfocusedFeedback!=reference,"unselected hover disappeared when the list lost focus");
+                            // Hover and an unfocused selection (Explorer's inactive fill) stay.
+                            Check(unfocusedFeedback!=reference,feedback==1 ? "unselected hover disappeared when the list lost focus" :
+                                "the selection disappeared when the list lost focus");
                         }
-                        const auto& expected=feedback==1 || feedback==2 ? unfocusedFeedback : reference;
+                        const auto& expected=feedback<=2 ? unfocusedFeedback : reference;
                         Check(pixels(state.backbuffer.Get())==expected && !state.selectionFeedbackVisible,
                             "unfocused selection/caret/marquee changed pixels or hover");
                     }
                     FocusFixture::focus=state.nativeHwnd; FocusFixture::foreground=nullptr;
                     RefreshInputFocusIndicators(state); paint();
-                    const auto& expected=feedback==1 || feedback==2 ? unfocusedFeedback : reference;
+                    const auto& expected=feedback<=2 ? unfocusedFeedback : reference;
                     Check(pixels(state.backbuffer.Get())==expected && state.selectedFlags==flags &&
                         state.selected==selected && state.hovered==hovered,
                         "background Explorer retained highlights or lost logical selection/hover");
@@ -253,7 +254,7 @@ static void TestHighlightLayering(HWND frame) {
                         Check(popup!=nullptr,"selection-feedback owned popup");
                         FocusFixture::focus=chromeControl;
                         paint();
-                        Check(pixels(state.backbuffer.Get())==reference,
+                        Check(pixels(state.backbuffer.Get())==unfocusedFeedback,
                             "an unrelated owned popup acquired selection feedback");
                         state.nativeContextMenuToken=state.token;
                         state.nativeContextMenuFocus=chromeControl;
@@ -266,7 +267,7 @@ static void TestHighlightLayering(HWND frame) {
                         Check(!model->inputFocus && model->selectionFeedback,
                             "presenter conflated native-menu selection feedback with input focus");
                         ShowWindow(popup,SW_HIDE); RefreshInputFocusIndicators(state); paint();
-                        Check(!state.selectionFeedbackVisible && pixels(state.backbuffer.Get())==reference,
+                        Check(!state.selectionFeedbackVisible && pixels(state.backbuffer.Get())==unfocusedFeedback,
                             "dismissed native popup retained selected pixels");
                         Check(state.nativeContextMenuFocus==chromeControl,
                             "a popup replacement gap discarded the native invocation's focus host");
@@ -287,7 +288,7 @@ static void TestHighlightLayering(HWND frame) {
                         FocusFixture::focus=chromeControl;
                         RefreshInputFocusIndicators(state); paint();
                         Check(state.nativeContextMenuPending && !state.nativeContextMenuFocus &&
-                            pixels(state.backbuffer.Get())==reference,
+                            pixels(state.backbuffer.Get())==unfocusedFeedback,
                             "early delegated focus lost the pending request or granted feedback without a popup");
                         ShowWindow(replacement,SW_SHOWNA);
                         RefreshInputFocusIndicators(state); paint();
@@ -295,18 +296,18 @@ static void TestHighlightLayering(HWND frame) {
                             !state.inputFocusIndicators && pixels(state.backbuffer.Get())==selectedPixels,
                             "the asynchronous replacement popup failed to complete its focus handoff");
                         FocusFixture::focus=edit; paint();
-                        Check(pixels(state.backbuffer.Get())==reference,"menu feedback followed a different focus owner");
+                        Check(pixels(state.backbuffer.Get())==unfocusedFeedback,"menu feedback followed a different focus owner");
                         FocusFixture::focus=chromeControl; ++state.nativeContextMenuToken; paint();
-                        Check(pixels(state.backbuffer.Get())==reference,"menu feedback survived a folder generation change");
+                        Check(pixels(state.backbuffer.Get())==unfocusedFeedback,"menu feedback survived a folder generation change");
                         state.nativeContextMenuToken=state.token;
                         FocusFixture::ownerEnabled=false; paint();
-                        Check(pixels(state.backbuffer.Get())==reference,"modal disabled frame retained menu selection feedback");
+                        Check(pixels(state.backbuffer.Get())==unfocusedFeedback,"modal disabled frame retained menu selection feedback");
                         FocusFixture::ownerEnabled=true; FocusFixture::foreground=nullptr; paint();
-                        Check(pixels(state.backbuffer.Get())==reference && state.selectedFlags==flags,
+                        Check(pixels(state.backbuffer.Get())==unfocusedFeedback && state.selectedFlags==flags,
                             "background frame retained menu selection feedback or changed logical selection");
                         FocusFixture::foreground=frame;
                         DestroyWindow(replacement); RefreshInputFocusIndicators(state); paint();
-                        Check(!state.selectionFeedbackVisible && pixels(state.backbuffer.Get())==reference,
+                        Check(!state.selectionFeedbackVisible && pixels(state.backbuffer.Get())==unfocusedFeedback,
                             "destroyed popup retained selection feedback");
                         state.nativeContextMenuFocus=nullptr;
                         DestroyWindow(popup);
@@ -354,9 +355,10 @@ static void TestHighlightLayering(HWND frame) {
         state.hovered=-1; // Test the selection plane without native-style persistent hover.
         FocusFixture::foreground=nullptr; Paint(state);
         const auto inactive=pixels(state.modeComposition.background.bitmap.Get());
-        Check(std::none_of(inactive.begin()+size_t(state.modeComposition.header)*640*4,inactive.end(),
+        // An inactive window keeps its selection in Explorer's inactive fill.
+        Check(std::any_of(inactive.begin()+size_t(state.modeComposition.header)*640*4,inactive.end(),
             [](BYTE b) { return b!=0; }) && state.modeComposition.started.QuadPart==origin,
-            "committed mode scene retained inactive selection pixels or restarted its animation");
+            "committed mode scene dropped the inactive selection fill or restarted its animation");
         state.hovered=0; FocusFixture::foreground=frame; Paint(state);
         struct Visual {
             ID2D1Bitmap1* bitmap=nullptr;

@@ -217,6 +217,19 @@ static void TestShellOverlays(const std::wstring& fixture) {
             Check(query->needsRefresh && query->overlayImage==expectedLink &&
                 OverlayArtwork(state,shortcut,true)==artwork,"item update removed the displayed overlay");
             Check(resolve(shortcut)->overlayImage==expectedLink && !query->needsRefresh,"item update was not re-resolved");
+            {
+                // A lookup that gets no answer (the Shell cannot parse the
+                // item while it is away) keeps the displayed badge; only an
+                // answer of "no overlay" removes it.
+                Regression::Scope scope("failed overlay lookup");
+                const auto away=std::filesystem::path(fixture)/L"overlay-link-away.lnk";
+                Check(MoveFileW(link.c_str(),away.c_str()),"PRECONDITION: move the shortcut away");
+                InvalidateShellIconKey(state,OverlayQueryKey(shortcut));
+                const int kept=resolve(shortcut)->overlayImage;
+                Check(MoveFileW(away.c_str(),link.c_str()),"PRECONDITION: restore the shortcut");
+                Check(kept==expectedLink && OverlayArtwork(state,shortcut,true)==artwork,
+                    "a failed overlay lookup removed the displayed badge");
+            }
             state.rtlLayout=false; DropTarget(state);
         }
     }

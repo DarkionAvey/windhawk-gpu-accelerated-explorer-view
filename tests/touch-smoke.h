@@ -1875,11 +1875,24 @@ static void TestTouchInput(const std::wstring& fixture) {
         shift(range*.5f+SwipeCommitDistance(state)+50.f);
         Check(state.touch.gesture==TouchGesture::Horizontal && state.preciseRowHeight96[state.gridView]==zoomBefore,
             "contact-span noise stole established horizontal scrolling for pinch zoom");
+        // A pan that scrolled the columns rests at their edge: it never
+        // turns into history feedback, however far it continues.
+        Check(fabsf(state.horizontalScroll-(backward ? 0.f:range))<.1f && !state.swipeFeedbackActive && state.swipeEdgeX==0,
+            "a pan that scrolled the columns turned into history feedback at their edge");
+        input.Next(); input.Send(state,{input.Packet(state,input.primary,point,up),input.Packet(state,input.primary+1,second,up)});
+        StopTouch(state);
+        // A new gesture that starts at the edge is a swipe: all of its
+        // displacement is history feedback.
+        second={point.x+100,point.y};
+        input.Next(); input.Send(state,{input.Packet(state,input.primary,point,down)});
+        input.Next(); input.Send(state,{input.Packet(state,input.primary,point,move),input.Packet(state,input.primary+1,second,down)});
+        second.x+=LONG(sign*8);
+        shift(SwipeCommitDistance(state)+50.f);
         const float nativeX=TouchFixture::recognized.back().arguments.manipulation.cumulative.translationX*(rtl ? -1.f:1.f);
-        const float excess=nativeX+(backward ? -range*.5f:range*.5f);
+        const float excess=nativeX;
         Check(fabsf(state.swipeEdgeX-excess)<.4f &&
             fabsf(state.horizontalScroll-(backward ? 0.f:range))<.1f && state.swipeFeedbackActive,
-            "history preview counted consumed column space or missed the corresponding edge");
+            "a swipe starting at the column edge missed its history feedback");
         MSG command{};
         Check(!PeekMessageW(&command,state.hwnd,kMsgManipulationNavigate,kMsgManipulationNavigate,PM_NOREMOVE),"touch history committed before release");
         if(commit) {

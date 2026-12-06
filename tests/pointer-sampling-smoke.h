@@ -311,7 +311,7 @@ static void TestSampledPointer() {
             Check(state.horizontalTarget==(end ? geometry.scrollRange : 0.f),
                 "horizontal scrub could not reach an endpoint");
             if (state.horizontalAnimating) {
-                state.horizontalStartedQpc.QuadPart-=LONGLONG(state.qpcFrequency*.2); frame();
+                state.horizontalStartedQpc.QuadPart-=LONGLONG(state.qpcFrequency*(std::max(kUiTransitionDurationMs,kScrollSmoothingDurationMs)+1.)/1000.); frame();
             }
             Check(state.horizontalScroll==state.horizontalTarget && !state.horizontalAnimating,
                 "horizontal endpoint retained motion or missed its destination");

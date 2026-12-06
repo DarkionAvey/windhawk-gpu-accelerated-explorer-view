@@ -11,10 +11,13 @@ inline thread_local WPARAM source = 0;
 inline thread_local LPARAM position = 0;
 inline thread_local POINT menuPoint{};
 inline thread_local std::function<UINT(HMENU)> choose;
+// Runs inside a captured request, while the mod's request state is set.
+inline thread_local std::function<void()> during;
 inline LRESULT WINAPI Send(HWND window, UINT message, WPARAM wp, LPARAM lp) {
     if (owner && message == WM_CONTEXTMENU) {
         ++calls; target = window; source = wp; position = lp;
         menuPoint = POINT{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        if (during) during();
         return 0;
     }
     return ::SendMessageW(window, message, wp, lp);
@@ -26,10 +29,11 @@ inline BOOL WINAPI Track(HMENU menu, UINT flags, int x, int y, HWND window, LPTP
 struct Session {
     HWND previous = owner;
     std::function<UINT(HMENU)> previousChoose = std::move(choose);
+    std::function<void()> previousDuring = std::move(during);
     explicit Session(HWND window) {
         owner = window; calls = 0; items = 0; target = nullptr; source = 0; position = 0;
     }
-    ~Session() { owner = previous; choose = std::move(previousChoose); }
+    ~Session() { owner = previous; choose = std::move(previousChoose); during = std::move(previousDuring); }
 };
 }
 #define TrackPopupMenuEx MenuFixture::Track

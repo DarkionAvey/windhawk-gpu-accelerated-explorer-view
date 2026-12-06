@@ -168,7 +168,9 @@ static void TestInlineDirsStripeMotion(const std::wstring& fixture,bool grouped)
         // This offscreen target has no presenter: its receipt stamps the
         // first submission now, as the presenter's receipt would.
         if(!s.rowTransitionStartedQpc.QuadPart) s.rowTransitionStartedQpc=AnimationClockFixture::instant;
-        Advance(s,kUiTransitionDurationMs*.5);
+        // Half-way along the shipped curve, not half its duration.
+        double half=0.; while(half<1. && EaseOutCubic(float(half))<.5f) half+=.005;
+        Advance(s,kUiTransitionDurationMs*half);
         const auto found=runs();
         const float progress=LayoutTransitionProgress(s,s.rowTransitionActive,s.rowTransitionStartedQpc);
         if(!(progress>.05f && progress<.95f))

@@ -607,7 +607,7 @@ static void TestIconGrid(HWND frame, const std::wstring& fixture) {
         Check(fabsf(initialAnchor-anchor)<.05f,
             "repacked viewport lost its document item anchor before the first morph frame");
         QueryPerformanceCounter(&state.zoomStartedQpc);
-        state.zoomStartedQpc.QuadPart-=static_cast<LONGLONG>(state.qpcFrequency*.09);
+        state.zoomStartedQpc.QuadPart-=static_cast<LONGLONG>(state.qpcFrequency*kScrollSmoothingDurationMs*.35/1000.);
         state.rowTransitionStartedQpc=state.zoomStartedQpc;
         AdvanceRowHeight(state);
         Check(state.zoomAnimating && state.iconPx > icon,
@@ -656,15 +656,14 @@ static void TestIconGrid(HWND frame, const std::wstring& fixture) {
                     fabsf(capturedSelection.width-start.width)<.1f,
                     "selection-aware grid zoom snapped the selected cell at the start of the morph");
                 const auto began = state.zoomStartedQpc;
-                for (double ms : {18.,54.,90.,135.,179.,181.}) {
+                for (double ms : {18.,54.,90.,135.,kScrollSmoothingDurationMs-1.,kScrollSmoothingDurationMs+1.}) {
                     AnimationClockFixture::Freeze frameInstant;
                     state.zoomStartedQpc = began;
                     state.zoomStartedQpc.QuadPart -= static_cast<LONGLONG>(
                         ms*state.qpcFrequency/1000.);
                     state.rowTransitionStartedQpc = state.zoomStartedQpc;
                     AdvanceRowHeight(state);
-                    const float progress = state.zoomAnimating ? EaseOutCubic(
-                        UiTransitionProgress(state,state.zoomStartedQpc)) : 1.f;
+                    const float progress = state.zoomAnimating ? ZoomProgress(state) : 1.f;
                     const auto visual = LayoutRowVisual(state,state.selected,progress);
                     if (visual.top < state.headerPx-.5f ||
                         visual.top+visual.height > state.headerPx+ViewHeight(state)+.5f)
@@ -770,7 +769,7 @@ static void TestIconGrid(HWND frame, const std::wstring& fixture) {
         Check(state.rowHeight96[true]==104 && state.zoomAnimating && state.iconPx==previousIcon,
             "grid Ctrl+wheel stopped at the old cap or snapped its geometry");
         QueryPerformanceCounter(&state.zoomStartedQpc);
-        state.zoomStartedQpc.QuadPart-=static_cast<LONGLONG>(state.qpcFrequency*.09);
+        state.zoomStartedQpc.QuadPart-=static_cast<LONGLONG>(state.qpcFrequency*kScrollSmoothingDurationMs*.35/1000.);
         state.rowTransitionStartedQpc=state.zoomStartedQpc;
         AdvanceRowHeight(state);
         Check(state.iconPx>previousIcon && state.iconPx<state.zoomToIconPx &&

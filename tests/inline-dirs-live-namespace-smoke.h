@@ -225,7 +225,7 @@ static void TestInlineDirsLiveNamespaceSameItemTwice(const std::wstring& fixture
     const auto rootSub=[&] {return ChildNamed(s,live.Row(L"alpha"),L"sub");};
     if(placedSub()<0) for(const auto& n:ChildNames(s,libraryRow())) std::cout<<"  library lists "<<Narrow(n)<<std::endl;
     Check(placedSub()>=0 && rootSub()>=0 && s.entries[size_t(placedSub())].path==s.entries[size_t(rootSub())].path,
-        "PRECONDITION: alpha\sub shows inside the library and inside alpha");
+        "PRECONDITION: alpha/sub shows inside the library and inside alpha");
     LARGE_INTEGER later{}; QueryPerformanceCounter(&later); later.QuadPart+=LONGLONG(s.qpcFrequency*10.);
     {
         Regression::Scope scope("expand inside the library");

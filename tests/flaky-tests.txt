@@ -5,7 +5,5 @@
 # for a Windows restart; if they pass there, the failure is the draft's.
 # One manifest name per line.
 created-item-rename
-pane-resize-presentation-grid
-inline-dirs-live-clipboard-commands
 icon-queue-isolation
 graphics-isolation

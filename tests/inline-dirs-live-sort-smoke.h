@@ -504,3 +504,45 @@ static void TestInlineDirsLiveUnchangedCommit(const std::wstring&) {
         [](const std::wstring& p,const Entry& e) {return p==e.path;}),"the unchanged refresh changed the rows");
     std::cout<<"PASS: an unchanged open-folder refresh keeps the expanded rows without a graft or re-list\n";
 }
+
+// The directory lane queues a folder's provider order before it publishes the
+// provisional rows, so the final order can reach the UI thread first. The
+// lanes' own two results for one expansion are delivered final-first: the
+// later provisional rows never replace the final order.
+static void TestInlineDirsLiveFinalBeforeProvisional(const std::wstring& fixture) {
+    using namespace InlineSort;
+    const auto root=MakeTree(fixture,L"live-final-first");
+    for(const wchar_t* leaf:{L"m.zip",L"z.bmp",L"c.log"}) MakeFile(JoinPath(JoinPath(root,L"alpha"),leaf));
+    Live live(root,ListedCount(root));
+    auto& s=live.state;
+    Sort(live,PKEY_ItemTypeText,SORT_ASCENDING);
+    live.Toggle(L"alpha");
+    const auto path=live.Path(L"alpha");
+    // Both of the expansion's results are queued (the lanes' completion).
+    const auto queued=[&](bool provisional) {
+        return std::count_if(s.background->treeResults.begin(),s.background->treeResults.end(),
+            [&](const InlineTreeResult& r) {return !_wcsicmp(r.path.c_str(),path.c_str()) && r.provisional==provisional;});
+    };
+    Check(Eventually([&] {
+        live.Pump(false);
+        ExclusiveSrwLock lock(s.background->directoryLock);
+        return queued(true)==1 && queued(false)==1;
+    },30000),"PRECONDITION: the expansion did not produce provisional rows and a final order");
+    std::vector<std::wstring> final;
+    {
+        ExclusiveSrwLock lock(s.background->directoryLock);
+        auto& results=s.background->treeResults;
+        std::stable_partition(results.begin(),results.end(),[](const InlineTreeResult& r) {return !r.provisional;});
+        for(const auto& r:results) if(!r.provisional) for(const auto& e:r.entries) final.push_back(e.name);
+    }
+    ReceiveInlineTreeResults(s);
+    const auto* node=FindInlineTreeNode(s,path);
+    Check(node && node->loaded && !node->orderPending,"the folder waits for an order that already arrived");
+    live.Settle("the expanded folder did not settle");
+    const auto shown=ChildLeaves(live,path);
+    Check(shown.size()==final.size() && std::equal(shown.begin(),shown.end(),final.begin(),
+        [](const std::wstring& a,const std::wstring& b) {return !_wcsicmp(a.c_str(),b.c_str());}),
+        "late provisional rows replaced the folder's final order");
+    live.CheckConsistent("after final-first delivery");
+    std::cout<<"PASS: provisional rows arriving after their final order never replace it\n";
+}

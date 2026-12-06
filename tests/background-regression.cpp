@@ -1183,14 +1183,15 @@ static void TestKeyboardPresentation(ViewState& state) {
             const float from=state.keyboardSelectionFromRow;
             const float to=DocumentRowTop(state,row)/state.rowPx;
             float previous=from;
-            for(int ms=0;ms<=180;ms+=5) {
+            const double duration=double(kUiTransitionDurationMs);
+            for(double ms=0;ms<=duration+5.;ms+=5.) {
                 const float next=sample(ms);
                 Check(next>=std::min(from,to)-.01f && next<=std::max(from,to)+.01f &&
                     (to>=from ? next>=previous-.01f : next<=previous+.01f),
                     "retargeted selection reversed or overshot its destination");
                 previous=next;
             }
-            Check(fabsf(previous-to)<.01f,"selection did not arrive in 180 ms");
+            Check(fabsf(previous-to)<.01f,"selection did not arrive within the UI transition duration");
         }
         StopKeyboardSelectionAnimation(state);
     }
@@ -1211,10 +1212,10 @@ static void TestKeyboardPresentation(ViewState& state) {
         AdvanceScroll(state);
         Check(state.scrollNow > std::min(before, target) &&
               state.scrollNow < std::max(before, target), "scroll had no intermediate frame");
-        elapsed(state.smoothStartedQpc, 181.);
+        elapsed(state.smoothStartedQpc,kScrollSmoothingDurationMs+1.);
         AdvanceScroll(state);
         Check(!state.animationActive && state.scrollNow == target,
-              "keyboard scroll did not settle within the shared 180 ms duration");
+              "keyboard scroll did not settle within the scroll smoothing duration");
     }
     // Back/Forward can restore native selection after cached rows are already
     // displayed. Import the late identity through the production path.
@@ -1237,9 +1238,9 @@ static void TestKeyboardPresentation(ViewState& state) {
     elapsed(state.smoothStartedQpc,90.); AdvanceScroll(state);
     Check(state.scrollNow>beforeRestore && state.scrollNow<restoredTarget,
           "history selection reveal had no intermediate scroll position");
-    elapsed(state.smoothStartedQpc,181.); AdvanceScroll(state);
+    elapsed(state.smoothStartedQpc,kScrollSmoothingDurationMs+1.); AdvanceScroll(state);
     Check(!state.animationActive && state.scrollNow==restoredTarget,
-          "history selection reveal did not settle within 180 ms");
+          "history selection reveal did not settle within the scroll smoothing duration");
     // A deliberate scroll after restoration owns the viewport; late echoes
     // cannot restart the trip to the selected item.
     SetScrollImmediate(state,0.f);
@@ -1313,14 +1314,14 @@ static void TestKeyboardPresentation(ViewState& state) {
               "stationary pointer regained hover after keyboard navigation");
         elapsed(state.keyboardSelectionStartedQpc, -1000.);
         Check(alpha(2) <= 2, "keyboard destination retained a second pointer highlight");
-        elapsed(state.keyboardSelectionStartedQpc, 181.);
+        elapsed(state.keyboardSelectionStartedQpc, kUiTransitionDurationMs+1.);
         const int keyboardOverlap = alpha(2);
         StopKeyboardSelectionAnimation(state);
         Check(std::abs(alpha(2) - keyboardOverlap) <= 2 &&
               std::abs(keyboardOverlap - 255 * g_selectionAlpha.load() / 100) <= 2,
               "keyboard highlight inherited the pointer's combined opacity");
         NavigateKeyboardSelection(state, VK_DOWN, false, false);
-        elapsed(state.keyboardSelectionStartedQpc, 181.);
+        elapsed(state.keyboardSelectionStartedQpc, kUiTransitionDurationMs+1.);
         Check(alpha(2) <= 2, "stationary pointer stayed highlighted after keyboard selection moved on");
         StopKeyboardSelectionAnimation(state);
         Select(state, 2);
@@ -1398,7 +1399,7 @@ static void TestKeyboardPresentation(ViewState& state) {
     state.backbuffer = std::move(backbuffer);
     state.swapChain = std::move(swapChain);
     state.target->SetTarget(state.backbuffer.Get());
-    std::cout << "PASS: 180 ms page/home/end and late history-selection scrolling survive native echoes and manual scrolling; hidden/instant reveals, GPU hover/selection pixels and capture/release guards\n";
+    std::cout << "PASS: smoothed page/home/end and late history-selection scrolling survive native echoes and manual scrolling; hidden/instant reveals, GPU hover/selection pixels and capture/release guards\n";
 }
 
 static void TestZoomPresentation(ViewState& state, const ViewState& other) {
@@ -1467,9 +1468,9 @@ static void TestZoomPresentation(ViewState& state, const ViewState& other) {
         ApplyRowHeight(state, target - 2);
         Check(state.rowPx == reversing && state.zoomFromRowPx == reversing,
               "reversing zoom jumped to its old destination");
-        tick(181.);
+        tick(kUiTransitionDurationMs+1.);
         Check(!state.zoomAnimating && state.rowPx == Scale96(target - 2, DpiOf(state.hwnd)),
-              "zoom did not settle at its requested height after 180 ms");
+              "zoom did not settle at its requested height after the UI transition duration");
     }
     state.selected = state.total-9;
     state.selectedFlags.assign(state.total,0);
@@ -1485,7 +1486,7 @@ static void TestZoomPresentation(ViewState& state, const ViewState& other) {
         ApplyRowHeight(state,destination);
         tick(45.); checkSelected();
         tick(90.); checkSelected();
-        tick(181.); checkSelected();
+        tick(kUiTransitionDurationMs+1.); checkSelected();
         Check(!state.animationActive,"zoom selection reveal started an independent scroll");
     }
     Check(state.headerFormat.Get() == header && state.sortedHeaderFormat.Get() == sortedHeader &&
@@ -1528,7 +1529,7 @@ static void TestZoomPresentation(ViewState& state, const ViewState& other) {
     state.firstContentSubmittedAt = firstContent;
     SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, 0);
     state.activeTabHost=previousTab;
-    std::cout << "PASS: shared 180 ms wheel/pinch zoom, selected-item visibility in/out, fractional geometry, grouped center anchoring, retarget/reversal, font reuse, and tab isolation\n";
+    std::cout << "PASS: shared wheel/pinch zoom, selected-item visibility in/out, fractional geometry, grouped center anchoring, retarget/reversal, font reuse, and tab isolation\n";
 }
 
 
@@ -2132,12 +2133,14 @@ static void TestPreviewInput() {
 #include "shell-size-smoke.h"
 #include "namespace-search-smoke.h"
 #include "inline-dirs-smoke.h"
+#include "miller-columns-smoke.h"
 #include "tile-layout-smoke.h"
 #include "provider-selection-smoke.h"
 #include "inline-dirs-live-smoke.h"
 #include "inline-dirs-live-rename-smoke.h"
 #include "inline-dirs-live-bridge-smoke.h"
 #include "inline-dirs-live-parity-smoke.h"
+#include "miller-menu-smoke.h"
 #include "shell-column-sort-smoke.h"
 #include "native-viewport-resize-smoke.h"
 #include "initial-sort-smoke.h"
@@ -2161,6 +2164,8 @@ static void TestPreviewInput() {
 #include "inline-dirs-live-caret-smoke.h"
 #include "inline-dirs-motion-smoke.h"
 #include "inline-dirs-live-namespace-smoke.h"
+#include "miller-parity-smoke.h"
+#include "miller-drop-smoke.h"
 #include "shell-rename-smoke.h"
 #include "new-item-smoke.h"
 #include "rename-appearance-smoke.h"
@@ -2179,6 +2184,12 @@ static void TestPreviewInput() {
 #include "option-effects-smoke.h"
 #include "inline-dirs-spike-smoke.h"
 #include "theme-smoke.h"
+#include "miller-ink-smoke.h"
+#include "miller-switch-smoke.h"
+#include "miller-sequence-smoke.h"
+#include "miller-audit-smoke.h"
+#include "release-audit-smoke.h"
+#include "special-location-smoke.h"
 #include "theme-branch-smoke.h"
 #include "native-return-smoke.h"
 #include "view-transition-regression-smoke.h"

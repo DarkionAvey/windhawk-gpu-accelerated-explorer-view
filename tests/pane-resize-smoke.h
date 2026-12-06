@@ -7,15 +7,28 @@ static void TestPaneResizePresentation(const std::wstring& directory,bool grid) 
     Regression::Scope scope(grid ? "view=grid" : "view=details");
     Check(SUCCEEDED(OleInitialize(nullptr)) && PrepareTextRuntime(),"pane resize runtime");
     WNDCLASSW cls{}; cls.hInstance=GetModuleHandleW(nullptr); cls.lpfnWndProc=DefWindowProcW;
-    for(const auto* name:{L"CabinetWClass",L"CtrlNotifySink",L"SHELLDLL_DefView"}) {cls.lpszClassName=name; RegisterClassW(&cls);}
+    for(const auto* name:{L"CabinetWClass",L"ShellTabWindowClass",L"CtrlNotifySink",L"SHELLDLL_DefView"}) {cls.lpszClassName=name; RegisterClassW(&cls);}
     cls.lpfnWndProc=OverlayProc; cls.lpszClassName=kOverlayClass; RegisterClassW(&cls);
     constexpr int kLeft=300; // Space a navigation pane occupies left of the content host.
     constexpr int kTop=100, kListHeight=600; // Command/address bars above it; panes never change its height.
     HWND frame=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,L"CabinetWClass",L"pane resize fixture",
         WS_POPUP|WS_VISIBLE,-32000,-32000,1200,700,nullptr,nullptr,cls.hInstance,nullptr);
-    HWND host=CreateWindowExW(0,L"CtrlNotifySink",L"",WS_CHILD|WS_VISIBLE,kLeft,kTop,600,kListHeight,frame,nullptr,cls.hInstance,nullptr);
+    // Explorer's tab window spans the frame; another tab replaces it on a switch.
+    const auto makeTab=[&](bool visible) {
+        RECT client{}; GetClientRect(frame,&client);
+        return CreateWindowExW(0,L"ShellTabWindowClass",L"",WS_CHILD|(visible ? WS_VISIBLE : 0),
+            0,0,client.right,client.bottom,frame,nullptr,cls.hInstance,nullptr);
+    };
+    HWND tab=makeTab(true);
+    HWND host=CreateWindowExW(0,L"CtrlNotifySink",L"",WS_CHILD|WS_VISIBLE,kLeft,kTop,600,kListHeight,tab,nullptr,cls.hInstance,nullptr);
     HWND native=CreateWindowExW(0,L"SHELLDLL_DefView",L"",WS_CHILD|WS_VISIBLE,0,0,600,kListHeight,host,nullptr,cls.hInstance,nullptr);
-    Check(frame && host && native,"pane resize native hierarchy");
+    Check(frame && tab && host && native,"pane resize native hierarchy");
+    // Explorer's layout sizes the tab with its frame.
+    const auto resizeFrame=[&](int width,const char* what) {
+        Check(SetWindowPos(frame,nullptr,0,0,width,700,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE),what);
+        RECT client{}; GetClientRect(frame,&client);
+        SetWindowPos(tab,nullptr,0,0,client.right,client.bottom,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+    };
     FocusFixture::Session focus(frame,nullptr);
     struct Cleanup {
         HWND frame; std::shared_ptr<TabBackground> work;
@@ -31,7 +44,7 @@ static void TestPaneResizePresentation(const std::wstring& directory,bool grid) 
         SUCCEEDED(item->BindToHandler(nullptr,BHID_SFObject,IID_PPV_ARGS(&response->folder))),"pane resize private folder");
     ComPtr<IFolderView2> view; response.As(&view); ComPtr<IShellBrowser> browser;
     AttachView(native,view,response->folder,browser,directory);
-    const HWND overlay=OverlayForTab(frame); auto* state=State(overlay);
+    const HWND overlay=OverlayForTab(tab); auto* state=State(overlay);
     Check(state && state->presenter,"pane resize attachment"); cleanup.work=state->background;
     // Owner dispatch consumes receipts; observe them before it does.
     ColumnBridgeFixture::Receipts receipts(overlay);
@@ -101,7 +114,7 @@ static void TestPaneResizePresentation(const std::wstring& directory,bool grid) 
     }
     // A larger frame (maximize, programmatic growth) needs one larger chain,
     // covering the new frame client area.
-    Check(SetWindowPos(frame,nullptr,0,0,1800,700,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE),"frame growth");
+    resizeFrame(1800,"frame growth");
     resizeHost(1800-kLeft); // Wider than the first chain.
     const auto grown=shown("frame growth was not shown");
     if(grown->swapchain==chain || extent(grown->swapchain).cx!=frameClient().cx)
@@ -111,7 +124,7 @@ static void TestPaneResizePresentation(const std::wstring& directory,bool grid) 
     Check(grown->swapchain!=chain && extent(grown->swapchain).cx==frameClient().cx,
         "frame growth did not allocate the new frame reach");
     // Shrinking while on screen keeps the displayed chain.
-    Check(SetWindowPos(frame,nullptr,0,0,1000,700,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE),"frame shrink");
+    resizeFrame(1000,"frame shrink");
     resizeHost(1000-kLeft);
     Check(shown("frame shrink was not shown")->swapchain==grown->swapchain,"on-screen shrink replaced the displayed chain");
     // Off screen, the chain returns to the frame width and list height and is published before
@@ -138,22 +151,36 @@ static void TestPaneResizePresentation(const std::wstring& directory,bool grid) 
         return DefSubclassProc(hwnd,msg,wp,lp);
     };
     SetWindowSubclass(overlay,recorder,77,0);
-    ShowWindow(overlay,SW_HIDE);
-    const bool hiddenNow=!(GetWindowLongPtrW(overlay,GWL_STYLE)&WS_VISIBLE);
+    // The tab leaves the screen as Explorer switches tabs: another tab window
+    // is shown and this one hidden, and the mod hides its own overlay. Hiding
+    // the overlay of a tab the mod still sees as active is a state Explorer
+    // never produces; the mod rightly shows that overlay again.
+    HWND other=makeTab(false);
+    Check(other!=nullptr,"PRECONDITION: the other tab");
+    ShowWindow(other,SW_SHOWNOACTIVATE); ShowWindow(tab,SW_HIDE);
+    bool hiddenNow=false;
     const bool standbyReached=Eventually([&] {
         {std::lock_guard lock(state->presenter->mutex); if(state->presenter->receipt) receipts.latest=state->presenter->receipt;}
         ColumnBridgeFixture::Pump();
-        return receipts.latest && receipts.latest->standby;
+        hiddenNow=!(GetWindowLongPtrW(overlay,GWL_STYLE)&WS_VISIBLE);
+        return hiddenNow && receipts.latest && receipts.latest->standby;
     });
     if(!standbyReached) {
-        std::cout<<"PANE RESIZE hide: hidden-after-ShowWindow="<<hiddenNow<<" reshown="<<reshown.size()<<std::endl;
+        std::cout<<"PANE RESIZE hide: overlay-hidden="<<hiddenNow<<" reshown="<<reshown.size()<<std::endl;
         for(const auto& trace:reshown) std::cout<<"  reshown by"<<trace<<std::endl;
     }
     RemoveWindowSubclass(overlay,recorder,77);
     const auto hidden=shown("hidden tab did not reach standby",true);
+    if(hidden->swapchain==grown->swapchain || extent(hidden->swapchain).cx!=frameClient().cx ||
+        extent(hidden->swapchain).cy!=kListHeight)
+        std::cout<<"PANE RESIZE hidden chain-replaced="<<(hidden->swapchain!=grown->swapchain)<<" buffer="
+            <<extent(hidden->swapchain).cx<<"x"<<extent(hidden->swapchain).cy<<" frame="<<frameClient().cx<<"x"
+            <<frameClient().cy<<" list="<<kListHeight<<std::endl;
     Check(hidden->swapchain!=grown->swapchain && extent(hidden->swapchain).cx==frameClient().cx &&
         extent(hidden->swapchain).cy==kListHeight,"hidden tab kept buffers beyond the frame width or list height");
-    ShowWindow(overlay,SW_SHOWNOACTIVATE);
+    ShowWindow(tab,SW_SHOWNOACTIVATE); ShowWindow(other,SW_HIDE); DestroyWindow(other);
+    Check(Eventually([&] {ColumnBridgeFixture::Pump(); return (GetWindowLongPtrW(overlay,GWL_STYLE)&WS_VISIBLE)!=0;}),
+        "the overlay did not return with its tab");
     resizeHost(950-kLeft);
     Check(shown("returned tab resize was not shown")->swapchain==hidden->swapchain,
         "a pane toggle after the tab returned rebuilt its chain");

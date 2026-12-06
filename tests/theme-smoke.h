@@ -224,7 +224,7 @@ static void TestThemedColumnHeader() {
                 "nested horizontal rule did not inherit opacity, resolve accent or scale its thickness");
         }
         size_t captionPixels=0;
-        for(int y=0;y<bottom-thickness;++y) for(int x=0;x<200;++x) {
+        for(int y=0;y<bottom-thickness;++y) for(int x=0;x<int(state.columns[0].width);++x) {
             const auto pixel=pixels(light,x,y);
             if(pixel[0]>0 && pixel[1]==0 && pixel[2]==0) ++captionPixels;
         }

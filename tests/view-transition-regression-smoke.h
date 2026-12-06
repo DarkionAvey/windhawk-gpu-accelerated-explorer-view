@@ -8,6 +8,11 @@ inline void Near(float actual,float expected,const char* reason) {
         Check(false,reason);
     }
 }
+// The mod's UI transition curve at a fraction of its duration. Paths are
+// judged against whatever curve and duration the mod ships.
+inline double UiEase(double t) { return EaseOutCubic(float(std::clamp(t,0.,1.))); }
+// Zoom follows input on the scroll smoothing clock and curve.
+inline double ZoomEase(double t) { return EaseScrollSmoothing(float(std::clamp(t,0.,1.))); }
 inline void Rect(D2D1_RECT_F actual,D2D1_RECT_F expected,const char* reason) {
     Near(actual.left,expected.left,reason); Near(actual.top,expected.top,reason);
     Near(actual.right,expected.right,reason); Near(actual.bottom,expected.bottom,reason);
@@ -63,10 +68,10 @@ inline void Fonts() {
     Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
         reinterpret_cast<IUnknown**>(g_writeFactory.ReleaseAndGetAddressOf()))),"transition fonts");
 }
-inline void AdvanceClock(LARGE_INTEGER origin,double fraction) {
+inline void AdvanceClock(LARGE_INTEGER origin,double fraction,ULONGLONG durationMs=kUiTransitionDurationMs) {
     LARGE_INTEGER frequency{}; ::QueryPerformanceFrequency(&frequency);
     AnimationClockFixture::instant.QuadPart=origin.QuadPart+
-        LONGLONG(frequency.QuadPart*double(kUiTransitionDurationMs)*fraction/1000.);
+        LONGLONG(frequency.QuadPart*double(durationMs)*fraction/1000.);
 }
 inline LRESULT CALLBACK Receive(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR) {
     if(msg==kMsgBindShellViewEvents || msg==kMsgShellViewModeEvent || msg==kMsgShellVisibilityChanged ||
@@ -109,7 +114,7 @@ static void TestViewMorphGeometry(UINT dpi) {
         // pose, including component geometry, not either settled endpoint.
         state.rowTransitionStartedQpc=AnimationClockFixture::instant;
         AdvanceClock(state.rowTransitionStartedQpc,.4);
-        const float p=1.f-std::pow(.6f,3.f);
+        const float p=float(UiEase(.4));
         const auto interrupted=LayoutItem(state,LayoutRowVisual(state,0,p));
         ApplyViewLayout(state,{UINT(pair.first),96},true,true);
         const auto resumed=LayoutItem(state,LayoutRowVisual(state,0,0));
@@ -183,7 +188,7 @@ static void TestViewMorphScrollbars() {
         state.rowTransitionStartedQpc=AnimationClockFixture::instant;
         for(double time : {0.,.1,.2,.4}) {
             AdvanceClock(state.rowTransitionStartedQpc,time);
-            check(PresentedScrollbars(state),float(1.-std::pow(1.-time,3.)));
+            check(PresentedScrollbars(state),float(UiEase(time)));
         }
         // Check the complete paint path on the presentation replica. The
         // themed track is green and the thumb red, so a handoff that paints
@@ -192,7 +197,7 @@ static void TestViewMorphScrollbars() {
         TouchInputTest::RenderedTouch output;
         const auto pixels=output.Capture(state);
         const auto size=output.renderer.backbuffer->GetPixelSize();
-        const float progress=float(1.-std::pow(.9,3.));
+        const float progress=float(UiEase(.1));
         const auto pixel=[&](D2D1_POINT_2F point,unsigned channel) {
             const int x=int(rtl ? float(size.width)-point.x : point.x),y=int(point.y);
             const size_t index=(size_t(y)*size.width+x)*4;
@@ -247,7 +252,7 @@ static void TestViewMorphScrollbars() {
         Check(state.rowTransitionActive && state.columnModeTransition,
             "grouped fixture did not start a view morph");
         constexpr double time=.25;
-        const float p=float(1.-std::pow(1.-time,3.));
+        const float p=float(UiEase(time));
         AdvanceClock(state.columnTransitionStartedQpc,time);
         AdvanceColumnTransition(state);
         Near(state.headerPx,headerFrom*(1.f-p),"column header snapped instead of following the shared curve");
@@ -325,7 +330,7 @@ static void TestViewMorphTextAnchors() {
         }
         state.rowTransitionStartedQpc=AnimationClockFixture::instant;
         AdvanceClock(state.rowTransitionStartedQpc,.5);
-        const auto interrupted=LayoutItem(state,LayoutRowVisual(state,0,.875f));
+        const auto interrupted=LayoutItem(state,LayoutRowVisual(state,0,float(UiEase(.5))));
         ApplyViewLayout(state,{UINT(pair.first),96},true,true);
         const auto resumed=LayoutItem(state,LayoutRowVisual(state,0,0));
         Rect(resumed.text,interrupted.text,"retarget discarded the displayed text box");
@@ -381,7 +386,7 @@ static void TestDeepGridPinchMorph() {
         Near(retained.top,start.top,
             "resizing a deep grid translated the previous morph pose out of the viewport");
         AdvanceClock(state.rowTransitionStartedQpc,.15);
-        constexpr float progress=1.f-.85f*.85f*.85f;
+        const float progress=float(UiEase(.15));
         const auto midway=icon(progress);
         Check(midway.top<640.f && midway.bottom>0.f && midway.left>=0.f &&
             LayoutRowVisual(state,index,progress).opacity==1.f,
@@ -431,10 +436,10 @@ static void TestFractionalTouchZoom(UINT dpi) {
         ApplyRowHeight(state,40.);
         Near(float(state.zoomFromHeight96),float(from),"wheel takeover discarded the fractional starting preference");
         const auto origin=state.zoomStartedQpc;
-        AdvanceClock(origin,.5);
+        AdvanceClock(origin,.5,kScrollSmoothingDurationMs);
         state.touchpadPinching=false;
         ApplyManipulationPinch(state,0,&contact);
-        const double expected=from+(40.-from)*.875;
+        const double expected=from+(40.-from)*ZoomEase(.5);
         Near(float(state.touchpadPinchHeight96),float(expected),"touch takeover inverted layout geometry instead of tracking scale");
         ApplyManipulationPinch(state,float(std::log(1.001)),&contact);
         Near(float(state.preciseRowHeight96[state.gridView]),float(expected*1.001),
@@ -508,7 +513,7 @@ static void TestViewMorphDirectoryDiff(const std::wstring& fixture) {
     state.rowTransitionStartedQpc=AnimationClockFixture::instant;
     AdvanceClock(state.rowTransitionStartedQpc,.4);
     const auto path=state.entries[5].path;
-    const float p=1.f-std::pow(.6f,3.f);
+    const float p=float(UiEase(.4));
     const auto before=LayoutItem(state,LayoutRowVisual(state,5,p));
     DirectoryJob captured; CaptureItemSnapshot(state,captured);
     Check(!captured.oldViewport.empty() && captured.oldViewport.front().shaped,

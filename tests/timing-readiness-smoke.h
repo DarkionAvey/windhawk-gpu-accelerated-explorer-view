@@ -391,6 +391,19 @@ static void TestTimingReadiness(const std::wstring& directory) {
         // same-generation watcher rebuild; explicit input cancels both.
         state.pendingCreatedItemPath=state.entries[0].path+L".absent"; state.pendingCreatedItemAt=1;
         state.pendingCreatedItemNative=state.nativeHwnd; state.pendingCreatedItemToken=state.token;
+        {
+            // An item the folder never lists: its bounded listings are spent,
+            // so a quiet focused tab stops relisting the unchanged folder and
+            // keeps the identity for the Shell's own later reports.
+            Regression::Scope scope("unlistable created item");
+            FocusFixture::focus=state.hwnd; // The cancelled editor held focus.
+            state.pendingCreatedItemRefreshAttempts=8; state.pendingCreatedItemRefreshAt=1;
+            state.pendingCreatedItemRefreshQueued=false; state.directoryPending=false;
+            TryStartCreatedItemRename(state);
+            Check(!state.pendingCreatedItemPath.empty(),"PRECONDITION: the pending created item was dropped by its context checks");
+            Check(!state.directoryPending && !state.pendingCreatedItemRefreshQueued &&
+                state.pendingCreatedItemRefreshAttempts==8,"an unlistable created item kept relisting the folder");
+        }
         state.expectedEditPath=state.entries[0].path+L".later"; state.expectedEditToken=state.token;
         WatchDirectory(state);
         Check(!state.pendingCreatedItemPath.empty() && !state.expectedEditPath.empty(),

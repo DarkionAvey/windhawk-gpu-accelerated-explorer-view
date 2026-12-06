@@ -7,3 +7,4 @@
 latest.*.tmp
 tests/.symbol-cache/
 tests/.build/
+logs/

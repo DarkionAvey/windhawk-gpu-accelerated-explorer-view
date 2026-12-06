@@ -173,7 +173,7 @@ static void TestDeferredColumnCapture(const std::wstring& directory) {
         hover();
         if (finishByInput) FinishColumnTransition(state);
         else {
-            state.columnTransitionStartedQpc.QuadPart-=static_cast<LONGLONG>(state.qpcFrequency*.2);
+            state.columnTransitionStartedQpc.QuadPart-=static_cast<LONGLONG>(state.qpcFrequency*(kUiTransitionDurationMs+1.)/1000.);
             AdvanceColumnTransition(state);
         }
         Check(state.columnPresentationPending && !NativeColumnSnapshotReady(state),

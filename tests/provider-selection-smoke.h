@@ -101,7 +101,7 @@ struct Browser {
         SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
         if (travelLog) { RegisterTabOverlay(frame,frame,state.hwnd); registered=true; }
         Check(SetWindowSubclass(state.hwnd, +[](HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data)->LRESULT {
-            if (message==kMsgNativeCatalog || message==kMsgReleaseShellNotify) return OverlayProc(hwnd,message,wp,lp);
+            if (message==kMsgNativeCatalog || message==kMsgReleaseShellNotify || message==kMsgThisPcRows) return OverlayProc(hwnd,message,wp,lp);
             if (message == kMsgShellItemCreated) {
                 ++reinterpret_cast<Browser*>(data)->shellHints;
                 return OverlayProc(hwnd, message, wp, lp);
@@ -175,8 +175,27 @@ struct Browser {
         ClearOptimisticNavigation(state); // The real native completion above confirms this binding.
         // `returning`: the navigation is a Back/Up return into an ancestor,
         // so the child it came from is revealed (off for every other test).
+        const bool thisPc = IsThisPcLocation(location);
+        if (state.thisPcGpu && !thisPc) LeaveThisPcView(state); // As the overlay's attach leaves This PC.
+        state.thisPcGpu = thisPc; // As the overlay's attach sets it.
         ResetForNewDirectory(state, location, folder, returning, state.activeTabHost);
         state.deferColumnProviders = false; UpdateMetrics(state);
+        if (state.thisPcGpu) {
+            // This PC lists no directory: its rows are the projection of
+            // Explorer's own items (native rows), complete once received.
+            QueueNativeRows(state); // As the overlay's attach does for This PC (RefreshThisPcRows).
+            const bool settled=Eventually([&] {
+                Pump(); ReceiveDirectoryResults(state);
+                return state.nativeRowsComplete && state.loaded && !state.directoryPending &&
+                    !state.watchedChangePending && state.rootTotal == expected;
+            }, 30000);
+            if (!settled) std::cout<<"THIS PC MODEL expected="<<expected<<" rows="<<state.rootTotal<<" native="<<state.nativeRowsComplete
+                <<" loaded="<<state.loaded<<" pending="<<state.directoryPending<<" queued="<<state.nativeRowsMessageQueued
+                <<" rowsPending="<<state.nativeRowsPending<<" details="<<state.detailsViewActive<<" visible="<<state.visible
+                <<" initialMode="<<state.initialModePending<<" thisPc="<<state.thisPcGpu<<" error="<<state.enumerationError<<std::endl;
+            Check(settled, "This PC's rows did not settle after navigation");
+            return;
+        }
         auto result = WaitForComplete(*state.background, state.directoryToken);
         if (result.error!=ERROR_SUCCESS || result.entries.size()!=size_t(expected))
             std::cout<<"PROVIDER MODEL expected="<<expected<<" rows="<<result.entries.size()<<" error="<<result.error
@@ -199,6 +218,10 @@ struct Browser {
         if (browser) { browser->Unadvise(cookie); browser->Destroy(); }
         if (sink) { sink->view.Reset(); sink->Release(); }
         browser.Reset(); Stop(state.background);
+        // As the overlay's WM_NCDESTROY does: releases posted to it are
+        // released before its queue goes with the window.
+        for (MSG pending{}; PeekMessageW(&pending,state.hwnd,kMsgReleaseShellNotify,kMsgReleaseShellNotify,PM_REMOVE);)
+            OverlayProc(state.hwnd,pending.message,pending.wParam,pending.lParam);
         if (registered) UnregisterTabOverlay(frame,frame,state.hwnd);
         SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, 0); DestroyWindow(frame);
     }
