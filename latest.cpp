@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.31
+// @version         1.1.32
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -6070,42 +6070,55 @@ struct SwipeFeedbackSnapshot {
 #undef SWIPE_FIELD
 };
 
-#define PRESENTATION_MODEL_FIELDS(X) \
-    X(checkboxHot) X(checkboxPress) X(touchHotRow) X(touchHotItem) \
-    X(hwnd) X(nativeHwnd) X(frameHwnd) X(activeTabHost) X(rtlLayout) X(inScope) X(thisPcGpu) \
-    X(detailsViewActive) X(columnsView) X(gridView) X(nativeIconSize) X(layoutNativeMode) X(layoutIconSize) \
-    X(startupAnimationsSuppressed) \
-    X(itemsPerRow) X(itemWidth) X(columns) X(columnEpoch) X(propertyEpoch) X(columnContentWidth) X(miller) X(millerPathRow) \
-    X(imageMemoryAllowance) X(imageCacheFloor) \
-    X(scrollbarLayoutMotion) X(columnVerticalBarVisible) X(horizontalScroll) X(horizontalScrollbarAdmitted) X(horizontalScrollbarPublished) \
-    X(columnTransitionActive) X(columnTransitionSpring) X(columnTransitionAtStartup) \
-    X(columnModeTransition) X(columnPresentationPending) X(columnHeaderFrom) X(columnHeaderTo) \
-    X(columnTransitionStartedQpc) X(columnMotion) X(disappearingColumns) X(columnDragArmed) X(columnDragActive) \
-    X(columnDragKey) X(columnDragSource) X(columnDragDestination) X(columnDragPointerX) X(columnDragGrabOffset) \
-    X(columnWiggleAwaitRelease) X(grouping) X(groupAnimating) X(hotSection) X(keyboardSectionKey) X(sort) \
-    X(rowTransitionActive) X(groupingLayoutTransition) X(zoomLayoutTransition) X(reflowLayoutTransition) X(rowTransitionStartedQpc) \
+// Strip-wide fields are the tab's, whatever list is bound: captured once per
+// model and applied by the unbound application. List fields are a list's own
+// (each is a LIST_PANE_FIELDS field): every Miller column's part carries them.
+#define PRESENTATION_STRIP_FIELDS(X) \
+    X(hwnd) X(nativeHwnd) X(frameHwnd) X(activeTabHost) X(rtlLayout) X(inScope) X(thisPcGpu) X(detailsViewActive) \
+    X(columnsView) X(gridView) X(nativeIconSize) X(layoutNativeMode) X(layoutIconSize) \
+    X(startupAnimationsSuppressed) X(itemsPerRow) X(itemWidth) X(columns) X(columnEpoch) X(propertyEpoch) \
+    X(columnContentWidth) X(miller) X(imageMemoryAllowance) X(imageCacheFloor) X(scrollbarLayoutMotion) \
+    X(columnVerticalBarVisible) X(horizontalScroll) X(horizontalScrollbarAdmitted) \
+    X(horizontalScrollbarPublished) X(columnTransitionActive) X(columnTransitionSpring) \
+    X(columnTransitionAtStartup) X(columnModeTransition) X(columnPresentationPending) X(columnHeaderFrom) \
+    X(columnHeaderTo) X(columnTransitionStartedQpc) X(columnMotion) X(disappearingColumns) X(columnDragArmed) \
+    X(columnDragActive) X(columnDragKey) X(columnDragSource) X(columnDragDestination) X(columnDragPointerX) \
+    X(columnDragGrabOffset) X(columnWiggleAwaitRelease) X(millerChevronScene) X(millerChevronToMiller) X(token) \
+    X(directoryToken) X(iconToken) X(qpcFrequency) X(refreshHz) X(frameIntervalMs) X(horizontalScrollbarHot) \
+    X(clickPolicy) X(checkboxRevealStarted) X(sortChevronFlipStarted) X(sortChevronFlipFrom) \
+    X(checkboxRevealFrom) X(checkboxRevealHeaderState) X(pointingDevice) X(searchHighlightTerms) \
+    X(clipboardIsCut) X(clipboardSequence) X(clipboardInitialized) X(clipboardIconsStartedQpc) X(rowHeight96) \
+    X(compactRows) X(preciseRowHeight96) X(zoomAnimating) X(zoomFromHeight96) X(zoomFromRowPx) X(zoomFromFontPx) \
+    X(zoomFromIconPx) X(zoomToIconPx) X(zoomToFontPx) X(zoomToRowPx) X(zoomStartedQpc) X(zoomFromContent) \
+    X(zoomFromCompact) X(horizontalAnimating) X(horizontalFrom) X(horizontalTarget) X(horizontalStartedQpc) \
+    X(draggingHorizontal) X(dragDivider) X(rowPx) X(headerPx) X(headerTextHeight96) X(headerFontSize96) X(fontPx) \
+    X(iconPx) X(listIconPx) X(visible) X(nativeTextColor) X(nativeHeaderTextColor) X(nativeEditBackground) \
+    X(contrastPalette) X(themeSnapshot) X(themeMode) X(themeHighContrast) X(cachedNativeMode) \
+    X(presentationStyleRevision) X(lastInteractionTick) X(pipelineInputTime) X(uiTraceUntil) \
+    X(inlineTreeChevrons) X(inlineTreeSpinners) X(inlineGuideHotPath) X(inlineGuideHotDepth) \
+    X(inlineGuideHotFirst) X(inlineGuideHotLast) X(inlineGuideSelectedDepth) X(inlineGuideSelectedFirst) \
+    X(inlineGuideSelectedLast) \
+
+#define PRESENTATION_LIST_FIELDS(X) \
+    X(checkboxHot) X(checkboxPress) X(touchHotRow) X(touchHotItem) X(millerPathRow) X(grouping) X(groupAnimating) \
+    X(hotSection) X(keyboardSectionKey) X(sort) X(rowTransitionActive) X(groupingLayoutTransition) \
+    X(zoomLayoutTransition) X(reflowLayoutTransition) X(rowTransitionStartedQpc) \
     X(rowTransitionPresentedProgress) X(rowSceneRevision) X(rowMotion) X(rowMotionFirst) X(disappearingRows) \
-    X(groupHeaderMotion) X(disappearingHeaders) X(rowTransitionOldScroll) X(millerChevronScene) X(millerChevronToMiller) \
-    X(namesPreview) X(enumerationError) X(token) X(directoryToken) X(iconToken) X(scrollNow) X(scrollTarget) \
-    X(qpcFrequency) X(refreshHz) X(frameIntervalMs) X(animationActive) X(smoothStart) X(smoothDelta) X(smoothStartedQpc) \
+    X(groupHeaderMotion) X(disappearingHeaders) X(rowTransitionOldScroll) X(namesPreview) X(enumerationError) \
+    X(scrollNow) X(scrollTarget) X(animationActive) X(smoothStart) X(smoothDelta) X(smoothStartedQpc) \
     X(selectionFadeRows) X(selectionFadeStartedQpc) X(selectionFadeActive) X(keyboardSelectionAnimating) \
     X(keyboardSelectionFromRow) X(keyboardSelectionFromLeft) X(keyboardSelectionFromRight) \
     X(keyboardSelectionRowTangent) X(keyboardSelectionLeftTangent) X(keyboardSelectionRightTangent) \
     X(keyboardSelectionTo) X(keyboardSelectionStartedQpc) X(hoverAnimationActive) X(hoverFromRow) X(hoverToRow) \
     X(hoverFromLeft) X(hoverFromRight) X(hoverToLeft) X(hoverToRight) X(hoverFromStrength) X(hoverToStrength) \
-    X(hoverFromHeight) X(hoverToHeight) \
-    X(millerBarRoomFrom) X(millerBarRoomTo) X(millerBarRoomStarted) X(hoverLabelRow) X(hoverStartedQpc) X(marqueeFading) X(marqueeEndTick) X(verticalScrollbarHot) X(horizontalScrollbarHot) \
-    X(hovered) X(clickPolicy) X(checkboxRevealStarted) X(sortChevronFlipStarted) X(sortChevronFlipFrom) X(checkboxRevealFrom) X(checkboxRevealHeaderState)X(pointingDevice) X(typeSearch) X(searchHighlightTerms) X(lastTyped) X(keyboardCaretVisible) X(clipboardIsCut) X(clipboardSequence) X(clipboardInitialized) X(clipboardIconsStartedQpc) \
-    X(shellDropHotRow) X(marqueePossible) X(marqueeActive) X(marqueeStart) X(marqueeCurrent) X(marqueeStartDocumentY) \
-    X(rowHeight96) X(compactRows) X(preciseRowHeight96) X(touchScrollbarFrom) X(touchScrollbarTo) X(touchScrollbarStarted) \
-    X(zoomAnimating) X(zoomFromHeight96) X(zoomFromRowPx) X(zoomFromFontPx) X(zoomFromIconPx) X(zoomToIconPx) \
-    X(zoomToFontPx) X(zoomToRowPx) X(zoomFromScroll) X(zoomAnchorRow) X(zoomStartedQpc) X(zoomFromContent) X(zoomFromCompact) X(horizontalAnimating) \
-    X(horizontalFrom) X(horizontalTarget) X(horizontalStartedQpc) X(draggingHorizontal) X(draggingScrollbar) \
-    X(dragDivider) X(total) X(selected) X(rowPx) X(headerPx) X(headerTextHeight96) X(headerFontSize96) X(fontPx) X(iconPx) X(listIconPx) X(visible) X(loaded) \
-    X(nativeTextColor) X(nativeHeaderTextColor) X(nativeEditBackground) X(contrastPalette) X(themeSnapshot) X(themeMode) X(themeHighContrast) \
-    X(cachedNativeMode) X(folderPath) X(selectedFlags) \
-    X(presentationStyleRevision) X(presentationGroupIntents) X(lastInteractionTick) X(pipelineInputTime) X(uiTraceUntil) \
-    X(inlineTreeChevrons) X(inlineTreeSpinners) X(inlineGuideHotPath) X(inlineGuideHotDepth) X(inlineGuideHotFirst) X(inlineGuideHotLast) X(inlineGuideSelectedDepth) X(inlineGuideSelectedFirst) X(inlineGuideSelectedLast)
+    X(hoverFromHeight) X(hoverToHeight) X(millerBarRoomFrom) X(millerBarRoomTo) X(millerBarRoomStarted) \
+    X(hoverLabelRow) X(hoverStartedQpc) X(marqueeFading) X(marqueeEndTick) X(verticalScrollbarHot) X(hovered) \
+    X(typeSearch) X(lastTyped) X(keyboardCaretVisible) X(shellDropHotRow) X(marqueePossible) X(marqueeActive) \
+    X(marqueeStart) X(marqueeCurrent) X(marqueeStartDocumentY) X(touchScrollbarFrom) X(touchScrollbarTo) \
+    X(touchScrollbarStarted) X(zoomFromScroll) X(zoomAnchorRow) X(draggingScrollbar) X(total) X(selected) \
+    X(loaded) X(folderPath) X(selectedFlags) X(presentationGroupIntents) \
+
+#define PRESENTATION_MODEL_FIELDS(X) PRESENTATION_STRIP_FIELDS(X) PRESENTATION_LIST_FIELDS(X)
 
 struct PresentationModel : SwipeFeedbackSnapshot {
 #define PRESENTATION_FIELD(name) std::remove_cvref_t<decltype(std::declval<ViewState>().name)> name{};
@@ -18189,9 +18202,21 @@ void FillMillerPane(ViewState& state, ListPane& pane, const ViewState::InlineTre
         // Shell notice re-lists the same rows) moves nothing in view: the
         // running transition, ghosts included, carries on instead of starting
         // over from its rows' in-flight places.
-        const bool unchanged = state.total == oldTotal && wasGrouped == state.grouping.enabled && oldHeaders.empty() &&
+        // Group headings too, captured as they were: a grouped column's
+        // revalidation (returning to the window, a repeated notice) with the
+        // same groups in the same places replays no grouping motion.
+        const auto sameHeaders = [&] {
+            if (oldHeaders.empty()) return true;
+            const auto now = CaptureVisibleGroupHeaders(state);
+            return now.size() == oldHeaders.size() && std::equal(now.begin(), now.end(), oldHeaders.begin(),
+                [](const CapturedGroupHeader& a, const CapturedGroupHeader& b) {
+                    return a.key == b.key && a.title == b.title && a.collapsed == b.collapsed && a.visible == b.visible &&
+                        fabsf(a.oldTop - b.oldTop) < .5f && fabsf(a.oldHeight - b.oldHeight) < .5f;
+                });
+        };
+        const bool unchanged = state.total == oldTotal && wasGrouped == state.grouping.enabled &&
             std::all_of(oldViewport.begin(), oldViewport.end(),
-                [](const CapturedRow& capture) { return capture.newIndex == capture.oldIndex; });
+                [](const CapturedRow& capture) { return capture.newIndex == capture.oldIndex; }) && sameHeaders();
         if (unchanged) {
             if (DiagnosticsEnabled()) Wh_Log(L"[GPU miller] column %zu relist unchanged in view; transition kept", column);
         } else {
@@ -42146,7 +42171,7 @@ void PulsePresentation(const std::shared_ptr<PresentationLane>& lane,bool active
     ReleaseSRWLockShared(&g_frameLock);
 }
 
-void CaptureListModel(ViewState& state,PresentationModel& model);
+void CaptureListModel(ViewState& state,PresentationModel& model,bool strip);
 std::shared_ptr<const PresentationModel> CapturePresentationModel(ViewState& state) {
     StripScope strip(state); // Every column at once: runs unbound, even inside a bound column.
     PipelineScope pipeline(state.background,L"presentation.capture");
@@ -42174,7 +42199,7 @@ std::shared_ptr<const PresentationModel> CapturePresentationModel(ViewState& sta
     model->renameEditor=state.rename.zoomHidden ? nullptr : state.rename.editor; model->renameIndex=state.rename.index; model->renameColumn=state.rename.column;
     model->observerId=state.presentObserverId; model->observerQpc=state.presentObserverQpc;
     model->observerCommitQpc=state.observerCommitQpc;
-    CaptureListModel(state,*model);
+    CaptureListModel(state,*model,true);
     if(state.touch.down && state.touch.checkbox!=-1) model->checkboxPress=state.touch.checkbox;
     // Miller columns: each column's list, captured with it bound. The frame
     // facts are the view's; the rename field belongs to the first list.
@@ -42191,7 +42216,7 @@ std::shared_ptr<const PresentationModel> CapturePresentationModel(ViewState& sta
         pane->frameSizing=model->frameSizing; pane->scrollbarGeometryPending=model->scrollbarGeometryPending;
         pane->observerId=model->observerId; pane->observerQpc=model->observerQpc; pane->observerCommitQpc=model->observerCommitQpc;
         pane->clipboard=model->clipboard;
-        CaptureListModel(state,*pane);
+        CaptureListModel(state,*pane,false); // The strip is the model's, captured once.
         if(DiagnosticsEnabled())
             Wh_Log(L"[GPU miller] icons capture column=%zu rows=%zu images=%zu",column,
                 pane->items ? pane->items->rows.size() : size_t(0),pane->images.size());
@@ -42201,9 +42226,12 @@ std::shared_ptr<const PresentationModel> CapturePresentationModel(ViewState& sta
 }
 // One list's part of a presentation model: its fields, rows, sections and
 // the images its rows show. The view's list, or a bound Miller column's.
-void CaptureListModel(ViewState& state,PresentationModel& model) {
+// `strip`: the model itself, which also carries the tab's strip-wide fields;
+// a Miller column's part carries its list's fields only.
+void CaptureListModel(ViewState& state,PresentationModel& model,bool strip) {
 #define CAPTURE_PRESENTATION(name) model.name=state.name;
-    PRESENTATION_MODEL_FIELDS(CAPTURE_PRESENTATION)
+    if(strip) { PRESENTATION_STRIP_FIELDS(CAPTURE_PRESENTATION) }
+    PRESENTATION_LIST_FIELDS(CAPTURE_PRESENTATION)
 #undef CAPTURE_PRESENTATION
     model.documentHeight=DocumentHeight(state); model.clipboard=state.clipboardPaths;
     model.grouping=state.displayedGrouping;
@@ -42382,8 +42410,12 @@ void SynchronizePresentationGeneration(ViewState& state) {
 
 bool ApplyPresentationModel(ViewState& state,const PresentationModel& model,const std::shared_ptr<PresentationLane>& lane) {
     ApplySwipeFeedback(state,model);
-    if (state.contrastPalette != model.contrastPalette || state.themeSnapshot != model.themeSnapshot || state.themeMode != model.themeMode ||
-        state.themeHighContrast != model.themeHighContrast) {
+    // The model itself carries the strip-wide fields; a Miller column's part
+    // (applied with its pane bound) carries its list's only, and everything
+    // strip-wide below is the view's, already applied with the model.
+    const bool strip=!state.boundPane;
+    if (strip && (state.contrastPalette != model.contrastPalette || state.themeSnapshot != model.themeSnapshot ||
+        state.themeMode != model.themeMode || state.themeHighContrast != model.themeHighContrast)) {
         state.clipboardStaticBuffers = 0; state.clipboardWiggleOnly = false;
     }
     auto oldDirectory=state.presentationEntries;
@@ -42403,7 +42435,8 @@ bool ApplyPresentationModel(ViewState& state,const PresentationModel& model,cons
     const bool oldColumnsActive=state.columnTransitionActive,oldColumnMode=state.columnModeTransition;
     const bool oldColumnPending=state.columnPresentationPending;
     const float oldHeader=state.headerPx;
-    auto oldColumns=std::move(state.columns); auto oldDisappearingColumns=std::move(state.disappearingColumns);
+    decltype(state.columns) oldColumns; decltype(state.disappearingColumns) oldDisappearingColumns;
+    if(strip) { oldColumns=std::move(state.columns); oldDisappearingColumns=std::move(state.disappearingColumns); }
     const float oldFont=state.fontPx,oldRow=state.rowPx; const bool oldRtl=state.rtlLayout,oldGrid=state.gridView;
     const int oldItemsPerRow=state.itemsPerRow;
     const float oldGroupHeight=GroupHeadingHeight(state);
@@ -42414,12 +42447,13 @@ bool ApplyPresentationModel(ViewState& state,const PresentationModel& model,cons
     // The lane's own lists before the model's strip replaces them: closing
     // columns keep the lane's list (below), never the owner's.
     std::vector<std::shared_ptr<ListPane>> laneClosing;
-    if(!state.boundPane) {
+    if(strip) {
         for(const auto& pane:state.millerPanes) if(pane) laneClosing.push_back(pane);
         for(const auto& gone:state.miller.leaving) if(gone.pane) laneClosing.push_back(gone.pane);
     }
 #define APPLY_PRESENTATION(name) state.name=model.name;
-    PRESENTATION_MODEL_FIELDS(APPLY_PRESENTATION)
+    if(strip) { PRESENTATION_STRIP_FIELDS(APPLY_PRESENTATION) }
+    PRESENTATION_LIST_FIELDS(APPLY_PRESENTATION)
 #undef APPLY_PRESENTATION
     AssessHeaderCheckboxSelection(state);
     state.presentationOnly=true; state.presentationSequence=model.sequence;
@@ -42447,7 +42481,7 @@ bool ApplyPresentationModel(ViewState& state,const PresentationModel& model,cons
         state.groupHeaderMotion=std::move(oldHeadings); state.disappearingHeaders=std::move(oldDisappearing);
         state.rowTransitionStartedQpc=oldRowOrigin; state.rowTransitionPresentedProgress=oldProgress;
     }
-    if(sameColumns && model.columnTransitionActive) {
+    if(strip && sameColumns && model.columnTransitionActive) {
         state.columnTransitionStartedQpc=oldColumnClock;
         state.columnTransitionActive=oldColumnsActive; state.columnModeTransition=oldColumnMode;
         state.columnPresentationPending=oldColumnPending; state.headerPx=oldHeader;
@@ -42597,7 +42631,7 @@ bool ApplyPresentationModel(ViewState& state,const PresentationModel& model,cons
             gone.pane=own!=laneClosing.end() ? *own : nullptr;
         }
     }
-    if(state.graphicsReady && !ResizeTarget(state,UINT(std::max<LONG>(1,model.client.right)),
+    if(strip && state.graphicsReady && !ResizeTarget(state,UINT(std::max<LONG>(1,model.client.right)),
         UINT(std::max<LONG>(1,model.client.bottom)))) return true;
     if(oldDirectory && oldDirectory!=model.directory) {
         {ExclusiveSrwLock lock(state.background->directoryLock); state.background->retiredEntries.emplace_back(std::move(oldDirectory));}

@@ -228,6 +228,8 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("miller-rename-open-column", PARALLEL, TestMillerRenameOpenColumn(fixture)),
     REGRESSION("miller-hit-during-entrance", PARALLEL, TestMillerHitDuringEntrance(fixture)),
     REGRESSION("miller-grouped-column-model", PARALLEL, TestMillerGroupedColumnModel(fixture)),
+    REGRESSION("miller-grouped-relist-keeps-motion", PARALLEL, TestMillerGroupedRelistKeepsMotion(fixture)),
+    REGRESSION("miller-column-parts-list-only", PARALLEL, TestMillerColumnPartsListOnly(fixture)),
     REGRESSION("miller-sort-array-lifetime", PARALLEL, TestMillerSortArrayLifetime(fixture)),
     REGRESSION("miller-column-prepared-listing", PARALLEL, TestMillerColumnPreparedListing(fixture)),
     REGRESSION("miller-root-refresh-while-bound", PARALLEL, TestMillerRootRefreshWhileBound(fixture)),

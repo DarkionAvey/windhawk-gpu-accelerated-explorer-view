@@ -264,6 +264,72 @@ static void TestMillerGroupedColumnModel(const std::wstring& fixture) {
     std::cout<<"PASS: a grouped Miller column's presentation model keeps its grouping across a refill\n";
 }
 
+// A grouped column listed again with the same rows and groups (returning to
+// the window revalidates it) replays no grouping motion; a real change does.
+static void TestMillerGroupedRelistKeepsMotion(const std::wstring& fixture) {
+    MillerParity::Pair pair(fixture,L"miller-grouped-relist");
+    auto& s=pair.nested.state;
+    for(auto& column:s.miller.columns) column.motionStarted={};
+    ShellGroupSpec grouping; grouping.enabled=true; grouping.key=PKEY_ItemTypeText; grouping.ascending=TRUE;
+    ApplyMillerArrangement(s,nullptr,pair.Scope(),{SORTCOLUMN{PKEY_ItemNameDisplay,SORT_ASCENDING}},grouping);
+    pair.nested.Settle("the column's grouping did not complete");
+    { ColumnBinding bound(s,1,true); StopRowTransition(s);
+      Check(s.displayedGrouping.enabled && !s.sections.empty(),"PRECONDITION: the column is not grouped"); }
+    // The same folder listed again through the column's own request.
+    {
+        auto* node=FindInlineTreeScope(s,pair.Scope());
+        Check(node!=nullptr,"PRECONDITION: the column has no node");
+        RequestInlineTreeNode(s,*node);
+    }
+    pair.nested.Settle("the column did not list again");
+    { ColumnBinding bound(s,1,true);
+      Check(!s.rowTransitionActive,"an unchanged grouped listing replayed the grouping motion");
+      StopRowTransition(s); }
+    // A real new item changes the column: it moves.
+    {
+        const unsigned hints=pair.nested.host.shellHints;
+        ComPtr<IShellItem> folder; ComPtr<IFileOperation> operation;
+        Check(SUCCEEDED(SHCreateItemFromParsingName(pair.nested.Path(L"alpha").c_str(),nullptr,IID_PPV_ARGS(&folder))) &&
+            SUCCEEDED(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&operation))) &&
+            SUCCEEDED(operation->SetOperationFlags(FOF_NO_UI)) &&
+            SUCCEEDED(operation->NewItem(folder.Get(),FILE_ATTRIBUTE_NORMAL,L"added.txt",nullptr,nullptr)) &&
+            SUCCEEDED(operation->PerformOperations()),"PRECONDITION: a new item in the column's folder");
+        SHChangeNotify(0,SHCNF_FLUSH,nullptr,nullptr);
+        Check(Eventually([&] {pair.nested.Pump(); return pair.nested.host.shellHints>hints;},30000),"the Shell's report never arrived");
+    }
+    pair.nested.Settle("the column did not list the new item");
+    { ColumnBinding bound(s,1,true);
+      Check(s.rowTransitionActive,"a grouped column's real change did not move"); }
+    std::cout<<"PASS: a grouped Miller column's unchanged revalidation keeps still; a real change moves\n";
+}
+
+// A Miller column's part of the presentation model carries its own list
+// fields only; the strip-wide fields are the model's, captured once.
+static void TestMillerColumnPartsListOnly(const std::wstring& fixture) {
+    MillerParity::Pair pair(fixture,L"miller-parts-list-only");
+    auto& s=pair.nested.state;
+    pair.nested.Settle("the strip did not settle");
+    const auto model=CapturePresentationModel(s);
+    Check(model->active && model->miller.columns.size()>1,"PRECONDITION: the model has no Miller strip");
+    Check(!model->panes.empty(),"PRECONDITION: no column parts were captured");
+    for(size_t i=0;i<model->panes.size();++i) {
+        const auto& part=*model->panes[i];
+        Check(part.miller.columns.empty(),"a column's part carries the strip's columns");
+        Check(part.columns.empty(),"a column's part carries the header columns");
+    }
+    // Each part still carries its own list: its rows match its bound column.
+    size_t part=0;
+    for(size_t column=0;column<s.millerPanes.size() && part<model->panes.size();++column) {
+        if(!MillerPane(s,column)) continue;
+        ColumnBinding bound(s,column);
+        if(!bound.Active()) continue;
+        const auto& p=*model->panes[part++];
+        Check(p.total==s.total,"a column's part lost its own row count");
+    }
+    Check(part==model->panes.size(),"PRECONDITION: parts and bound columns differ in number");
+    std::cout<<"PASS: Miller column parts carry their own list fields only\n";
+}
+
 // The column menu's sort array can outlive the hook that returned it
 // (Explorer holds it): unload waits for it like any other callback object.
 static void TestMillerSortArrayLifetime(const std::wstring&) {

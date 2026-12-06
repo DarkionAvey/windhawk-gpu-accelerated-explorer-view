@@ -1,5 +1,10 @@
  # Changelog
 
+## 1.1.32
+- **IMPROVED** Drawing many columns does less work per frame: the column layout, theme and view settings are sent once per frame instead of once for every column.
+
+- **FIXED** Returning to an Explorer window (for example with Alt+Tab) replayed the grouping animation in grouped columns.
+
 ## 1.1.31
 - **IMPROVED** Columns of large folders fill in with less delay to typing and clicking: the column's rows and lookup index are prepared in the background, and re-sorting a column no longer copies its rows on Explorer's window thread.
 
