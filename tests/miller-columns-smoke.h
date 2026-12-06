@@ -73,6 +73,101 @@ static void TestMillerStripScrollPlacesColumns(const std::wstring& fixture) {
     std::cout<<"PASS: scrolled Miller columns are bound, painted and hit where the strip's scroll puts them (LTR and RTL)\n";
 }
 
+// Icons are requested for the columns inside the strip's view, all of them,
+// and for no column outside it; scrolling the strip requests the columns it
+// brings into view on the next ordinary frame. The expectation is the
+// columns' own extents against the window's client width (a column was once
+// judged against the first column's width, so no later column got icons).
+static void TestMillerIconDemandFollowsStrip(const std::wstring& fixture) {
+    using namespace InlineDirs;
+    StyleFixture::Session style;
+    OptionScope option(true);
+    struct MillerOption {
+        bool previous=g_millerColumns.exchange(true);
+        ~MillerOption() { g_millerColumns=previous; }
+    } miller;
+    constexpr size_t depth=6;
+    const auto root=JoinPath(fixture,L"miller-icon-demand");
+    MakeFolder(root);
+    std::wstring at=root;
+    for(size_t d=1;d<=depth;++d) {
+        at=JoinPath(at,L"d"+std::to_wstring(d));
+        MakeFolder(at); MakeFile(JoinPath(at,L"f.txt"));
+    }
+    for(bool rtl:{false,true}) {
+        Regression::Scope scope(rtl ? "demand rtl" : "demand ltr");
+        Tab tab(root,96,rtl);
+        auto& s=tab.state;
+        ApplyViewLayout(s,{FVM_LIST,16},false,true);
+        FinishColumnTransition(s); StopRowTransition(s);
+        Check(MillerLayout(s),"PRECONDITION: List did not present Miller columns");
+        for(size_t c=0;c<depth;++c) {
+            int row=-1;
+            {
+                ColumnBinding bound(s,c,true);
+                row=tab.Row(L"d"+std::to_wstring(c+1));
+            }
+            Check(row>=0,"PRECONDITION: the next fixture folder is not listed in its column");
+            OpenMillerFolder(s,c,row);
+            tab.Settle();
+        }
+        Check(s.miller.columns.size()==depth+1,"PRECONDITION: the path did not open a column per folder");
+        // Every entrance has ended: a known instant past their motions.
+        AnimationClockFixture::Freeze clock;
+        LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency);
+        AnimationClockFixture::instant.QuadPart+=frequency.QuadPart*10;
+        FitMillerColumns(s);
+        RECT client{}; GetClientRect(s.hwnd,&client);
+        const float view=float(client.right-client.left);
+        const float limit=s.miller.stripWidth-view;
+        Check(limit>1.f,"PRECONDITION: the fixture's columns do not overflow the view");
+        const auto inView=[&](size_t c) {
+            const auto& column=s.miller.columns[c];
+            return column.x+column.width-s.horizontalScroll>0.f && column.x-s.horizontalScroll<view;
+        };
+        // A column was served by a demand round: its list took the round's
+        // first visible row (RequestVisibleIcons' own record of it).
+        const auto served=[&](size_t c) { ColumnBinding bound(s,c,true); return bound.Active() && s.lastIconFirst>=0; };
+        const auto unserve=[&] {
+            for(size_t c=0;c<s.miller.columns.size();++c) { ColumnBinding bound(s,c,true); s.lastIconFirst=-1; }
+        };
+        // The strip at its start: a demand round serves exactly the columns in view.
+        SetHorizontalScroll(s,0.f);
+        unserve();
+        RequestVisibleIcons(s);
+        size_t shown=0;
+        for(size_t c=0;c<s.miller.columns.size();++c) {
+            Regression::Scope column(("column="+std::to_string(c)).c_str());
+            if(inView(c)) ++shown;
+            Check(served(c)==inView(c),inView(c) ? "a column in the strip's view requested no icons" :
+                "a column outside the strip's view requested icons");
+        }
+        Check(shown>2,"PRECONDITION: fewer than three columns fit the view (no later column is judged)");
+        Check(shown<s.miller.columns.size(),"PRECONDITION: no column is outside the view");
+        // Nothing moved since, and the columns past the view were never
+        // served: a further frame starts no demand round.
+        {
+            const auto rounds=s.iconViewportGeneration;
+            s.viewportDemandPending=false;
+            AdvanceAnimationFrame(s,true);
+            Check(s.iconViewportGeneration==rounds,
+                "an idle frame requested icons again (a column outside the view counts as moved)");
+        }
+        // The strip scrolled to its end: the next ordinary frame, with no other
+        // demand pending and no list scrolled vertically, requests the columns
+        // that came into view.
+        SetHorizontalScroll(s,limit);
+        Check(Near(s.horizontalScroll,limit),"PRECONDITION: the strip did not take the scroll");
+        s.viewportDemandPending=false;
+        AdvanceAnimationFrame(s,true);
+        for(size_t c=0;c<s.miller.columns.size();++c) {
+            Regression::Scope column(("column="+std::to_string(c)).c_str());
+            if(inView(c)) Check(served(c),"a column scrolled into view requested no icons on the next frame");
+        }
+    }
+    std::cout<<"PASS: Miller columns request icons exactly while in the strip's view, and on scrolling into it (LTR and RTL)\n";
+}
+
 // Real window resizes (USER delivers WM_SIZE to the overlay's own procedure)
 // and zoom refit the strip as auto fit refits Details: the last column fills
 // the client area the window reports, every earlier column keeps one width,

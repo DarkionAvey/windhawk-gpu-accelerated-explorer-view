@@ -1,5 +1,8 @@
  # Changelog
 
+## 1.1.33
+- **IMPROVED** Icons in the columns you can see load first: columns scrolled out of view no longer request icons until they scroll or slide back into view.
+
 ## 1.1.32
 - **IMPROVED** Drawing many columns does less work per frame: the column layout, theme and view settings are sent once per frame instead of once for every column.
 

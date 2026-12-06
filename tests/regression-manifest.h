@@ -198,6 +198,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("inline-dirs-leading-gap-144", PARALLEL, TestInlineDirsLeadingGap(fixture, 144)),
     REGRESSION("inline-dirs-keyboard", PARALLEL, TestInlineDirsKeyboard(fixture)),
     REGRESSION("miller-strip-scroll", PARALLEL, TestMillerStripScrollPlacesColumns(fixture)),
+    REGRESSION("miller-icon-demand-strip", PARALLEL, TestMillerIconDemandFollowsStrip(fixture)),
     REGRESSION("miller-columns-reflow", PARALLEL, TestMillerColumnsReflow(fixture)),
     REGRESSION("miller-menu-request", PARALLEL, TestMillerColumnMenuRequest(fixture)),
     REGRESSION("miller-menu-selection-objects", PARALLEL, TestMillerColumnSelectionObjects(fixture)),

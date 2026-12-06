@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.32
+// @version         1.1.33
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -4994,6 +4994,8 @@ struct ViewState : FolderModel {
     // Lists of Miller columns 1..n, owner-only (lanes hold their own). Column
     // 0 is this state's own list. boundPane: the pane swapped in (ColumnBinding).
     std::vector<std::shared_ptr<ListPane>> millerPanes;
+    // The columns the last icon demand round served (MillerIconSpan).
+    std::pair<int, int> millerIconSpan{-1, -1};
     // The icon wants of a demand round over every column (RequestVisibleIcons).
     std::unordered_map<std::wstring, unsigned>* iconDemandRound = nullptr;
     ListPane* boundPane = nullptr;
@@ -25116,6 +25118,40 @@ bool PruneUnwantedIcons(ViewState& state, const std::unordered_map<std::wstring,
     }
     return true;
 }
+// Whether a Miller column shows, or is about to show, inside the strip's
+// viewport: where it draws now and where it comes to rest (an entering
+// column's slide), against the strip's scroll now and its target (a reveal
+// scrolling the strip toward it). Unbound state (StripScope or a frame).
+bool MillerColumnWanted(ViewState& state, size_t column, float viewport) {
+    if (column >= state.miller.columns.size()) return false;
+    const auto& c = state.miller.columns[column];
+    float left = 0.f, opacity = 1.f, end = 0.f;
+    MillerColumnPlace(state, c, left, opacity, end);
+    const auto within = [&](float from, float to) {
+        for (const float scroll : {state.horizontalScroll, state.horizontalTarget})
+            if (to - scroll > 0.f && from - scroll < viewport) return true;
+        return false;
+    };
+    return within(left, end) || within(c.x, c.x + c.width);
+}
+// The run of Miller columns that request images (they are contiguous); a
+// change of it (strip scroll, a column sliding in or out, a resize) is new
+// icon demand, as a vertical scroll is for one list.
+// The strip's own visible width: the view's whole client area. (A list's
+// viewport width is one column's in Miller layout.)
+float MillerStripViewportWidth(const ViewState& state) {
+    RECT full{}; FullClientRect(state, &full);
+    return float(std::max(0L, full.right - full.left));
+}
+std::pair<int, int> MillerIconSpan(ViewState& state) {
+    if (!MillerLayout(state) || state.millerPanes.empty()) return {-1, -1};
+    StripScope strip(state);
+    const float viewport = MillerStripViewportWidth(state);
+    int first = -1, last = -1;
+    for (size_t column = 0; column < state.millerPanes.size(); ++column)
+        if (MillerColumnWanted(state, column, viewport)) { if (first < 0) first = int(column); last = int(column); }
+    return {first, last};
+}
 // Audit counter: icons a later Miller column needs visibly but an earlier
 // (possibly offscreen) column already asked for at overscan priority.
 thread_local unsigned t_iconPriorityKeptLower = 0;
@@ -25128,17 +25164,21 @@ void RequestVisibleIcons(ViewState& state) {
         std::unordered_map<std::wstring, unsigned> wanted;
         state.iconDemandRound = &wanted;
         ++state.iconViewportGeneration;
-        const float viewport = ListViewportWidth(state);
-        const float scroll = state.listClient ? state.millerStripScroll : state.horizontalScroll;
+        const float viewport = MillerStripViewportWidth(state);
+        state.millerIconSpan = {-1, -1};
         for (size_t column = 0; column < state.millerPanes.size(); ++column) {
-            // Audit: is this column outside the strip's viewport while it asks
-            // for icons, and did it keep lower priorities others needed?
-            float left = 0.f, opacity = 1.f;
-            MillerColumnPlace(state, column, left, opacity);
-            const float width = column < state.miller.columns.size() ? float(state.miller.columns[column].width) : 0.f;
-            const bool offscreen = left - scroll + width <= 0.f || left - scroll >= viewport;
+            // A column outside the strip's viewport (now and where it is
+            // going) shows no rows: it asks for nothing, so the drawn
+            // columns' images lead the tab's queue. Its icons are asked for
+            // once it scrolls or slides into view (MillerIconSpan).
+            const bool offscreen = !MillerColumnWanted(state, column, viewport);
+            if (!offscreen) {
+                if (state.millerIconSpan.first < 0) state.millerIconSpan.first = int(column);
+                state.millerIconSpan.second = int(column);
+            }
             const unsigned keptBefore = t_iconPriorityKeptLower;
             AuditProbe probe(L"icons.demand.column", state.hwnd, column, offscreen);
+            if (offscreen) continue;
             ColumnBinding bound(state, column);
             const size_t before = wanted.size();
             if (bound.Active()) RequestVisibleIcons(state);
@@ -42125,20 +42165,32 @@ void AdvanceAnimationFrame(ViewState& state, bool paced) {
             FrameStageScope phase(state, FrameStage::Demand);
             // One request covers every column (RequestVisibleIcons' round).
             // The view's own list always counts (Details, grid and Miller's
-            // native column 0); each child column adds its own movement.
-            bool moved = newFirst != state.lastIconFirst;
+            // native column 0); each child column adds its own movement. In
+            // Miller layout only the columns the last round served compare
+            // (MillerIconSpan): one outside the view never took a first row,
+            // and would otherwise count as moved on every frame.
+            const auto& span = state.millerIconSpan;
+            const auto servedColumn = [&](size_t column) {
+                return !MillerLayout(state) || (int(column) >= span.first && int(column) <= span.second);
+            };
+            bool moved = servedColumn(0) && newFirst != state.lastIconFirst;
             for (size_t column = 1; column < state.millerPanes.size(); ++column) {
+                if (!servedColumn(column)) continue;
                 ColumnBinding bound(state, column);
                 if (bound.Active())
                     moved |= int(state.scrollNow / std::max(1.f, state.rowPx)) != state.lastIconFirst;
             }
+            // Columns scrolling or sliding into (or out of) the strip's view.
+            if (!moved && MillerLayout(state)) moved = MillerIconSpan(state) != state.millerIconSpan;
             if (state.viewportDemandPending || moved) RequestVisibleIcons(state);
         }
         {
             FrameStageScope phase(state, FrameStage::Upload);
             if (!zoomChanged || state.gridView) UploadVisibleIcons(state);
         }
-    } else if (newFirst != state.lastIconFirst) {
+    } else if ((newFirst != state.lastIconFirst &&
+                (!MillerLayout(state) || state.millerIconSpan.first == 0)) ||
+               (MillerLayout(state) && MillerIconSpan(state) != state.millerIconSpan)) {
         QueueVisibleDataFrame(state);
     }
     AdvanceSwipeFeedback(state);
