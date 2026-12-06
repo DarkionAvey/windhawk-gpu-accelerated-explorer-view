@@ -1,5 +1,12 @@
  # Changelog
 
+## 1.1.31
+- **IMPROVED** Columns of large folders fill in with less delay to typing and clicking: the column's rows and lookup index are prepared in the background, and re-sorting a column no longer copies its rows on Explorer's window thread.
+
+- **FIXED** Deleting a file in a column could play the removal animation twice.
+- **FIXED** Renaming a file in a column could briefly show that column's files in the first column.
+- **FIXED** With columns started from This PC (or Home, Libraries, Network), a column's empty-space menu was missing View, Sort by, Group by, Refresh, Paste and Undo.
+
 ## 1.1.30
 - **IMPROVED** Clicking a folder in a column no longer checks every item in that column first.
 - **IMPROVED** Icons needed on screen in one column are no longer queued behind the same icons requested ahead of time by another column.

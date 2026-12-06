@@ -31,14 +31,23 @@ struct Live {
         MSG message{};
         while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) {
             if(!trees && message.hwnd==state.hwnd && message.message==kMsgInlineTreeReady) continue;
-            const bool owned=message.hwnd==state.hwnd && (message.message==kMsgPreparedSelection ||
+            if(!trees && message.hwnd!=state.hwnd && message.message==kMsgInlineTreeReady && State(message.hwnd)) {
+                // Another view's tree results: delivered, not left to the caller.
+                OverlayProc(message.hwnd,message.message,message.wParam,message.lParam);
+                continue;
+            }
+            // Any view of this thread: a test with two views pumps both, and
+            // a continuation taken off the queue here is the only delivery
+            // its view gets (a dropped flush latches its watch forever).
+            const bool view=message.hwnd==state.hwnd || (message.hwnd && State(message.hwnd));
+            const bool owned=view && (message.message==kMsgPreparedSelection ||
                 message.message==kMsgFlushDirectoryChanges || message.message==kMsgNativeCatalog ||
                 message.message==kMsgInlineTreeReady || message.message==kMsgAdoptNativeSelectAll ||
                 message.message==kMsgInlineTreeReopen || message.message==kMsgInlineSelectionNotice ||
                 message.message==kMsgReleaseShellNotify || message.message==kMsgDirectoryReady ||
                 message.message==kMsgInlineSelectionRename || message.message==kMsgPaletteReady ||
                 (message.message==WM_TIMER && message.wParam==kInlineTreeBusyTimerId));
-            if(owned) OverlayProc(state.hwnd,message.message,message.wParam,message.lParam);
+            if(owned) OverlayProc(message.hwnd,message.message,message.wParam,message.lParam);
             else { TranslateMessage(&message); DispatchMessageW(&message); }
         }
     }
@@ -61,7 +70,7 @@ struct Live {
                 results=state.background->treeResults.size();
             }
             std::cout<<"SETTLE loaded="<<state.loaded<<" directoryPending="<<state.directoryPending
-                <<" watchedChange="<<state.watchedChangePending<<" watch="<<state.watchReceivedToken<<"/"<<state.watchToken
+                <<" watchedChange="<<state.watchedChangePending<<" flushQueued="<<state.directoryFlushQueued<<" watch="<<state.watchReceivedToken<<"/"<<state.watchToken
                 <<" treeJobs="<<jobs<<" sortJobs="<<sorts<<" results="<<results
                 <<" revealPending="<<state.inlineTreeSortRevealPending<<std::endl;
             for(const auto& node:state.inlineTree)

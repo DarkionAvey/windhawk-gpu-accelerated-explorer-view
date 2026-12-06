@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.30
+// @version         1.1.31
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -3218,6 +3218,9 @@ struct InlineTreeJob {
     bool listed = false;
     bool refine = false; // Its rows already show; this only refines their order.
     std::vector<Entry> entries;
+    // A re-sort's rows, shared with the node (its presented snapshot): the
+    // lane copies them into `entries`, not the owner.
+    std::shared_ptr<const std::vector<Entry>> source;
     DWORD error = ERROR_SUCCESS;
     // Listed through the Shell: the folder's identity (parsed from the path on
     // the lane when the row had none, e.g. an archive from a Win32 listing).
@@ -3248,6 +3251,12 @@ struct InlineTreeResult {
     // each with its own requests.
     std::wstring scope;
     std::vector<Entry> entries;
+    // A Miller column's listing (InlineTreeJob::arranged), prepared on the
+    // lane as the column presents it: its immutable rows (the presentation
+    // snapshot) and their sorted path index. The column's refill then copies
+    // nothing but its own mutable rows on the owner.
+    std::shared_ptr<const std::vector<Entry>> presented;
+    std::shared_ptr<const EntryPathIndex> pathIndex;
     DWORD error = ERROR_SUCCESS;
     bool provisional = false; // Shown before its provider order; a final result follows.
     std::optional<SortSpec> ownSort; // The order an ownSort job resolved (InlineTreeJob::ownSort).
@@ -4897,6 +4906,11 @@ struct ViewState : FolderModel {
         std::wstring path; // Expanded folder (filesystem path), at any depth.
         unsigned short depth = 1; // Depth of its children.
         std::vector<Entry> children; // Sorted listing; empty until loaded.
+        // `children` as a column presents them, and their path index, both
+        // built on the lane (InlineTreeResult::presented). Reset whenever the
+        // owner edits `children` (a delete, a rename): a refill then builds them.
+        std::shared_ptr<const std::vector<Entry>> presented;
+        std::shared_ptr<const EntryPathIndex> childPathIndex;
         bool loaded = false;
         unsigned long long request = 0;
         unsigned long long received = 0; // Request whose listing arrived; below request while one is in flight.
@@ -13963,7 +13977,27 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
         }
         if(treeJob) {
             InlineTreeResult result;
+            // A re-sort's rows arrive shared with the node; copied here, off the owner.
+            if (treeJob->source) {
+                if (treeJob->entries.empty()) treeJob->entries = *treeJob->source;
+                treeJob->source.reset();
+            }
             if (EnumerateInlineTreeFolder(work, lane, *treeJob, result)) {
+                // A column's rows as it presents them (the owner's refill
+                // only resets treeExpanded and keeps the depth, >= 1), with
+                // their sorted path index: neither is built on the owner.
+                if (treeJob->arranged && !treeJob->cancelled->load(std::memory_order_acquire)) {
+                    auto rows = std::make_shared<std::vector<Entry>>(result.entries);
+                    const auto depth = static_cast<unsigned short>(std::max<unsigned short>(treeJob->depth, 1));
+                    for (auto& row : *rows) { row.treeDepth = depth; row.treeExpanded = false; }
+                    auto index = std::make_shared<EntryPathIndex>();
+                    index->reserve(rows->size());
+                    for (size_t i = 0; i < rows->size(); ++i)
+                        index->emplace_back(SelectionPathHash((*rows)[i].path), int(i));
+                    std::sort(index->begin(), index->end());
+                    result.presented = std::move(rows);
+                    result.pathIndex = std::move(index);
+                }
                 bool notify = false;
                 {
                     ExclusiveSrwLock lock(work.directoryLock);
@@ -15462,6 +15496,10 @@ unsigned long long DateGroupingStamp(const ViewState& state) {
 
 void QueueDirectoryRefresh(ViewState& state, bool replacePending = false,
                            bool preserveViewport = false, bool verifyNamespace = false) {
+    // The open folder's own list (column 0): a Shell change can arrive while a
+    // Miller column is bound, whose rows must not become this request's
+    // viewport, sort or order baseline.
+    StripScope strip(state);
     PipelineScope pipeline(state.background,L"directory.request",replacePending,verifyNamespace);
     if (g_pipelineTracing.load(std::memory_order_relaxed)) {
         PipelineRecord e{.operation=L"directory.context",.a=state.directoryToken,.b=state.token,
@@ -17042,7 +17080,7 @@ void CancelInlineTreeNode(ViewState::InlineTreeNode& node) {
 // Memory for folders the folder cache has since evicted is dropped here.
 void HarvestInlineTreeRows(ViewState& state, bool consume = false);
 void ForgetInlineTreeMemory(ViewState& state, std::vector<ViewState::InlineTreeNode>& nodes) {
-    for (auto& node : nodes) RetireCachedEntries(state, node.children);
+    for (auto& node : nodes) { RetireCachedEntries(state, node.children); RetireCachedEntries(state, node.presented); }
     nodes.clear();
 }
 void RememberInlineTreeExpansion(ViewState& state) {
@@ -17081,6 +17119,8 @@ void RememberInlineTreeExpansion(ViewState& state) {
         kept.shell = node.shell;
         kept.scope = node.scope;
         kept.children = std::move(node.children);
+        // Harvested details changed the rows: the snapshot is not kept.
+        RetireCachedEntries(state, node.presented);
         saved.push_back(std::move(kept));
     }
 }
@@ -17124,6 +17164,7 @@ void ClearInlineTreeNodes(ViewState& state) {
     for (auto& node : state.inlineTree) {
         CancelInlineTreeNode(node);
         RetireCachedEntries(state, node.children);
+        RetireCachedEntries(state, node.presented);
     }
     state.inlineTree.clear();
     state.inlineTreeFolder.clear();
@@ -17241,7 +17282,10 @@ void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node, bo
     job.watch = !node.registration && (node.shell || !IsTargetPath(state.folderPath) ||
         state.namespaceIdentities);
     if (sortOnly) {
-        job.entries = node.children;
+        // The lane copies the rows from the node's shared snapshot; only a
+        // node whose rows the owner edited since is copied here.
+        if (node.presented && node.presented->size() == node.children.size()) job.source = node.presented;
+        else job.entries = node.children;
         job.listed = job.refine = true;
     }
     {
@@ -17362,6 +17406,8 @@ void HarvestInlineTreeRows(ViewState& state, bool consume) {
         if (consume) listed = std::move(row);
         else listed = row;
     }
+    // Rows that took presented details differ from the lane's snapshot.
+    for (auto& [node, cursor] : cursors) { RetireCachedEntries(state, node->presented); node->childPathIndex.reset(); }
     for (auto& node : state.inlineTree) node.listingFresh = false;
 }
 // Children are never grouped themselves: in a grouped folder they take their
@@ -17860,6 +17906,7 @@ void CloseInlineTreeScope(ViewState& state, const std::wstring& scope) {
         if (!inside(state.inlineTree[i].scope)) continue;
         CancelInlineTreeNode(state.inlineTree[i]);
         RetireCachedEntries(state, state.inlineTree[i].children);
+        RetireCachedEntries(state, state.inlineTree[i].presented);
         state.inlineTree.erase(state.inlineTree.begin() + ptrdiff_t(i));
     }
     std::erase_if(state.miller.owned, inside);
@@ -18053,6 +18100,7 @@ void FillMillerPane(ViewState& state, ListPane& pane, const ViewState::InlineTre
     std::vector<CapturedGroupHeader> oldHeaders;
     const float oldRowPx = state.rowPx;
     const bool wasGrouped = state.grouping.enabled;
+    const int oldTotal = state.total;
     if (relist) {
         const float progress = CurrentRowProgress(state);
         if (state.grouping.enabled || node.grouping.enabled) oldHeaders = CaptureVisibleGroupHeaders(state);
@@ -18081,13 +18129,18 @@ void FillMillerPane(ViewState& state, ListPane& pane, const ViewState::InlineTre
         if (state.selectedFlags[i]) selected.insert(state.entries[i].path);
     if (state.selected >= 0 && size_t(state.selected) < state.entries.size()) caret = state.entries[size_t(state.selected)].path;
     if (state.anchor >= 0 && size_t(state.anchor) < state.entries.size()) anchor = state.entries[size_t(state.anchor)].path;
-    std::vector<Entry> rows = node.children;
-    for (auto& row : rows) {
-        // Never 0 (the native list's own rows), also for the first column's
-        // rows while Explorer shows a later column.
-        row.treeDepth = static_cast<unsigned short>(std::clamp<size_t>(column, 1, 0xFFFF));
-        row.treeExpanded = false;
-    }
+    // Never 0 (the native list's own rows), also for the first column's
+    // rows while Explorer shows a later column.
+    const auto depth = static_cast<unsigned short>(std::clamp<size_t>(column, 1, 0xFFFF));
+    // The lane's snapshot is these rows as this column presents them when it
+    // is current (not edited since) and laid out for this column's depth:
+    // the column's mutable rows are then its one copy, and the snapshot and
+    // path index are shared, not rebuilt here.
+    const bool prepared = node.presented && node.childPathIndex && node.presented->size() == node.children.size() &&
+        node.childPathIndex->size() == node.children.size() && (node.presented->empty() || node.presented->front().treeDepth == depth);
+    std::vector<Entry> rows = prepared ? *node.presented : node.children;
+    if (!prepared)
+        for (auto& row : rows) { row.treeDepth = depth; row.treeExpanded = false; }
     RetireCachedEntries(state, state.entries);
     state.entries.swap(rows);
     state.typeSearchCandidates.Reset();
@@ -18102,14 +18155,17 @@ void FillMillerPane(ViewState& state, ListPane& pane, const ViewState::InlineTre
     // Its folder's own grouping, once the rows carry their groups (a
     // provisional order has none yet).
     state.grouping = node.orderPending ? ShellGroupSpec{} : node.grouping;
-    state.entryPathIndex.clear();
-    state.entryPathIndex.reserve(state.entries.size());
-    for (size_t i = 0; i < state.entries.size(); ++i)
-        state.entryPathIndex.emplace_back(SelectionPathHash(state.entries[i].path), int(i));
-    std::sort(state.entryPathIndex.begin(), state.entryPathIndex.end());
+    if (prepared) state.entryPathIndex = *node.childPathIndex;
+    else {
+        state.entryPathIndex.clear();
+        state.entryPathIndex.reserve(state.entries.size());
+        for (size_t i = 0; i < state.entries.size(); ++i)
+            state.entryPathIndex.emplace_back(SelectionPathHash(state.entries[i].path), int(i));
+        std::sort(state.entryPathIndex.begin(), state.entryPathIndex.end());
+    }
     state.entryPathUpdates.clear();
     // The immutable names model a lane reads (as a listing publishes one).
-    state.presentationEntries = std::make_shared<const std::vector<Entry>>(state.entries);
+    state.presentationEntries = prepared ? node.presented : std::make_shared<const std::vector<Entry>>(state.entries);
     state.presentationModelFolder = state.folderPath;
     state.presentationOrderHash = state.displayedOrderHash;
     state.selectedFlags.resize(size_t(state.total), 0);
@@ -18129,10 +18185,21 @@ void FillMillerPane(ViewState& state, ListPane& pane, const ViewState::InlineTre
         // Identities by path through the column's own index (bounded by the
         // captured viewport); a row that left keeps newIndex -1.
         for (auto& capture : oldViewport) capture.newIndex = MillerListRow(state, capture.entry.path);
+        // A listing that confirms what the column already shows (a repeated
+        // Shell notice re-lists the same rows) moves nothing in view: the
+        // running transition, ghosts included, carries on instead of starting
+        // over from its rows' in-flight places.
+        const bool unchanged = state.total == oldTotal && wasGrouped == state.grouping.enabled && oldHeaders.empty() &&
+            std::all_of(oldViewport.begin(), oldViewport.end(),
+                [](const CapturedRow& capture) { return capture.newIndex == capture.oldIndex; });
+        if (unchanged) {
+            if (DiagnosticsEnabled()) Wh_Log(L"[GPU miller] column %zu relist unchanged in view; transition kept", column);
+        } else {
         if (DiagnosticsEnabled())
             Wh_Log(L"[GPU miller] column %zu relist transition rows=%zu headers=%zu grouped=%d->%d", column,
                 oldViewport.size(), oldHeaders.size(), int(wasGrouped), int(state.grouping.enabled));
         StartGroupingTransition(state, std::move(oldViewport), std::move(oldHeaders), oldRowPx);
+        }
     }
     if (!state.millerRevealPath.empty()) {
         if (const int row = MillerListRow(state, state.millerRevealPath); row >= 0) { CenterRow(state, row); ClampScroll(state); }
@@ -18584,6 +18651,7 @@ void NoteInlineTreeChange(ViewState& state, const std::wstring& path, const std:
             if (!under[i]) continue;
             CancelInlineTreeNode(state.inlineTree[i]);
             RetireCachedEntries(state, state.inlineTree[i].children);
+            RetireCachedEntries(state, state.inlineTree[i].presented);
             state.inlineTree.erase(state.inlineTree.begin() + ptrdiff_t(i));
             removed = true;
         }
@@ -18601,6 +18669,7 @@ void NoteInlineTreeChange(ViewState& state, const std::wstring& path, const std:
             if (end != children.end()) {
                 std::vector<Entry> retired(std::make_move_iterator(end), std::make_move_iterator(children.end()));
                 children.erase(end, children.end());
+                RetireCachedEntries(state, node->presented); node->childPathIndex.reset(); // No longer these rows.
                 RetireCachedEntries(state, retired);
                 removed = true;
             }
@@ -18700,6 +18769,8 @@ void RenameInlineTreeItem(ViewState& state, const std::wstring& oldPath, const s
             // A synthetic key (a namespace item) has no path to resolve: it keeps them.
             if (!node.path.starts_with(L"windhawk:")) { node.identity = {}; node.registration.reset(); }
         }
+        // The lane's snapshot and index name the old paths.
+        if (renamedHere || moved) { RetireCachedEntries(state, node.presented); node.childPathIndex.reset(); }
         // A listing still in flight was taken before the rename reached the
         // disk (requested by an earlier Shell report): it would bring the old
         // name back over this row. List again from now; the older result is
@@ -18747,6 +18818,9 @@ void ReceiveInlineTreeResults(ViewState& state) {
         node->listingFresh = true;
         RetireCachedEntries(state, node->children);
         node->children = std::move(result.entries);
+        RetireCachedEntries(state, node->presented);
+        node->presented = std::move(result.presented);
+        node->childPathIndex = std::move(result.pathIndex);
         node->loaded = true;
         if (node->children.empty() && g_perf.load(std::memory_order_relaxed))
             Wh_Log(L"[GPU tree] listing is empty: %s", node->path.c_str());
@@ -49003,6 +49077,7 @@ void BindTabPresentation(ViewState& state, HWND tabHost) {
 // Directory enumeration and virtual-name providers run on the tab's namespace
 // worker. Native view readiness and row indices do not gate these GPU rows.
 bool RefreshThisPcRows(ViewState& state, bool requestData) {
+    StripScope strip(state); // Column 0's own list, as QueueDirectoryRefresh.
     TabTraceSlowScope trace(L"This PC row projection", state.hwnd);
     state.thisPcRowsDirty = false;
     if (!state.thisPcGpu || SortReadDefersNames(state)) return false;
@@ -51162,11 +51237,27 @@ const POINT* ColumnMenuPoint(const POINT* point) {
 // The view builds its empty-space menu (CDefView::_CBackgrndMenu_CreateInstance)
 // from its own part (View, Sort by, Group by, Refresh, Paste) and its
 // folder's (IShellFolder::CreateViewObject). While a column's menu is built,
-// the folder's part is the column folder's (FolderMenuCreateHook). A view
-// whose folder is not a file-system folder is not reached by that hook: the
-// column then gets its folder's part alone. S_FALSE: not a column's request.
+// the folder's part is the column folder's (FolderMenuCreateHook). The strip
+// can start in a file-system folder or a namespace root (This PC is a
+// CRegFolder over CDrivesFolder, Home, Libraries, Network, Desktop), so each
+// of those folders' factories is hooked; a view whose folder is none of them
+// is not reached and the column then gets its folder's part alone.
+// S_FALSE: not a column's request.
 using FolderCreateViewObject_t = HRESULT (*)(void*, HWND, REFIID, void**);
-FolderCreateViewObject_t g_folderCreateViewObjectOriginal = nullptr;
+constexpr const wchar_t* kColumnHostFolders[]{
+    L"public: virtual long __cdecl CFSFolder::CreateViewObject(struct HWND__ *,struct _GUID const &,void * *)",
+    L"public: virtual long __cdecl CRegFolder::CreateViewObject(struct HWND__ *,struct _GUID const &,void * *)",
+    L"public: virtual long __cdecl CDrivesFolder::CreateViewObject(struct HWND__ *,struct _GUID const &,void * *)",
+    L"public: virtual long __cdecl CHomeFolder::CreateViewObject(struct HWND__ *,struct _GUID const &,void * *)",
+    L"public: virtual long __cdecl CLibraryFolder::CreateViewObject(struct HWND__ *,struct _GUID const &,void * *)",
+    L"public: virtual long __cdecl CNetFolder::CreateViewObject(struct HWND__ *,struct _GUID const &,void * *)",
+    L"public: virtual long __cdecl CDesktopFolder::CreateViewObject(struct HWND__ *,struct _GUID const &,void * *)",
+};
+FolderCreateViewObject_t g_folderCreateViewObjectOriginals[std::size(kColumnHostFolders)]{};
+bool AnyFolderMenuHook() {
+    return std::any_of(std::begin(g_folderCreateViewObjectOriginals), std::end(g_folderCreateViewObjectOriginals),
+        [](FolderCreateViewObject_t original) { return original != nullptr; });
+}
 thread_local bool t_columnFolderPartWanted = false, t_columnFolderPartGiven = false;
 HRESULT ColumnFolderPart(REFIID riid, void** out) {
     auto* state = ColumnMenuOwner();
@@ -51176,8 +51267,11 @@ HRESULT ColumnFolderPart(REFIID riid, void** out) {
         Wh_Log(L"[GPU menu] column background object unavailable (hr=0x%08X): %s", unsigned(hr), t_columnMenu.scope.c_str());
     return hr;
 }
+template <size_t I>
 HRESULT FolderMenuCreateHook(void* self, HWND owner, REFIID riid, void** out) {
     ApiCallbackGuard callback(ApiHook::InlineMenu);
+    // The first folder reached gives the part (a CRegFolder may delegate to
+    // the folder it wraps, which then sees the request already answered).
     if (t_columnFolderPartWanted && out &&
         (IsEqualIID(riid, IID_IContextMenu) || IsEqualIID(riid, IID_IContextMenu2) || IsEqualIID(riid, IID_IContextMenu3)) &&
         ColumnMenuBuilding()) {
@@ -51186,7 +51280,7 @@ HRESULT FolderMenuCreateHook(void* self, HWND owner, REFIID riid, void** out) {
         t_columnFolderPartGiven = SUCCEEDED(hr);
         if (t_columnFolderPartGiven) return hr;
     }
-    return g_folderCreateViewObjectOriginal(self, owner, riid, out);
+    return g_folderCreateViewObjectOriginals[I](self, owner, riid, out);
 }
 HRESULT ColumnMenuBackgroundObject(IShellView* view, REFIID riid, void** out, ViewGetItemObject_t original) {
     if (!ColumnMenuBuilding()) return S_FALSE;
@@ -51196,7 +51290,7 @@ HRESULT ColumnMenuBackgroundObject(IShellView* view, REFIID riid, void** out, Vi
     // The owner is read again after the COM call: re-entrancy may have ended it.
     if (!view || FAILED(view->GetWindow(&viewHwnd)) || !ColumnMenuOwner() ||
         viewHwnd != ColumnMenuOwner()->nativeHwnd) return S_FALSE;
-    if (g_folderCreateViewObjectOriginal) {
+    if (AnyFolderMenuHook()) {
         t_columnFolderPartWanted = true;
         t_columnFolderPartGiven = false;
         const HRESULT hr = original(view, SVGIO_BACKGROUND, riid, out);
@@ -51361,15 +51455,15 @@ void InstallColumnNativeMenu() {
     }
     if (!g_viewSettingsGetSortOriginal) NoteMissingSymbol(shell32, L"CViewSettings::GetSortColumns");
     if (!g_viewSettingsGetGroupByOriginal) NoteMissingSymbol(shell32, L"CViewSettings::GetGroupByProperty");
-    // The file-system folder's menu factory (windows.storage): the column's
-    // folder part inside the view's own menu. Optional: without it a column
-    // gets its folder's menu alone.
+    // The strip roots' menu factories (windows.storage): the column's folder
+    // part inside the view's own menu. Each is optional: a root whose factory
+    // is missing gives its columns their folder's menu alone.
     if (HMODULE storage = GetModuleHandleW(L"windows.storage.dll")) {
-        const SymbolHook folder[]{
-            {L"public: virtual long __cdecl CFSFolder::CreateViewObject(struct HWND__ *,struct _GUID const &,void * *)",
-                &g_folderCreateViewObjectOriginal, FolderMenuCreateHook},
-        };
-        HookSymbolsReported(storage, folder, ARRAYSIZE(folder));
+        const auto folder = []<size_t... I>(std::index_sequence<I...>) {
+            return std::array<SymbolHook, sizeof...(I)>{
+                SymbolHook{kColumnHostFolders[I], &g_folderCreateViewObjectOriginals[I], FolderMenuCreateHook<I>}...};
+        }(std::make_index_sequence<std::size(kColumnHostFolders)>{});
+        HookSymbolsReported(storage, folder.data(), folder.size());
     }
     g_columnNativeMenu.store(g_viewSettingsGetSortOriginal && g_viewSettingsGetGroupByOriginal &&
         g_defViewApplyArrangeByOriginal && g_defViewSetGroupByOriginal && g_defViewInvokeMenuOriginal,
