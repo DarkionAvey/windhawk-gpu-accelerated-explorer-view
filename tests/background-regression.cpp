@@ -2188,6 +2188,7 @@ static void TestPreviewInput() {
 #include "miller-switch-smoke.h"
 #include "miller-sequence-smoke.h"
 #include "miller-audit-smoke.h"
+#include "miller-arrangement-save-smoke.h"
 #include "miller-refresh-smoke.h"
 #include "release-audit-smoke.h"
 #include "special-location-smoke.h"

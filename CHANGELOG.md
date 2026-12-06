@@ -1,5 +1,11 @@
  # Changelog
 
+## 1.1.34
+- **IMPROVED** Choosing Sort by or Group by in a column's menu closes the menu right away: the choice is saved to the folder in the background, in the order you made it, instead of while the menu waits. Slow or network folders no longer hold the menu open.
+
+- **FIXED** A sort chosen in a column was saved in a form Explorer could not read, and a folder grouped from a column opened flat as a column later (Explorer itself showed the grouping). Columns now open with the folder's saved grouping even when its saved sort is unreadable.
+- **FIXED** After a column re-sorted or regrouped, the hover highlight in that column stopped animating, and the window kept redrawing while idle.
+
 ## 1.1.33
 - **IMPROVED** Icons in the columns you can see load first: columns scrolled out of view no longer request icons until they scroll or slide back into view.
 
