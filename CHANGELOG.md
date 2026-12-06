@@ -1,5 +1,23 @@
  # Changelog
 
+## 1.1.30
+- **IMPROVED** Clicking a folder in a column no longer checks every item in that column first.
+- **IMPROVED** Icons needed on screen in one column are no longer queued behind the same icons requested ahead of time by another column.
+
+- **FIXED** Icons and details could stop loading while smooth-scrolling in Details and icon views.
+- **FIXED** Closing a column while a menu or drag was open could crash Explorer, and the column's slide-out could flicker.
+- **FIXED** After renaming a folder that is open as a column, Paste, drops and its menu could still act on the old name, and selections inside it were lost.
+- **FIXED** In a column with a saved grouping, the grouping or the sort shown in its menu could be wrong until it was listed again.
+- **FIXED** Changing where folders are placed now reorders columns that are already open.
+- **FIXED** Files created or removed while a library location or zip folder was being listed could be missed.
+- **FIXED** A column whose exit animation was still running could slide out over the next folder after navigating.
+- **FIXED** In folders where `Report` and `report` are different folders, choosing one could open or select the other.
+- **FIXED** Sorting a mix of regular files and items from virtual locations by a second column could give an inconsistent order.
+- **FIXED** A failed save of a column's sort or grouping could leave that folder grouped by a mix of two choices.
+- **FIXED** A column's right-click menu that Explorer didn't show could change the next unrelated menu.
+- **FIXED** A background tab could keep redrawing while idle after viewing many columns of thumbnails.
+- **FIXED** Hardened the column sort menu against Windows versions that ask for a different interface.
+
 ## 1.1.29
 - **ADDED** Column view in List view (new option, on by default): folders show as columns side by side. Selecting a folder slides its contents in as the next column, and the open folders stay highlighted. Each column scrolls on its own and lists its folder in the order Explorer saved for it.
 - **ADDED** With both expandable folders and column view on, switching between Details and List keeps the same folders open: expanded folders become columns, and columns become expanded folders.

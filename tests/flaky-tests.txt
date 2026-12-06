@@ -7,3 +7,4 @@
 created-item-rename
 icon-queue-isolation
 graphics-isolation
+inline-dirs-live-clipboard-commands

@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.29
+// @version         1.1.30
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -1670,6 +1670,14 @@ struct SortSpec {
     bool explicitOrder = false; // False: preserve filesystem enumeration order.
     bool userChosen = false; // Distinguish saved defaults from deliberate GPU/native sorting.
     std::vector<SORTCOLUMN> secondary; // Explorer's additional tie-breaking keys.
+    // Secondary keys compare their provider values for every pair: chosen
+    // once per listing (it has a namespace row), never per pair, so the
+    // order stays transitive. Not part of the chosen sort (SameSort).
+    bool providerSecondary = false;
+    // ExplorerMovesFoldersDescending(key), resolved once per sort (-1: not
+    // resolved): an association broadcast mid-sort cannot change the answer
+    // between comparisons. Not part of the chosen sort either.
+    signed char foldersMove = -1;
 };
 bool SameProperty(const PROPERTYKEY& a, const PROPERTYKEY& b) {
     return a.pid == b.pid && IsEqualGUID(a.fmtid, b.fmtid);
@@ -3219,6 +3227,9 @@ struct InlineTreeJob {
     // A Miller column: ordered as Explorer would open this folder (its saved
     // view state, else its type's), read on the lane, not the open folder's.
     bool ownSort = false;
+    // ownSort was resolved into sort/grouping: every result of this request
+    // (its provisional rows and its final order) carries that arrangement.
+    bool arranged = false;
     ShellGroupSpec grouping; // Its own grouping (resolved with ownSort), applied after the order.
     // The order and grouping chosen for this column (its menu's Sort by and
     // Group by), used instead of reading the saved view state back.
@@ -6759,7 +6770,11 @@ ListPane* MillerPane(ViewState& state, size_t column) {
 class ColumnBinding {
     ViewState& state;
     ListPane* pane = nullptr;       // Swapped in by this binding.
-    ListPane* suspended = nullptr;  // An outer binding's pane, set aside.
+    // The exact pane this binding swaps back, kept alive for its whole
+    // lifetime: a menu or drag pumping messages inside it can close the
+    // column, and its exit animation can end, before the binding unwinds.
+    std::shared_ptr<ListPane> pin;
+    ListPane* suspended = nullptr;  // An outer binding's pane, set aside (pinned by that binding).
     bool active = false, nested = false;
     std::optional<RECT> savedClient;
     float savedOrigin = 0.f;
@@ -6771,12 +6786,14 @@ public:
         const bool native = !column;
         if (!native && !MillerPane(s, column)) return;
         if (s.listClient && (!rebind || s.listColumn == column)) return;
-        Bind(s.miller.columns[column], column, native ? nullptr : MillerPane(s, column));
+        if (!native) pin = s.millerPanes[column];
+        Bind(s.miller.columns[column], column, pin.get());
     }
     // A closing column (MillerStrip::leaving), for its painting only.
     ColumnBinding(ViewState& s, const ViewState::MillerStrip::Leaving& leaving, size_t index) : state(s) {
         if (!MillerLayout(s) || s.listClient || !leaving.pane) return;
-        Bind(leaving.column, s.miller.columns.size() + 1 + index, leaving.pane.get());
+        pin = leaving.pane;
+        Bind(leaving.column, s.miller.columns.size() + 1 + index, pin.get());
     }
 private:
     void Bind(const MillerColumn& c, size_t column, ListPane* bound) {
@@ -11663,17 +11680,17 @@ bool EntryPrecedes(const EntrySortKey& a, const EntrySortKey& b, const SortSpec&
     if (a.folder != b.folder && spec.placement != FolderPlacement::Mixed) {
         const bool foldersFirst = spec.placement == FolderPlacement::AlwaysTop ||
             (spec.placement == FolderPlacement::ExplorerDefault &&
-             (!descending || !spec.secondary.empty() || !ExplorerMovesFoldersDescending(spec.key)));
+             (!descending || !spec.secondary.empty() ||
+              !(spec.foldersMove >= 0 ? spec.foldersMove != 0 : ExplorerMovesFoldersDescending(spec.key))));
         return foldersFirst ? a.folder : !a.folder;
     }
     int result=CompareEntrySortKey(a,b,spec.kind,spec.key,spec.direction,false,driveLetters);
     if (result) return result<0;
     for (const auto& column : spec.secondary) {
         auto kind=ClassifySort(column.propkey);
-        // Decided by both rows, so a(b) and b(a) compare the same way (a
-        // one-sided choice broke the sort's ordering contract on mixed rows).
-        if (kind!=SortKind::Name && kind!=SortKind::Extension &&
-            (a.path.starts_with(L"windhawk:pidl:") || b.path.starts_with(L"windhawk:pidl:")))
+        // One representation for the whole listing (SortSpec::providerSecondary):
+        // choosing it per pair made mixed rows' order intransitive.
+        if (kind!=SortKind::Name && kind!=SortKind::Extension && spec.providerSecondary)
             kind=SortKind::ShellProperty;
         result=CompareEntrySortKey(a,b,kind,column.propkey,column.direction,true,driveLetters);
         if (result) return result<0;
@@ -11760,8 +11777,13 @@ void SortDirectoryEntries(std::vector<Entry>& entries, const SortSpec& requested
         }
     }
     if (!DirectoryJobCurrent(work, token, nativeNamespace)) return;
-    SortEntriesByIndex(entries, [&spec](const Entry& a, const Entry& b) {
-        return EntryPrecedes(a,b,spec);
+    SortSpec ordered = spec;
+    ordered.providerSecondary = anyNamespaceRow; // As the values were read above.
+    if (ordered.placement == FolderPlacement::ExplorerDefault && ordered.direction == SORT_DESCENDING &&
+        ordered.secondary.empty())
+        ordered.foldersMove = ExplorerMovesFoldersDescending(ordered.key) ? 1 : 0;
+    SortEntriesByIndex(entries, [&ordered](const Entry& a, const Entry& b) {
+        return EntryPrecedes(a,b,ordered);
     });
 }
 
@@ -13631,9 +13653,12 @@ bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
             job.grouping = grouping;
         }
         job.ownSort = false;
+        job.arranged = true;
+        if (!current()) return false;
+    }
+    if (job.arranged) {
         result.ownSort = job.sort;
         result.ownGrouping = job.grouping;
-        if (!current()) return false;
     }
     if (!job.listed) {
         if (lane.hiddenExtensionsShowAll != job.visibility.showExtensions) {
@@ -13658,8 +13683,8 @@ bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
             job.watch = false;
         };
         if (job.shell) {
-            if (!ListInlineShellFolder(job, lane, current)) return false;
-            result.folder = job.folder;
+            // Registered before listing, as the filesystem branch below: a
+            // change made while the folder is enumerated is still reported.
             // A filesystem folder reached through a provider (a library's
             // location) is watched by its own filesystem identity: the Shell
             // reports file changes there directly, and translates them to the
@@ -13669,7 +13694,11 @@ bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
                 SUCCEEDED(SHParseDisplayName(job.path.c_str(), nullptr, &parsed, 0, nullptr)) && parsed) {
                 watchFolder(parsed);
                 CoTaskMemFree(parsed);
-            } else watchFolder(job.folder.get());
+            } else if (job.folder) watchFolder(job.folder.get());
+            if (!ListInlineShellFolder(job, lane, current)) return false;
+            result.folder = job.folder;
+            // A folder whose identity only the listing resolved.
+            watchFolder(job.folder.get());
         } else {
         if (job.watch) {
             // Registered before listing: nothing between the two goes unreported.
@@ -14173,6 +14202,9 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
                         sizes ? FolderSizeSource::Recorded : FolderSizeSource::Fresh);
                     SortSpec comparison=directory.sort;
                     comparison.kind=EntrySortKind(comparison,previous);
+                    // The representation the probe's secondary values were read
+                    // in (SortDirectoryEntries: a namespace row reads providers).
+                    comparison.providerSecondary=probe[0].path.starts_with(L"windhawk:pidl:");
                     if (EntryPrecedes(previous,probe[0],comparison) ||
                         EntryPrecedes(probe[0],previous,comparison)) result.sortChanged=true;
                     if (result.sortChanged) { result.sortChangedPath=previous.path; break; }
@@ -14451,6 +14483,9 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
                 fresh.reserve(names.size());
                 SortSpec comparison=directory.sort;
                 if (!names.empty()) comparison.kind=EntrySortKind(comparison,names.front());
+                // The same secondary representation the listing was sorted with.
+                comparison.providerSecondary=std::any_of(names.begin(),names.end(),
+                    [](const Entry& e) { return e.path.starts_with(L"windhawk:pidl:"); });
                 for (size_t i=0;i<names.size();++i) {
                     if ((i&1023u)==0 && !DirectoryJobCurrent(work,directory.token)) break;
                     const auto& entry=names[i];
@@ -16404,18 +16439,22 @@ bool WriteSaved(PCIDLIST_ABSOLUTE folder, const SortSpec& sort, const ShellGroup
     bool ok = SUCCEEDED(bag->Write(L"Sort", &value));
     VariantClear(&value);
     if (!ok) return false; // Grouping stays as saved with the sort it belongs to.
+    // Grouping is switched off while its key is rewritten and on again only
+    // once the whole key is saved: a write failing part way leaves the folder
+    // ungrouped, never grouped by a key assembled from two choices.
     const auto number = [&](const wchar_t* name, ULONG n) {
         VARIANT v; VariantInit(&v); v.vt = VT_UI4; v.ulVal = n;
-        ok = SUCCEEDED(bag->Write(name, &v)) && ok;
+        return SUCCEEDED(bag->Write(name, &v));
     };
+    if (!number(L"GroupView", 0u)) return false;
     wchar_t fmtid[40]{};
     StringFromGUID2(grouping.enabled ? grouping.key.fmtid : GUID_NULL, fmtid, ARRAYSIZE(fmtid));
     VARIANT text; VariantInit(&text); text.vt = VT_BSTR; text.bstrVal = SysAllocString(fmtid);
-    ok = text.bstrVal && SUCCEEDED(bag->Write(L"GroupByKey:FMTID", &text)) && ok;
+    ok = text.bstrVal && SUCCEEDED(bag->Write(L"GroupByKey:FMTID", &text));
     VariantClear(&text);
-    number(L"GroupView", grouping.enabled ? 0xFFFFFFFFu : 0u);
-    number(L"GroupByKey:PID", grouping.enabled ? grouping.key.pid : 0u);
-    number(L"GroupByDirection", !grouping.enabled || grouping.ascending ? 1u : 0xFFFFFFFFu);
+    ok = ok && number(L"GroupByKey:PID", grouping.enabled ? grouping.key.pid : 0u) &&
+        number(L"GroupByDirection", !grouping.enabled || grouping.ascending ? 1u : 0xFFFFFFFFu);
+    if (ok && grouping.enabled) ok = number(L"GroupView", 0xFFFFFFFFu);
     return ok;
 }
 // Explorer's confirmed order for a folder without saved state of its own
@@ -17225,10 +17264,12 @@ bool PrepareInlineTreeForFolder(ViewState& state) {
         return false;
     }
     // Indented rows follow the open folder's order; Miller columns keep their
-    // own, so only a change of presentation re-orders them.
+    // own, so only a change of presentation re-orders them - and the mod's
+    // folder placement, which every column inherits.
     const bool ownSort = MillerLayout(state);
     for (auto& node : state.inlineTree)
-        if (node.ownSort != ownSort || (!ownSort && !SameSort(node.sort, state.sort))) {
+        if (node.ownSort != ownSort || (!ownSort && !SameSort(node.sort, state.sort)) ||
+            (ownSort && node.loaded && node.sort.placement != state.sort.placement)) {
             if (DiagnosticsEnabled())
                 Wh_Log(L"[GPU tree] RESORT node=%s explicit=%d->%d key=%lu->%lu dir=%d->%d placement=%d->%d secondary=%zu->%zu",
                     node.path.c_str(), node.sort.explicitOrder, state.sort.explicitOrder, node.sort.key.pid, state.sort.key.pid,
@@ -17793,10 +17834,12 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
 // first column stays, at once, whatever route reached the new folder.
 void DropMillerPathWithTree(ViewState& state) {
     auto& m = state.miller;
-    if (m.path.empty() && m.owned.empty() && m.columns.size() <= 1) return;
+    if (m.path.empty() && m.owned.empty() && m.columns.size() <= 1 && m.leaving.empty()) return;
     if (DiagnosticsEnabled())
         Wh_Log(L"[GPU miller] path dropped with its tree depth=%zu columns=%zu", m.path.size(), m.columns.size());
-    m.path.clear(); m.owned.clear(); m.focus = 0;
+    // A column still closing belongs to the folder being left too: it does
+    // not finish its exit over the destination.
+    m.path.clear(); m.owned.clear(); m.leaving.clear(); m.focus = 0;
     RebuildMillerPanes(state, false);
 }
 void ClearInlineTree(ViewState& state, bool present = true) {
@@ -18031,7 +18074,8 @@ void FillMillerPane(ViewState& state, ListPane& pane, const ViewState::InlineTre
     if (DiagnosticsEnabled())
         Wh_Log(L"[GPU miller] pane refill column=%zu node=%s rows=%zu caller=%p", column, node.path.c_str(), node.children.size(), __builtin_return_address(0));
     pane.folder = node.path; pane.identity = node.identity; pane.scope = node.scope;
-    std::set<std::wstring, CaseInsensitiveFolderLess> selected;
+    // Exact paths: case-distinct siblings keep their own selection.
+    std::set<std::wstring> selected;
     std::wstring caret, anchor;
     for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size(); ++i)
         if (state.selectedFlags[i]) selected.insert(state.entries[i].path);
@@ -18117,8 +18161,10 @@ void OpenMillerFolder(ViewState& state, size_t column, int row) {
     StripScope strip(state);
     std::vector<std::wstring> path(m.path.begin(), m.path.begin() + std::min(column, m.path.size()));
     if (folder) path.push_back(scope);
-    const bool same = path.size() == m.path.size() && std::equal(path.begin(), path.end(), m.path.begin(),
-        [](const std::wstring& a, const std::wstring& b) { return !_wcsicmp(a.c_str(), b.c_str()); });
+    // Exact: in a case-sensitive directory `Report` and `report` are two
+    // folders, and choosing the other must open it. Elsewhere one folder's
+    // path does not change case between a row and its open column.
+    const bool same = path == m.path;
     if (same) return;
     if (DiagnosticsEnabled())
         Wh_Log(L"[GPU miller] path column=%zu row=%d depth %zu -> %zu focus=%d", column, row, m.path.size(), path.size(), m.focus);
@@ -18165,10 +18211,10 @@ void MillerSelectionChanged(ViewState& state, size_t column) {
     int only = -1;
     {
         ColumnBinding bound(state, column, true);
-        size_t count = 0;
-        for (size_t i = 0; i < state.selectedFlags.size() && i < state.entries.size() && count < 2; ++i)
-            if (state.selectedFlags[i] && ++count == 1) only = int(i);
-        if (count != 1) only = -1;
+        // The selection index answers both: how many, and which one.
+        const size_t end = std::min(state.selectedFlags.size(), state.entries.size());
+        const size_t count = state.selectedFlags.Count(0, end);
+        only = count == 1 ? state.selectedFlags.FindSelected(0, end) : -1;
         if (DiagnosticsEnabled() && only >= 0) {
             const Entry& e = state.entries[size_t(only)];
             Wh_Log(L"[GPU miller ns] selection column=%zu row=%d folder=%d container=%d identity=%d attrs=0x%08lX expandable=%d root=%s path=%s",
@@ -18615,8 +18661,26 @@ void RenameInlineTreeItem(ViewState& state, const std::wstring& oldPath, const s
     for (auto& scope : strip.owned) renameScope(scope);
     for (auto& column : strip.columns) if (!column.scope.empty()) renameScope(column.scope);
     for (auto& gone : strip.leaving) if (!gone.column.scope.empty()) renameScope(gone.column.scope);
-    for (auto& pane : state.millerPanes)
-        if (pane) { if (!pane->scope.empty()) renameScope(pane->scope); renamePath(pane->folder); }
+    // In the same step, a renamed column's folder identity and its rows'
+    // identities stop naming the old item: commands, Paste and drops between
+    // the rename and the relisting resolve the new path (SetIndexedEntryPath,
+    // as the open folder's own rows do), and the refill restores selection
+    // and caret from the renamed paths.
+    for (size_t column = 1; column < state.millerPanes.size(); ++column) {
+        auto& pane = state.millerPanes[column];
+        if (!pane) continue;
+        if (!pane->scope.empty()) renameScope(pane->scope);
+        const std::wstring folder = pane->folder;
+        renamePath(pane->folder);
+        if (pane->folder != folder && !pane->folder.starts_with(L"windhawk:")) pane->identity = {};
+        ColumnBinding bound(state, column, true);
+        if (!bound.Active()) continue;
+        for (int row = 0; row < int(state.entries.size()); ++row) {
+            std::wstring path = state.entries[size_t(row)].path;
+            renamePath(path);
+            if (path != state.entries[size_t(row)].path) SetIndexedEntryPath(state, row, path);
+        }
+    }
     for (auto& node : state.inlineTree) {
         bool renamedHere = false;
         for (auto& child : node.children)
@@ -25021,25 +25085,32 @@ void RequestVisibleIcons(ViewState& state) {
         std::wstring path;
         bool attributes = false;
         const auto key = IconKey(state, entry, path, attributes,false,priority ? 256 : 0);
-        if (const auto [kept, inserted] = wanted.try_emplace(key, priority); !inserted && kept->second > priority)
-            ++t_iconPriorityKeptLower; // Audit: a later column needs it visibly; an earlier one kept overscan.
+        // One rule for artwork, associations and badges: a key wanted by
+        // several rows or columns takes its strongest demand (0: visible).
+        const auto want = [&](const std::wstring& wantedKey) {
+            if (const auto [kept, inserted] = wanted.try_emplace(wantedKey, priority); !inserted && kept->second > priority) {
+                kept->second = priority;
+                ++t_iconPriorityKeptLower; // Audit: a later column needs it visibly; an earlier one asked for overscan.
+            }
+        };
+        want(key);
         // Keep the displayed fallback alive until a GPU-ready replacement
         // exists, including directories larger than the normal cache limit.
         if (auto shown = FindIconRecord(state, key, true, true))
             shown->visibleGeneration = state.iconViewportGeneration;
         if (!entry.folder || !IsDriveRoot(entry.path)) {
             const auto association = IconKey(state, entry, path, attributes, true,priority ? 256 : 0);
-            wanted.try_emplace(association, priority);
+            want(association);
             if (auto shown = FindIconRecord(state, association, true, true))
                 shown->visibleGeneration = state.iconViewportGeneration;
         }
         const auto overlay = OverlayQueryKey(entry);
-        wanted.try_emplace(overlay, priority);
+        want(overlay);
         if (auto* query = FindIconRecord(state, overlay)) {
             query->visibleGeneration = state.iconViewportGeneration;
             if (query->overlayImage >= 0) {
                 const auto image = OverlayImageKey(MakeIconKeyContext(state), query->overlayImage);
-                wanted.try_emplace(image, priority);
+                want(image);
                 if (auto shown = FindIconRecord(state, image, true, true))
                     shown->visibleGeneration = state.iconViewportGeneration;
             }
@@ -31490,25 +31561,31 @@ bool CollectSelectedPidls(ViewState& state, PidlSelection& pidls) {
 // resolves the at-most-64 identities reported by a native Shell selection.
 int GpuRowForNativePath(const ViewState& state, const std::wstring& path) {
     const size_t hash = SelectionPathHash(path);
+    // An exact match in any layer wins over a case-folded one in any other
+    // (case-sensitive folders): a renamed `REPORT` never answers for an
+    // indexed `report`.
+    int folded = -1;
     if (const auto changed = state.entryPathUpdates.find(hash); changed != state.entryPathUpdates.end()) {
-        // Exact match first, as IndexedPathRow does (case-sensitive folders).
-        int folded = -1;
         for (int row : changed->second) {
             if (row < 0 || size_t(row) >= state.entries.size()) continue;
             if (state.entries[size_t(row)].path == path) return row;
             if (folded < 0 && !_wcsicmp(state.entries[size_t(row)].path.c_str(), path.c_str())) folded = row;
         }
-        if (folded >= 0) return folded;
     }
-    if (state.entryPathIndex.size() == state.entries.size())
-        return IndexedPathRow(state.entries, state.entryPathIndex, path);
+    if (state.entryPathIndex.size() == state.entries.size()) {
+        const int indexed = IndexedPathRow(state.entries, state.entryPathIndex, path);
+        if (indexed >= 0 && (folded < 0 || state.entries[size_t(indexed)].path == path)) return indexed;
+        return folded;
+    }
+    if (folded >= 0) return folded;
     // This PC projects its cached identities directly; mapped/virtual devices
     // are not limited to 64. Filesystem/Recycle Bin snapshots publish an index.
     if (!state.thisPcGpu && state.entries.size() > kMaxDirectNativeSelectionItems) return -1;
-    for (size_t i = 0; i < state.entries.size(); ++i)
-        if (_wcsicmp(state.entries[i].path.c_str(), path.c_str()) == 0)
-            return static_cast<int>(i);
-    return -1;
+    for (size_t i = 0; i < state.entries.size(); ++i) {
+        if (state.entries[i].path == path) return static_cast<int>(i);
+        if (folded < 0 && _wcsicmp(state.entries[i].path.c_str(), path.c_str()) == 0) folded = static_cast<int>(i);
+    }
+    return folded;
 }
 
 void SetIndexedEntryPath(ViewState& state, int row, const std::wstring& path) {
@@ -41948,10 +42025,12 @@ void AdvanceAnimationFrame(ViewState& state, bool paced) {
         {
             FrameStageScope phase(state, FrameStage::Demand);
             // One request covers every column (RequestVisibleIcons' round).
-            bool moved = false;
-            for (size_t column = 0; column < state.millerPanes.size(); ++column) {
+            // The view's own list always counts (Details, grid and Miller's
+            // native column 0); each child column adds its own movement.
+            bool moved = newFirst != state.lastIconFirst;
+            for (size_t column = 1; column < state.millerPanes.size(); ++column) {
                 ColumnBinding bound(state, column);
-                if (bound.Active() || !MillerLayout(state))
+                if (bound.Active())
                     moved |= int(state.scrollNow / std::max(1.f, state.rowPx)) != state.lastIconFirst;
             }
             if (state.viewportDemandPending || moved) RequestVisibleIcons(state);
@@ -42258,6 +42337,13 @@ bool ApplyPresentationModel(ViewState& state,const PresentationModel& model,cons
     if(!sameFolder || !SameShellGroup(oldGroupingSpec,model.grouping)) state.sectionBadges.reset();
     const int oldDpi=state.presentationDpi;
     const bool oldClipboardInitialized=state.clipboardInitialized;
+    // The lane's own lists before the model's strip replaces them: closing
+    // columns keep the lane's list (below), never the owner's.
+    std::vector<std::shared_ptr<ListPane>> laneClosing;
+    if(!state.boundPane) {
+        for(const auto& pane:state.millerPanes) if(pane) laneClosing.push_back(pane);
+        for(const auto& gone:state.miller.leaving) if(gone.pane) laneClosing.push_back(gone.pane);
+    }
 #define APPLY_PRESENTATION(name) state.name=model.name;
     PRESENTATION_MODEL_FIELDS(APPLY_PRESENTATION)
 #undef APPLY_PRESENTATION
@@ -42375,10 +42461,14 @@ bool ApplyPresentationModel(ViewState& state,const PresentationModel& model,cons
         state.presentationGroupOrigin=state.sections.empty() ? 0.f : state.sections.back().documentEnd;
     }
     AssessCollapsedSectionSelection(state,badgeTopologyChanged);
-    state.presentationImageWorkingBytes=0;
+    // The working set is the whole strip's: every column's images share the
+    // render cache and this model's sequence. Reset once per model (the
+    // unbound application), and count each image once across columns.
+    if(!state.boundPane) state.presentationImageWorkingBytes=0;
     for(const auto& image:model.images) {
         auto* slot=image.key==kDefaultFolderIconKey ? nullptr : &*state.icons.try_emplace(image.key).first;
         auto& icon=slot ? slot->second : state.defaultFolderIcon;
+        const bool counted=icon.visibleGeneration==model.sequence;
         icon.used=++state.iconTick; icon.visibleGeneration=model.sequence;
         if(slot) {
             if(!icon.presentationListed) {
@@ -42394,7 +42484,7 @@ bool ApplyPresentationModel(ViewState& state,const PresentationModel& model,cons
             icon.bitmapAttempted=false; icon.resolved=true; state.iconUploadsPending=true;
             AccountIconCache(state,image.key,icon);
         }
-        state.presentationImageWorkingBytes+=icon.cacheBytes;
+        if(!counted) state.presentationImageWorkingBytes+=icon.cacheBytes;
     }
     const bool faceChanged=oldStyle!=state.presentationStyleRevision || oldDpi!=model.dpi || oldRtl!=state.rtlLayout;
     if(faceChanged || oldFont!=state.fontPx) MakeTextFormats(state,!faceChanged);
@@ -42421,6 +42511,16 @@ bool ApplyPresentationModel(ViewState& state,const PresentationModel& model,cons
             ColumnBinding bound(state,d);
             const auto& part=*model.panes[next++];
             if(bound.Active() && !ApplyPresentationModel(state,part,lane)) return false;
+        }
+        // The model's closing columns carry the owner's lists, which the
+        // owner keeps mutating (its bindings swap rows, selection and motion
+        // in and out). Painting binds and swaps a list, so the lane paints
+        // its own list of that column; one it never had is not painted.
+        // After the columns' parts: each re-applies the strip.
+        for(auto& gone:state.miller.leaving) {
+            const auto own=std::find_if(laneClosing.begin(),laneClosing.end(),
+                [&](const auto& pane) {return !_wcsicmp(pane->scope.c_str(),gone.column.scope.c_str());});
+            gone.pane=own!=laneClosing.end() ? *own : nullptr;
         }
     }
     if(state.graphicsReady && !ResizeTarget(state,UINT(std::max<LONG>(1,model.client.right)),
@@ -42557,11 +42657,16 @@ void TrimPresentationImages(ViewState& state) {
         state.presentationIconRecent.erase(oldest); state.icons.erase(found);
         QueryPerformanceCounter(&now); if(now.QuadPart-started.QuadPart>frequency.QuadPart*.00025) {sliceEnded=true; break;}
     }
-    if(!retired.empty()) {
+    const bool evicted=!retired.empty();
+    if(evicted) {
         {ExclusiveSrwLock lock(state.background->directoryLock); state.background->retiredEntries.emplace_back(std::move(retired));}
         SetEvent(state.background->properties.wake);
     }
-    state.presentationCachePending=state.iconCacheBytes>budget && (sliceEnded || (attempts>=limit && limit==64));
+    // Another pass only while it can still evict: a full pass over protected
+    // images (shown or just painted) frees nothing until a later model
+    // changes which are protected, and that model runs this again.
+    state.presentationCachePending=state.iconCacheBytes>budget &&
+        (sliceEnded || (attempts>=limit && limit==64 && evicted));
 }
 
 bool PresentationFrameReady(ViewState& state) {
@@ -45891,9 +45996,11 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             UnregisterViewAnimation(*s);
             // A tab that reached standby while its overlay was still shown
             // kept its buffers; hidden now, the standby pass may trim them.
-            if (s->graphicsStandby && InactiveGraphics(*s)) {
+            // With a presenter the lane decides standby, and its receipt can
+            // still be on its way: an inactive tab's lane is told regardless.
+            if (InactiveGraphics(*s)) {
                 if (s->presenter) QueuePresentationModel(*s,true);
-                else AdvanceStandbyGraphics(*s);
+                else if (s->graphicsStandby) AdvanceStandbyGraphics(*s);
             }
         } else if(s && lParam &&
             (reinterpret_cast<const WINDOWPOS*>(lParam)->flags & SWP_SHOWWINDOW) && NeedsAnimationFrames(*s)) {
@@ -49007,6 +49114,13 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
         }
         fresh.push_back(std::move(entry));
     }
+    // One secondary representation for every pair (SortSpec::providerSecondary).
+    SortSpec thisPcSort = state.sort;
+    thisPcSort.providerSecondary = std::any_of(fresh.begin(), fresh.end(),
+        [](const Entry& e) { return e.path.starts_with(L"windhawk:pidl:"); });
+    if (thisPcSort.placement == FolderPlacement::ExplorerDefault && thisPcSort.direction == SORT_DESCENDING &&
+        thisPcSort.secondary.empty())
+        thisPcSort.foldersMove = ExplorerMovesFoldersDescending(thisPcSort.key) ? 1 : 0;
     if (state.sort.explicitOrder) {
         // Capacity/type values are already worker-resolved. Reuse the same
         // comparator without property-provider calls in this tiny projection.
@@ -49026,7 +49140,7 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
             seed(state.sort.key,entry.sortText,entry.sortNumber,entry.sortValueKind);
             for (auto& value : entry.secondarySortValues) seed(value.key,value.text,value.number,value.kind);
         }
-        SortEntriesByIndex(fresh,[&](const Entry& a,const Entry& b) { return EntryPrecedes(a,b,state.sort,true); });
+        SortEntriesByIndex(fresh,[&](const Entry& a,const Entry& b) { return EntryPrecedes(a,b,thisPcSort,true); });
     }
     if (state.grouping.enabled) {
         const bool ascending = state.grouping.ascending != FALSE;
@@ -49099,8 +49213,8 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
                 const int old=GpuRowForNativePath(state,fresh[i].path);
                 // Moved: another root now holds this rank (ranks, not grafted indices).
                 if (old>=0 && (i>=roots.size() || roots[i]!=&state.entries[size_t(old)]) &&
-                    (EntryPrecedes(state.entries[old],fresh[i],state.sort,true) ||
-                     EntryPrecedes(fresh[i],state.entries[old],state.sort,true))) {
+                    (EntryPrecedes(state.entries[old],fresh[i],thisPcSort,true) ||
+                     EntryPrecedes(fresh[i],state.entries[old],thisPcSort,true))) {
                     sortRevealIndex=static_cast<int>(i); break;
                 }
             }
@@ -50959,6 +51073,10 @@ struct ColumnMenu {
     // a keyboard request with a later one of its own): that one is this menu.
     bool repost = false;
     bool shown = false; // Windows 11's menu was asked to show it.
+    // The column's own popup reached CDefView's popup step and is next to be
+    // presented: only that presentation is the column's, never another menu
+    // shown on this thread while a deferred request is pending.
+    bool presenting = false;
 };
 // The menu last opened for a column on this (the tab's) thread, until the
 // next menu opens or one of its commands has run.
@@ -50975,8 +51093,9 @@ ViewSettingsGetGroupBy_t g_viewSettingsGetGroupByOriginal = nullptr;
 DefViewApplyArrangeBy_t g_defViewApplyArrangeByOriginal = nullptr;
 DefViewSetGroupBy_t g_defViewSetGroupByOriginal = nullptr;
 DefViewInvokeMenu_t g_defViewInvokeMenuOriginal = nullptr;
-// shobjidl_core.h ISortColumnArray (not in this SDK); its IID is whichever the
-// view asked CViewSettings::GetSortColumns for.
+// shobjidl_core.h ISortColumnArray (Windows SDK 10.0.26100: GetCount, GetAt,
+// GetSortType after IUnknown). Only its IID proves this layout.
+constexpr IID kIidSortColumnArray={0x6dfc60fb,0xf2e9,0x459b,{0xbe,0xb5,0x28,0x8f,0x1a,0x7c,0x7d,0x54}};
 struct ISortColumnArrayLayout : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetCount(UINT* count) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetAt(UINT index, SORTCOLUMN* column) = 0;
@@ -51031,6 +51150,7 @@ bool ColumnMenuActive() { return (t_columnMenuBuild > 0 || t_columnMenuInvoke > 
 void NoteColumnMenuPopup(IUnknown* menu) {
     t_columnMenu.popup.Reset();
     if (menu) menu->QueryInterface(IID_PPV_ARGS(&t_columnMenu.popup));
+    t_columnMenu.presenting = t_columnMenu.popup != nullptr;
 }
 // The menu's own point while it is built: Explorer validates a mouse point
 // against its own list, which does not hold the column, so the request is
@@ -51073,7 +51193,9 @@ HRESULT ColumnMenuBackgroundObject(IShellView* view, REFIID riid, void** out, Vi
     // Only the column menu's own native view: another view's request on this
     // thread keeps its own folder.
     HWND viewHwnd = nullptr;
-    if (!view || FAILED(view->GetWindow(&viewHwnd)) || viewHwnd != ColumnMenuOwner()->nativeHwnd) return S_FALSE;
+    // The owner is read again after the COM call: re-entrancy may have ended it.
+    if (!view || FAILED(view->GetWindow(&viewHwnd)) || !ColumnMenuOwner() ||
+        viewHwnd != ColumnMenuOwner()->nativeHwnd) return S_FALSE;
     if (g_folderCreateViewObjectOriginal) {
         t_columnFolderPartWanted = true;
         t_columnFolderPartGiven = false;
@@ -51089,8 +51211,9 @@ HRESULT ColumnMenuBackgroundObject(IShellView* view, REFIID riid, void** out, Vi
 HRESULT ViewSettingsGetSortHook(void* self, REFIID riid, void** out) {
     ApiCallbackGuard callback(ApiHook::InlineMenu);
     const HRESULT hr = g_viewSettingsGetSortOriginal(self, riid, out);
-    // Only the sort array's own interface proves its layout; IUnknown does not.
-    if (FAILED(hr) || !out || !*out || !ColumnMenuActive() || riid == IID_IUnknown) return hr;
+    // Only the sort array's own interface proves its layout; any other
+    // interface is returned untouched.
+    if (FAILED(hr) || !out || !*out || !ColumnMenuActive() || riid != kIidSortColumnArray) return hr;
     // The column's order, in the form (and sort type) the view's own has.
     auto* own = static_cast<ISortColumnArrayLayout*>(*out);
     int type = 0;
@@ -51152,10 +51275,10 @@ using InvokeMenuPresenter_t = bool (*)(void*, HMENU, int, GUID, GUID, GUID);
 InvokeMenuPresenter_t g_invokeMenuPresenterOriginal = nullptr;
 bool InvokeMenuPresenterHook(void* presenter, HMENU menu, int flags, GUID a, GUID b, GUID c) {
     ApiCallbackGuard callback(ApiHook::InlineMenu);
-    if (ColumnMenuBuilding()) {
+    if (ColumnMenuBuilding() && t_columnMenu.presenting) {
         if (!t_columnMenu.keyboard) flags |= kPresenterMouseOrigin;
         t_columnMenu.shown = true;
-        t_columnMenu.repost = false;
+        t_columnMenu.repost = t_columnMenu.presenting = false;
     }
     return g_invokeMenuPresenterOriginal(presenter, menu, flags, a, b, c);
 }

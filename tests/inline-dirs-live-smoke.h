@@ -51,7 +51,25 @@ struct Live {
             (!state.watchToken || state.watchReceivedToken==state.watchToken);
     }
     void Settle(const char* what) {
-        Check(Eventually([&] { Pump(); ReceiveDirectoryResults(state); ReceiveInlineTreeResults(state); return Idle(); },30000),what);
+        const bool idle=Eventually([&] { Pump(); ReceiveDirectoryResults(state); ReceiveInlineTreeResults(state); return Idle(); },30000);
+        if(!idle) {
+            // What the mod was still waiting for: its queues, then each node.
+            size_t jobs=0,sorts=0,results=0;
+            {
+                ExclusiveSrwLock lock(state.background->directoryLock);
+                jobs=state.background->treeJobs.size(); sorts=state.background->treeSortJobs.size();
+                results=state.background->treeResults.size();
+            }
+            std::cout<<"SETTLE loaded="<<state.loaded<<" directoryPending="<<state.directoryPending
+                <<" watchedChange="<<state.watchedChangePending<<" watch="<<state.watchReceivedToken<<"/"<<state.watchToken
+                <<" treeJobs="<<jobs<<" sortJobs="<<sorts<<" results="<<results
+                <<" revealPending="<<state.inlineTreeSortRevealPending<<std::endl;
+            for(const auto& node:state.inlineTree)
+                if(!node.loaded || node.received!=node.request || node.orderPending)
+                    std::wcout<<L"  node "<<node.path<<L" loaded="<<node.loaded<<L" received="<<node.received
+                        <<L"/"<<node.request<<L" orderPending="<<node.orderPending<<std::endl;
+        }
+        Check(idle,what);
         StopRowTransition(state);
     }
     // Completion, not time: deliver the Shell's change reports for these
