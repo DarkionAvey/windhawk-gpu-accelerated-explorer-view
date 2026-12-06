@@ -17013,8 +17013,9 @@ void EnsureVisible(ViewState& state, int index);
 float RestoredViewportAnchorTarget(const ViewState& state, int index,
                                    float offset, float capturedScroll) {
     // A cold view can capture its first item before Shell grouping is known.
-    // Keep the document origin when a heading is inserted above that item.
-    if (capturedScroll == 0.f && index == 0 && offset == 0.f) return 0.f;
+    // Keep the document origin when a heading is inserted above that item
+    // and when a newly created item sorts before the former first row.
+    if (capturedScroll <= .5f) return 0.f;
     return DocumentRowTop(state, index) + offset;
 }
 
