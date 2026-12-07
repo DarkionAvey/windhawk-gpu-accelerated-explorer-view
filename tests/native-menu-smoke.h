@@ -350,7 +350,32 @@ void ExerciseCommands(ProviderSelectionFixture::Browser& host) {
                     fabsf(middle.opacity-(from.opacity+to.opacity)*.5f)<.01f,
                     "group heading growth/fade skipped its intermediate geometry");
             }
-            if(!key) Check(state.sections.empty() && state.disappearingHeaders.size()==headers.size() && !headers.empty(),
+            // Headings shown before Group by None fade out; headings captured
+            // outside the view (their motion's source) have no outgoing ghost
+            // (StartGroupingTransition). How many are shown depends on this
+            // account's row height and the window, not on the mod.
+            const auto shownLeave=[&] {
+                size_t shown=0;
+                for(const auto& header:headers) {
+                    if(!header.visible) continue;
+                    ++shown;
+                    if(std::none_of(state.disappearingHeaders.begin(),state.disappearingHeaders.end(),[&](const auto& old) {
+                        return old.key==header.key && old.title==header.title && fabsf(old.oldTop-header.oldTop)<.1f;
+                    })) return false;
+                }
+                return shown>0 && state.disappearingHeaders.size()==shown;
+            };
+            if(!key && !(state.sections.empty() && shownLeave())) {
+                std::cout<<"UNGROUP mode="<<Regression::Narrow(std::wstring(mode))<<" total="<<state.total
+                    <<" sections="<<state.sections.size()<<" captured="<<headers.size()
+                    <<" disappearing="<<state.disappearingHeaders.size()<<" scroll="<<state.scrollNow
+                    <<" row="<<state.rowPx<<std::endl;
+                for(const auto& h:headers) std::cout<<"  captured key="<<Regression::Narrow(h.key)<<" title="<<Regression::Narrow(h.title)
+                    <<" visible="<<h.visible<<" top="<<h.oldTop<<std::endl;
+                for(const auto& h:state.disappearingHeaders) std::cout<<"  leaving key="<<Regression::Narrow(h.key)
+                    <<" title="<<Regression::Narrow(h.title)<<" top="<<h.oldTop<<std::endl;
+            }
+            if(!key) Check(state.sections.empty() && shownLeave(),
                 "Group by None removed its headings without an outgoing animation");
             const auto model=CapturePresentationModel(state);
             Check(model->rowTransitionActive && model->groupingLayoutTransition && !model->rowMotion.empty(),

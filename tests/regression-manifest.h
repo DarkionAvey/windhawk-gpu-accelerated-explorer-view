@@ -232,6 +232,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("miller-grouped-relist-keeps-motion", PARALLEL, TestMillerGroupedRelistKeepsMotion(fixture)),
     REGRESSION("miller-arrangement-saved", PARALLEL, TestMillerArrangementSaved(fixture)),
     REGRESSION("miller-arrangement-save-order", PARALLEL, TestMillerArrangementSaveOrder(fixture)),
+    REGRESSION("miller-column-starts-layout-lane", PARALLEL, TestMillerColumnStartsLayoutLane(fixture)),
     REGRESSION("miller-saved-grouping-without-sort", PARALLEL, TestMillerSavedGroupingWithoutSort(fixture)),
     REGRESSION("miller-column-hover-after-regroup", PARALLEL, TestMillerColumnHoverAfterRegroup(fixture)),
     REGRESSION("miller-column-parts-list-only", PARALLEL, TestMillerColumnPartsListOnly(fixture)),

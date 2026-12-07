@@ -115,7 +115,7 @@ static void TestInlineRenamedArchiveRelists(const std::wstring& fixture) {
     live.SelectOnly({L"pack.zip"});
     BeginRename(s,live.Row(L"pack.zip"));
     Check(s.rename.editor!=nullptr,"PRECONDITION: no rename editor for the archive");
-    Check(SetWindowTextW(s.rename.editor,L"packed.zip"),"PRECONDITION: rename text");
+    Check(SetWindowTextW(s.rename.editor,RenameText(JoinPath(root,L"pack.zip"),L"packed.zip").c_str()),"PRECONDITION: rename text");
     const unsigned hints=live.host.shellHints;
     FinishRename(s,true);
     const auto renamed=JoinPath(root,L"packed.zip");
@@ -227,7 +227,7 @@ static void TestRenamedRowOpensNewName(const std::wstring& fixture) {
         Check(!_wcsicmp(nativeTarget().c_str(),live.Path(from).c_str()),"PRECONDITION: Explorer does not have the file selected");
         BeginRename(s,row);
         Check(s.rename.editor!=nullptr,"PRECONDITION: no rename editor");
-        Check(SetWindowTextW(s.rename.editor,to),"PRECONDITION: rename text");
+        Check(SetWindowTextW(s.rename.editor,RenameText(live.Path(from),to).c_str()),"PRECONDITION: rename text");
         const unsigned hints=live.host.shellHints;
         FinishRename(s,true);
         Check(GetFileAttributesW(live.Path(to).c_str())!=INVALID_FILE_ATTRIBUTES,"PRECONDITION: the file was not renamed");

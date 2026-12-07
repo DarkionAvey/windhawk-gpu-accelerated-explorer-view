@@ -414,7 +414,18 @@ static void TestInlineDirsLiveToggleTarget(const std::wstring& fixture) {
         const int row=live.Row(L"gamma");
         const auto visual=LayoutRowVisual(s,row,1.f);
         const auto item=LayoutItem(s,visual);
-        press(ClientX(s,std::ceil(item.cell.left)+1.f,visual.top+visual.height*.5f));
+        const float middle=visual.top+visual.height*.5f;
+        float edge=std::ceil(item.cell.left)+1.f;
+        // With this account's item check boxes on, the row's check box owns
+        // the start of the cell: a press there selects and does not expand,
+        // and the toggle target begins right after the check box.
+        if(SelectionCheckboxAt(s,ClientX(s,edge,middle))==row) {
+            press(ClientX(s,edge,middle));
+            Check(FindInlineTreeNode(s,live.Path(L"gamma"))==nullptr,"a press on a folder's check box expanded it");
+            edge=std::ceil(SelectionCheckboxHitRect(s,item,visual).right)+1.f;
+            Check(SelectionCheckboxAt(s,ClientX(s,edge,middle))!=row,"PRECONDITION: the point past the check box is still on it");
+        }
+        press(ClientX(s,edge,middle));
         Check(FindInlineTreeNode(s,live.Path(L"gamma"))!=nullptr,"a press at a top-level folder's cell edge did not expand it");
     }
     std::cout<<"PASS: the toggle target spans guide end to icon end over the row height; guides collapse, names select\n";

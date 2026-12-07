@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.33
+// @version         1.1.34
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -3753,6 +3753,12 @@ struct TabBackground : std::enable_shared_from_this<TabBackground> {
     // lane lists (treeJobs); provider sorts go to the layout lane
     // (treeSortJobs), so a slow provider never holds later listings.
     std::deque<InlineTreeJob> treeJobs;
+    // A column's Sort by / Group by choices, saved in its folder's view state
+    // by the names lane in the order chosen (directoryLock guards). That lane
+    // also reads the state for later columns, so none reads a stale choice,
+    // and a slow registry or network folder never holds the menu.
+    struct ArrangementSave { SharedPidl folder; SortSpec sort; ShellGroupSpec grouping; };
+    std::deque<ArrangementSave> arrangementSaves;
     std::deque<InlineTreeJob> treeSortJobs;
     std::deque<InlineTreeResult> treeResults;
     bool treeNotificationQueued = false;
@@ -6190,6 +6196,11 @@ struct PresentationReceipt {
     std::vector<RowMotion> motion;
     std::vector<CapturedRow> ghosts;
     std::vector<GroupHeaderMotion> headings;
+    // Each Miller column's row transition as the lane presented it (by scope):
+    // the owner ends a column's transition only when the lane did, as it does
+    // for its own list (rowRevision, rows).
+    struct ColumnRows { std::wstring scope; unsigned long long revision=0; bool rows=false; };
+    std::vector<ColumnRows> columnRows;
 };
 struct PresentationLane {
     std::mutex mutex;
@@ -13647,6 +13658,22 @@ bool ListInlineShellFolder(InlineTreeJob& job, TabBackground::Worker& lane, Curr
 // queued behind it. Returns true when the result is ready to publish.
 namespace SortForecast {
 ViewState::SortSource Predict(PCIDLIST_ABSOLUTE folder, SortSpec& sort, ShellGroupSpec& grouping, GUID& type);
+bool WriteSaved(PCIDLIST_ABSOLUTE folder, const SortSpec& sort, const ShellGroupSpec& grouping);
+}
+// Saves the queued arrangement choices on the names lane, oldest first. Also
+// run as the tab stops: a choice already made is still kept.
+void SaveQueuedArrangements(TabBackground& work) {
+    for (;;) {
+        TabBackground::ArrangementSave save;
+        {
+            ExclusiveSrwLock lock(work.directoryLock);
+            if (work.arrangementSaves.empty()) return;
+            save = std::move(work.arrangementSaves.front());
+            work.arrangementSaves.pop_front();
+        }
+        if (!SortForecast::WriteSaved(save.folder.get(), save.sort, save.grouping))
+            Wh_Log(L"[GPU miller] the folder's view state could not be saved");
+    }
 }
 bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
                                InlineTreeJob& job, InlineTreeResult& result) {
@@ -13882,9 +13909,12 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
         }
         if (wakeResult != WAIT_OBJECT_0 ||
             work.stopping.load(std::memory_order_acquire)) {
+            if (namesLane) SaveQueuedArrangements(work);
             lane.scheduled.store(false, std::memory_order_release);
             break;
         }
+        // Before any listing, which may read a folder's saved arrangement.
+        if (namesLane) SaveQueuedArrangements(work);
         watchNotified = false; // The owner rearmed the event, or changed folders.
         DirectoryJob directory;
         DetailJob detail;
@@ -13895,11 +13925,15 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
         std::optional<ItemTipJob> itemTip;
         std::optional<InlineTreeJob> treeJob;
         bool haveCatalog = false, haveTypeSearchUnicode=false;
-        bool haveDirectory = false, haveDetail = false, haveWatch = false;
+        bool haveDirectory = false, haveDetail = false, haveWatch = false, arrangementsQueued = false;
         TabBackground::RetiredPayload retired;
         {
             ExclusiveSrwLock lock(work.directoryLock);
-            if (namesLane && !work.directoryJobs.empty()) {
+            if (namesLane && !work.arrangementSaves.empty()) {
+                // Queued after the drain above: the wake stays set and the
+                // next pass saves it before any listing.
+                arrangementsQueued = true;
+            } else if (namesLane && !work.directoryJobs.empty()) {
                 directory = std::move(work.directoryJobs.back());
                 work.directoryJobs.pop_back();
                 haveDirectory = true;
@@ -13963,6 +13997,7 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
             }
         }
         // An idle detail lane keeps no provider folder alive between demands.
+        if (arrangementsQueued) continue;
         if (detailsLane && !haveDetail) sizeBinding.Reset();
         // Hover tips in one listing share its parent binding; a new or forgotten
         // listing releases it as soon as the lane next runs or idles.
@@ -16362,6 +16397,37 @@ bool BagNumber(IPropertyBag* bag, const wchar_t* name, LONG& number) {
     VariantClear(&value);
     return ok;
 }
+// Explorer's binary bag values (Sort) are streams: the view-state bag stores a
+// VT_UNKNOWN IStream as REG_BINARY and returns it as one. A VT_UI1 array is
+// stored as a string, which Explorer cannot read back, so none is written.
+bool BagBlob(IPropertyBag* bag, const wchar_t* name, std::vector<BYTE>& blob) {
+    VARIANT value;
+    if (!ReadBag(bag, name, value)) return false;
+    bool ok = false;
+    ComPtr<IStream> stream;
+    if (value.vt == VT_UNKNOWN && value.punkVal && SUCCEEDED(value.punkVal->QueryInterface(IID_PPV_ARGS(&stream)))) {
+        STATSTG stat{};
+        const LARGE_INTEGER start{};
+        if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) && stat.cbSize.QuadPart <= 0x10000 &&
+            SUCCEEDED(stream->Seek(start, STREAM_SEEK_SET, nullptr))) {
+            blob.resize(static_cast<size_t>(stat.cbSize.QuadPart));
+            ULONG read = 0;
+            ok = blob.empty() || (SUCCEEDED(stream->Read(blob.data(), ULONG(blob.size()), &read)) && read == blob.size());
+        }
+    }
+    VariantClear(&value);
+    if (!ok) blob.clear();
+    return ok;
+}
+bool WriteBagBlob(IPropertyBag* bag, const wchar_t* name, const std::vector<BYTE>& blob) {
+    ComPtr<IStream> stream;
+    stream.Attach(SHCreateMemStream(blob.data(), UINT(blob.size())));
+    if (!stream) return false;
+    VARIANT value; VariantInit(&value);
+    value.vt = VT_UNKNOWN;
+    value.punkVal = stream.Get(); // Borrowed: the bag copies the stream's bytes.
+    return SUCCEEDED(bag->Write(name, &value));
+}
 // The folder type Explorer recorded for this folder (sniffed or chosen);
 // General items when it never recorded one.
 GUID FolderType(PCIDLIST_ABSOLUTE folder) {
@@ -16380,38 +16446,34 @@ bool ReadSaved(PCIDLIST_ABSOLUTE folder, const GUID& type, std::vector<SORTCOLUM
     if (!StringFromGUID2(type, id, ARRAYSIZE(id))) return false;
     const auto bag = Bag(folder, (std::wstring(L"Shell\\") + id).c_str());
     if (!bag) return false;
-    VARIANT value;
-    if (!ReadBag(bag.Get(), L"Sort", value)) return false;
+    std::vector<BYTE> data;
     bool parsed = false;
-    if (value.vt == (VT_ARRAY | VT_UI1) && value.parray && SafeArrayGetDim(value.parray) == 1) {
-        const ULONG size = value.parray->rgsabound[0].cElements;
-        const BYTE* data = nullptr;
-        if (SUCCEEDED(SafeArrayAccessData(value.parray, reinterpret_cast<void**>(const_cast<BYTE**>(&data))))) {
-            constexpr ULONG kHeader = 16, kRecord = sizeof(PROPERTYKEY) + sizeof(DWORD);
-            DWORD count = 0;
-            if (size >= kHeader + sizeof(DWORD)) memcpy(&count, data + kHeader, sizeof(count));
-            if (count <= kMaxShellColumns && size == kHeader + sizeof(DWORD) + count * kRecord) {
-                sort.clear();
-                for (DWORD i = 0; i < count; ++i) {
-                    SORTCOLUMN column{};
-                    const BYTE* record = data + kHeader + sizeof(DWORD) + i * kRecord;
-                    memcpy(&column.propkey, record, sizeof(PROPERTYKEY));
-                    int direction = 0; memcpy(&direction, record + sizeof(PROPERTYKEY), sizeof(direction));
-                    column.direction = direction < 0 ? SORT_DESCENDING : SORT_ASCENDING;
-                    sort.push_back(column);
-                }
-                parsed = true;
+    if (BagBlob(bag.Get(), L"Sort", data)) {
+        constexpr size_t kHeader = 16, kRecord = sizeof(PROPERTYKEY) + sizeof(DWORD);
+        DWORD count = 0;
+        if (data.size() >= kHeader + sizeof(DWORD)) memcpy(&count, data.data() + kHeader, sizeof(count));
+        if (count <= kMaxShellColumns && data.size() == kHeader + sizeof(DWORD) + count * kRecord) {
+            sort.clear();
+            for (DWORD i = 0; i < count; ++i) {
+                SORTCOLUMN column{};
+                const BYTE* record = data.data() + kHeader + sizeof(DWORD) + i * kRecord;
+                memcpy(&column.propkey, record, sizeof(PROPERTYKEY));
+                int direction = 0; memcpy(&direction, record + sizeof(PROPERTYKEY), sizeof(direction));
+                column.direction = direction < 0 ? SORT_DESCENDING : SORT_ASCENDING;
+                sort.push_back(column);
             }
-            SafeArrayUnaccessData(value.parray);
+            parsed = true;
         }
     }
-    VariantClear(&value);
-    if (!parsed) return false;
-    grouping = ShellGroupSpec{};
+    // As Explorer does, a saved grouping applies even when the saved sort is
+    // missing or unreadable (the folder then lists by name).
     LONG grouped = 0, ascending = 1, property = 0;
+    const bool groupSaved = BagNumber(bag.Get(), L"GroupView", grouped);
+    if (!parsed && !groupSaved) return false;
+    if (!parsed) sort.clear();
+    grouping = ShellGroupSpec{};
     std::wstring fmtid;
     GUID key{};
-    BagNumber(bag.Get(), L"GroupView", grouped);
     BagNumber(bag.Get(), L"GroupByDirection", ascending);
     if (grouped && BagText(bag.Get(), L"GroupByKey:FMTID", fmtid) && SUCCEEDED(CLSIDFromString(fmtid.c_str(), &key)) &&
         !IsEqualGUID(key, GUID_NULL) && BagNumber(bag.Get(), L"GroupByKey:PID", property) && property > 0) {
@@ -16460,17 +16522,8 @@ bool WriteSaved(PCIDLIST_ABSOLUTE folder, const SortSpec& sort, const ShellGroup
     columns.insert(columns.end(), sort.secondary.begin(), sort.secondary.end());
     constexpr ULONG kHeader = 16, kRecord = sizeof(PROPERTYKEY) + sizeof(DWORD);
     std::vector<BYTE> blob(kHeader + sizeof(DWORD) + columns.size() * kRecord);
-    VARIANT old;
-    if (ReadBag(bag.Get(), L"Sort", old)) {
-        const BYTE* data = nullptr;
-        if (old.vt == (VT_ARRAY | VT_UI1) && old.parray && SafeArrayGetDim(old.parray) == 1 &&
-            old.parray->rgsabound[0].cElements >= kHeader &&
-            SUCCEEDED(SafeArrayAccessData(old.parray, reinterpret_cast<void**>(const_cast<BYTE**>(&data))))) {
-            memcpy(blob.data(), data, kHeader);
-            SafeArrayUnaccessData(old.parray);
-        }
-        VariantClear(&old);
-    }
+    if (std::vector<BYTE> old; BagBlob(bag.Get(), L"Sort", old) && old.size() >= kHeader)
+        memcpy(blob.data(), old.data(), kHeader);
     const DWORD count = static_cast<DWORD>(columns.size());
     memcpy(blob.data() + kHeader, &count, sizeof(count));
     for (size_t i = 0; i < columns.size(); ++i) {
@@ -16479,18 +16532,9 @@ bool WriteSaved(PCIDLIST_ABSOLUTE folder, const SortSpec& sort, const ShellGroup
         const int direction = columns[i].direction == SORT_DESCENDING ? -1 : 1;
         memcpy(record + sizeof(PROPERTYKEY), &direction, sizeof(direction));
     }
-    VARIANT value; VariantInit(&value);
-    value.vt = VT_ARRAY | VT_UI1;
-    value.parray = SafeArrayCreateVector(VT_UI1, 0, static_cast<ULONG>(blob.size()));
-    if (!value.parray) return false;
-    // Nothing is written unless the whole sort blob is: a partial write would
-    // reopen the folder in an order nobody chose.
-    BYTE* target = nullptr;
-    if (FAILED(SafeArrayAccessData(value.parray, reinterpret_cast<void**>(&target)))) { VariantClear(&value); return false; }
-    memcpy(target, blob.data(), blob.size());
-    SafeArrayUnaccessData(value.parray);
-    bool ok = SUCCEEDED(bag->Write(L"Sort", &value));
-    VariantClear(&value);
+    // One value written whole: a partial write would reopen the folder in an
+    // order nobody chose.
+    bool ok = WriteBagBlob(bag.Get(), L"Sort", blob);
     if (!ok) return false; // Grouping stays as saved with the sort it belongs to.
     // Grouping is switched off while its key is rewritten and on again only
     // once the whole key is saved: a write failing part way leaves the folder
@@ -17277,6 +17321,13 @@ void RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node, bo
         ScheduleInlineTreeBusy(state);
     }
     if (!state.background || !EnsureDirectoryWorker(state)) return;
+    // A Miller column orders itself (its saved or chosen order, resolved on
+    // the names lane), and a re-sort runs on the layout lane: an order that
+    // needs providers is sorted there even when the tab's own folder (This
+    // PC, a folder listed by name) never started it.
+    if ((ownSort || sortOnly || state.grouping.enabled || state.sort.explicitOrder) &&
+        !StartTabWorker(state.background, state.background->layout, DirectoryWorkerProc, THREAD_PRIORITY_BELOW_NORMAL))
+        return;
     InlineTreeJob job;
     job.path = node.path;
     job.scope = node.scope;
@@ -37009,15 +37060,21 @@ void AddMillerSortMenus(HMENU popup, MillerSortChoices& choices) {
 }
 // A column's sort and grouping, saved in its folder's view state
 // (SortForecast::WriteSaved) and re-listed in it, as Explorer will open it.
-void ApplyMillerArrangement(ViewState& state, PCIDLIST_ABSOLUTE folder, const std::wstring& scope,
+void ApplyMillerArrangement(ViewState& state, const SharedPidl& folder, const std::wstring& scope,
                             const std::vector<SORTCOLUMN>& columns, const ShellGroupSpec& grouping) {
     SortSpec sort;
     if (!SortFromColumns(columns, sort)) return;
     // Saved where Explorer keeps it, so Explorer and a later listing open the
     // folder that way; this column re-lists in the choice itself
-    // (InlineTreeNode::chosenSort), not in what is read back.
-    if (folder && !SortForecast::WriteSaved(folder, sort, grouping))
-        Wh_Log(L"[GPU miller] the folder's view state could not be saved");
+    // (InlineTreeNode::chosenSort), not in what is read back. The tab's names
+    // lane writes it (SaveQueuedArrangements), in the order chosen.
+    if (folder && state.background && EnsureDirectoryWorker(state)) {
+        {
+            ExclusiveSrwLock lock(state.background->directoryLock);
+            state.background->arrangementSaves.push_back({folder, sort, grouping});
+        }
+        SetEvent(state.background->directory.wake);
+    } else if (folder) Wh_Log(L"[GPU miller] the folder's view state could not be saved: no names lane");
     auto* node = FindInlineTreeScope(state, scope);
     if (DiagnosticsEnabled())
         Wh_Log(L"[GPU miller] arrangement column=%s found=%d grouped=%d columns=%zu", scope.c_str(), int(node != nullptr),
@@ -37054,7 +37111,7 @@ void ApplyMillerSortChoice(ViewState& state, const MillerSortChoices& choices, U
     } else if (command == kMillerGroupAscending || command == kMillerGroupDescending) {
         grouping.ascending = command == kMillerGroupAscending;
     } else return;
-    ApplyMillerArrangement(state, choices.folder.get(), choices.scope, columns, grouping);
+    ApplyMillerArrangement(state, choices.folder, choices.scope, columns, grouping);
 }
 bool OpenColumnNativeMenu(ViewState& state, POINT screen, bool keyboard);
 void BackgroundContextMenu(ViewState& state, POINT screen, bool keyboard = false) {
@@ -42746,6 +42803,12 @@ void PublishPresentationReceipt(ViewState& state,const std::shared_ptr<Presentat
     receipt->rowRevision=state.presentationRowRevision; receipt->rowOrigin=state.rowTransitionStartedQpc;
     receipt->scrollbars=state.acceptedScrollbars;
     receipt->rowProgress=state.rowTransitionPresentedProgress; receipt->rows=state.rowTransitionActive;
+    if(!state.boundPane && MillerLayout(state)) for(size_t c=0;c<state.miller.columns.size();++c) {
+        if(!MillerPane(state,c)) continue; // The native list's: the receipt's own fields.
+        ColumnBinding bound(state,c);
+        if(bound.Active()) receipt->columnRows.push_back({state.miller.columns[c].scope,
+            state.presentationRowRevision,state.rowTransitionActive});
+    }
     receipt->columnOrigin=state.presentationColumnOrigin; receipt->columns=state.columnTransitionActive;
     receipt->scrollOrigin=state.smoothStartedQpc; receipt->scroll=state.scrollNow;
     receipt->horizontalOrigin=state.horizontalStartedQpc; receipt->horizontal=state.horizontalScroll;
@@ -43148,6 +43211,19 @@ void ConsumePresentation(ViewState& state) {
     if(state.horizontalScrollbarAdmitted && state.horizontalScrollbarAdmittedSequence &&
         receipt->sequence>=state.horizontalScrollbarAdmittedSequence) state.horizontalScrollbarPublished=true;
     state.lastAcceptedPaint=state.presentationAcceptedSequence;
+    // A column's transition ends with the lane's: until then the column
+    // declines hover motion (BeginHoverTransition) and keeps frames running.
+    if(!state.boundPane && MillerLayout(state)) for(size_t c=0;c<state.miller.columns.size();++c) {
+        if(!MillerPane(state,c)) continue;
+        ColumnBinding bound(state,c);
+        if(!bound.Active() || !state.rowTransitionActive) continue;
+        const auto& scope=state.miller.columns[c].scope;
+        for(const auto& presented:receipt->columnRows)
+            if(presented.scope==scope && presented.revision==state.rowSceneRevision) {
+                if(!presented.rows) StopRowTransition(state);
+                break;
+            }
+    }
     if(state.rowTransitionActive && state.rowSceneRevision==receipt->rowRevision) {
         if(!receipt->rows) StopRowTransition(state);
         else {
@@ -51419,7 +51495,7 @@ void ApplyColumnMenuArrangement(std::vector<SORTCOLUMN> columns, const PROPERTYK
     if (grouping.enabled) { grouping.key = groupKey; grouping.ascending = groupAscending != 0; }
     SortFromColumns(columns, t_columnMenu.sort);
     t_columnMenu.grouping = grouping;
-    ApplyMillerArrangement(*state, t_columnMenu.folder.get(), t_columnMenu.scope, columns, grouping);
+    ApplyMillerArrangement(*state, t_columnMenu.folder, t_columnMenu.scope, columns, grouping);
 }
 void DefViewApplyArrangeByHook(void* self, IUnknown* sort, const PROPERTYKEY& groupKey, int groupAscending,
                                const PROPERTYKEY& clicked) {

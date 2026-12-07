@@ -225,6 +225,23 @@ inline std::wstring MakeTree(const std::wstring& fixture,const wchar_t* name) {
     return root;
 }
 
+// What a user types in the rename box to give `item` the new name `leaf`.
+// The box edits the Shell's editing name of the item, which leaves out the
+// extension when this account hides known extensions (the Shell then keeps
+// the extension on commit). Asked of the Shell for this item, never assumed.
+inline std::wstring RenameText(const std::wstring& item,const std::wstring& leaf) {
+    ComPtr<IShellItem> shell; PWSTR editing=nullptr;
+    Check(SUCCEEDED(SHCreateItemFromParsingName(item.c_str(),nullptr,IID_PPV_ARGS(&shell))) &&
+        SUCCEEDED(shell->GetDisplayName(SIGDN_PARENTRELATIVEEDITING,&editing)) && editing,
+        "PRECONDITION: the Shell's editing name of the item");
+    const bool extensionShown=!_wcsicmp(editing,PathFindFileNameW(item.c_str()));
+    CoTaskMemFree(editing);
+    if(extensionShown) return leaf;
+    std::wstring stem=leaf;
+    if(const auto dot=stem.find_last_of(L'.'); dot!=std::wstring::npos && dot) stem.resize(dot);
+    return stem;
+}
+
 } // namespace InlineLive
 
 // Children are GPU-only: the native view never receives a child, a child-only

@@ -41,14 +41,14 @@ inline void WriteZip(const std::wstring& path,const std::vector<std::pair<std::s
     CloseHandle(file);
 }
 // What the Shell lists in a folder (its own enumeration), by display name.
-inline std::vector<std::wstring> ShellNames(PCIDLIST_ABSOLUTE folder) {
+inline std::vector<std::wstring> ShellNames(PCIDLIST_ABSOLUTE folder,SIGDN form=SIGDN_NORMALDISPLAY) {
     ComPtr<IShellItem> item; ComPtr<IEnumShellItems> items;
     Check(SUCCEEDED(SHCreateItemFromIDList(folder,IID_PPV_ARGS(&item))) &&
         SUCCEEDED(item->BindToHandler(nullptr,BHID_EnumItems,IID_PPV_ARGS(&items))),"the Shell's own enumeration");
     std::vector<std::wstring> names;
     for(ComPtr<IShellItem> child; items->Next(1,&child,nullptr)==S_OK; child.Reset()) {
         PWSTR name=nullptr;
-        if(SUCCEEDED(child->GetDisplayName(SIGDN_NORMALDISPLAY,&name))) names.emplace_back(name);
+        if(SUCCEEDED(child->GetDisplayName(form,&name))) names.emplace_back(name);
         CoTaskMemFree(name);
     }
     return names;
@@ -65,13 +65,27 @@ inline std::vector<int> ChildRows(const ViewState& s,int owner) {
         if(s.entries[size_t(i)].treeDepth==depth+1) rows.push_back(i);
     return rows;
 }
+// The names the rows show (EntryLabel), compared with the Shell's own
+// display names: both follow this account's extension setting.
 inline std::vector<std::wstring> ChildNames(const ViewState& s,int owner) {
     std::vector<std::wstring> names;
-    for(int row:ChildRows(s,owner)) names.push_back(s.entries[size_t(row)].name);
+    for(int row:ChildRows(s,owner)) names.push_back(EntryLabel(s.entries[size_t(row)]));
     return names;
 }
+// The child whose own name is `name`: the Shell's parsing name of its item
+// (an archive's or a library's), else its path's leaf. Never its displayed
+// name, which leaves out an extension this account hides.
+inline std::wstring OwnName(const Entry& e) {
+    std::wstring own;
+    PWSTR parsing=nullptr;
+    if(e.shellIdentity && SUCCEEDED(SHGetNameFromIDList(e.shellIdentity.get(),SIGDN_PARENTRELATIVEPARSING,&parsing)) && parsing)
+        own=parsing;
+    CoTaskMemFree(parsing);
+    return own.empty() ? std::wstring(PathFindFileNameW(e.path.c_str())) : own;
+}
 inline int ChildNamed(const ViewState& s,int owner,const wchar_t* name) {
-    for(int row:ChildRows(s,owner)) if(!_wcsicmp(s.entries[size_t(row)].name.c_str(),name)) return row;
+    for(int row:ChildRows(s,owner))
+        if(!_wcsicmp(OwnName(s.entries[size_t(row)]).c_str(),name)) return row;
     return -1;
 }
 inline OwnedPidl Parse(const std::wstring& path) {
@@ -154,14 +168,16 @@ static void TestInlineDirsLiveNamespaceArchive(const std::wstring& fixture) {
         WriteZip(staged,{{"one.txt","1"},{"two.txt","22"},{"dir/three.txt","333"},{"four.txt","4444"}});
         Check(MoveFileExW(staged.c_str(),zip.c_str(),MOVEFILE_REPLACE_EXISTING),"replace the archive");
         {
-            const auto shell=ShellNames(archiveId.get());
+            // The items' own (parsing) names: display names leave out an
+            // extension this account hides.
+            const auto shell=ShellNames(archiveId.get(),SIGDN_PARENTRELATIVEPARSING);
             Check(std::find(shell.begin(),shell.end(),std::wstring(L"four.txt"))!=shell.end(),"PRECONDITION: the Shell lists the rewritten archive");
         }
         // The Shell's report for the archive file, delivered now (FLUSH).
         SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_IDLIST|SHCNF_FLUSH,archiveId.get(),nullptr);
         live.Settle("the archive did not list again");
         if(ChildNamed(s,live.Row(L"pack.zip"),L"four.txt")<0) {
-            const auto shell=ShellNames(archiveId.get());
+            const auto shell=ShellNames(archiveId.get(),SIGDN_PARENTRELATIVEPARSING);
             std::cout<<"ARCHIVE shell lists four.txt="<<(std::find(shell.begin(),shell.end(),L"four.txt")!=shell.end())<<std::endl;
             std::cout<<"ARCHIVE folder="<<Narrow(s.folderPath)<<" tree-folder="<<Narrow(s.inlineTreeFolder)<<" active="<<InlineTreeActive(s)
                 <<" remembered="<<s.inlineTreeMemory.size()<<" rows="<<s.total<<" root="<<s.rootTotal<<std::endl;
@@ -185,7 +201,7 @@ static void TestInlineDirsLiveNamespaceArchive(const std::wstring& fixture) {
         Live open(zip,int(inside.size()));
         open.Settle("the archive opened directly did not list");
         std::vector<std::wstring> own;
-        for(const auto& e:open.state.entries) own.push_back(e.name);
+        for(const auto& e:open.state.entries) own.push_back(EntryLabel(e));
         Check(Sorted(inside)==Sorted(own),"the expanded archive lists differently from the archive opened directly");
     }
     std::cout<<"PASS: an archive expands in place with the Shell's items, nests, keeps identities, answers hover, follows changes and matches the archive opened directly\n";

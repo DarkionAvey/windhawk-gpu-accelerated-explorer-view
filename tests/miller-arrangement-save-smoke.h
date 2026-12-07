@@ -255,3 +255,86 @@ static void TestMillerColumnHoverAfterRegroup(const std::wstring& fixture) {
     g_animateHover = animate;
     std::cout << "PASS: a column's regrouping motion ends with the lane's, and hover in it animates again\n";
 }
+
+// A column whose saved order needs the Shell's providers (Size) opens in a
+// This PC tab, which never starts its layout lane for itself: the column
+// starts it, and lists in its saved order. ViewStateFixture gives the folders
+// on the way empty bags (listed by name); only the fixture folder has a
+// saved sort.
+static void TestMillerColumnStartsLayoutLane(const std::wstring& fixture) {
+    using namespace MillerArrangementSave;
+    ViewStateFixture::Session bags;
+    const auto root = MakeParityTree(fixture, L"miller-column-layout-lane");
+    wchar_t longPath[MAX_PATH * 2]{};
+    Check(GetLongPathNameW(JoinPath(root, L"alpha").c_str(), longPath, ARRAYSIZE(longPath)) > 0,
+        "PRECONDITION: the fixture's long path");
+    const std::wstring target = longPath;
+    const auto folder = Identity(target);
+    bags.Bytes(folder.get(), GenericBag().c_str(), L"Sort",
+        SortBytes({{PKEY_Size, SORT_DESCENDING}, {PKEY_ItemNameDisplay, SORT_DESCENDING}}));
+    MillerOn miller;
+    // This PC's own Shell ID (FOLDERID_ComputerFolder), not a fixed string.
+    PIDLIST_ABSOLUTE computer = nullptr;
+    Check(SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_ComputerFolder, 0, nullptr, &computer)) && computer,
+        "PRECONDITION: This PC");
+    OwnedPidl computerId(computer);
+    PWSTR parsing = nullptr;
+    Check(SUCCEEDED(SHGetNameFromIDList(computer, SIGDN_DESKTOPABSOLUTEPARSING, &parsing)) && parsing,
+        "PRECONDITION: This PC's parsing name");
+    const std::wstring thisPc = parsing; CoTaskMemFree(parsing);
+    // The way to the fixture runs through the user's profile, whose folders
+    // (AppData) may be hidden: show hidden items in this process only, so the
+    // walk does not depend on them. Windows' own setting is not changed.
+    StyleFixture::Session style; StyleFixture::showHidden = true;
+    InlineLive::Live live(thisPc, -1);
+    auto& s = live.state;
+    Check(s.thisPcGpu, "PRECONDITION: This PC did not open as This PC");
+    Check(s.visibility.showHidden, "PRECONDITION: the view does not show hidden items in this process");
+    FOLDERSETTINGS list{FVM_LIST, FWF_NOBROWSERVIEWSTATE};
+    Check(SUCCEEDED(live.host.browser->SetFolderSettings(&list)) && s.folderView &&
+        SUCCEEDED(s.folderView->SetCurrentViewMode(FVM_LIST)), "PRECONDITION: This PC's view takes List");
+    RefreshNativeViewMode(s, true); ApplyNativePresentation(s); FinishColumnTransition(s); StopRowTransition(s);
+    Check(MillerLayout(s), "PRECONDITION: List did not present Miller columns in This PC");
+    Check(!s.background || !s.background->layout.thread, "PRECONDITION: This PC started its layout lane");
+    const auto rowIn = [&](size_t column, const std::wstring& path) {
+        ColumnBinding bound(s, column, true);
+        for (int i = 0; i < s.total && size_t(i) < s.entries.size(); ++i)
+            if (!_wcsicmp(s.entries[size_t(i)].path.c_str(), path.c_str())) return i;
+        return -1;
+    };
+    // The drive, each folder on the way, then the fixture folder.
+    std::vector<std::wstring> way{target.substr(0, 3)};
+    for (size_t slash = target.find(L'\\', 3); ; slash = target.find(L'\\', slash + 1)) {
+        way.push_back(target.substr(0, slash));
+        if (slash == std::wstring::npos) break;
+    }
+    for (size_t c = 0; c < way.size(); ++c) {
+        const int row = rowIn(c, way[c]);
+        if (row < 0) { ColumnBinding b(s, c, true); std::wcout << L"WAY missing " << way[c] << L" column=" << c << L" rows=" << s.entries.size() << L" loaded=" << s.loaded << std::endl; for (const auto& e : s.entries) std::wcout << L"  " << e.path << std::endl; }
+        Check(row >= 0, "PRECONDITION: a folder on the way to the fixture is not listed");
+        OpenMillerFolder(s, c, row);
+        if (c + 1 == way.size())
+            // Judged when the column asks for its listing, not after a deadline.
+            Check(s.background && s.background->layout.thread != nullptr,
+                "a column sorted by Size has no layout lane to sort it in a This PC tab");
+        live.Settle("a column on the way did not list");
+    }
+    Check(s.miller.columns.size() == way.size() + 1, "PRECONDITION: the fixture folder did not open as a column");
+    ColumnBinding bound(s, way.size(), true);
+    const auto& shown = s.displayedSort;
+    Check(shown.explicitOrder && SameKey(shown.key, PKEY_Size) && shown.direction == SORT_DESCENDING,
+        "the column did not open with its saved Size order");
+    // Independent expectation: the files' own sizes, largest first.
+    ULONGLONG previous = ~0ull; size_t files = 0;
+    for (int i = 0; i < s.total && size_t(i) < s.entries.size(); ++i) {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        Check(GetFileAttributesExW(s.entries[size_t(i)].path.c_str(), GetFileExInfoStandard, &data),
+            "PRECONDITION: a listed item has no file attributes");
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const ULONGLONG size = (ULONGLONG(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        Check(size <= previous, "the column's files are not listed largest first");
+        previous = size; ++files;
+    }
+    Check(files > 1, "PRECONDITION: the column has too few files to order");
+    std::cout << "PASS: a column that sorts by Size in a This PC tab starts the layout lane and lists in that order\n";
+}

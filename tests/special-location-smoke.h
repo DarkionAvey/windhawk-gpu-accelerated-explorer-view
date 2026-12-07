@@ -172,9 +172,14 @@ static void TestThisPcExpandedChanges(const std::wstring& fixture) {
     PWSTR parsing=nullptr;
     Check(SUCCEEDED(SHGetNameFromIDList(computer,SIGDN_DESKTOPABSOLUTEPARSING,&parsing)) && parsing,"PRECONDITION: This PC's parsing name");
     const std::wstring thisPc=parsing; CoTaskMemFree(parsing);
+    // The way to the fixture runs through the user's profile, whose folders
+    // (AppData) may be hidden: show hidden items in this process only, so the
+    // walk does not depend on them. Windows' own setting is not changed.
+    StyleFixture::Session style; StyleFixture::showHidden=true;
     Live live(thisPc,-1);
     auto& s=live.state;
     Check(s.thisPcGpu,"PRECONDITION: This PC did not open as This PC");
+    Check(s.visibility.showHidden,"PRECONDITION: the view does not show hidden items in this process");
     // Its drive, then each folder down to alpha.
     std::wstring path=alpha.substr(0,3); // "X:\"
     int row=RowAt(s,path);
@@ -184,6 +189,7 @@ static void TestThisPcExpandedChanges(const std::wstring& fixture) {
         const size_t slash=alpha.find(L'\\',at);
         path=alpha.substr(0,slash==std::wstring::npos ? alpha.size() : slash);
         row=RowAt(s,path);
+        if(row<0) { std::wcout<<L"WAY missing "<<path<<L" rows="<<s.entries.size()<<std::endl; for(const auto& e:s.entries) std::wcout<<L"  "<<e.treeDepth<<L" "<<e.path<<std::endl; }
         Check(row>=0,"PRECONDITION: a folder on the way to the fixture is not listed");
         InlineNamespace::Expand(live,row,"a folder on the way to the fixture did not list");
         at=slash==std::wstring::npos ? alpha.size() : slash+1;

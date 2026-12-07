@@ -28,7 +28,7 @@ static void TestInlineDirsLiveRename(const std::wstring& fixture) {
     auto& s=live.state;
     live.Open(L"alpha"); live.Open(L"alpha\\sub"); live.Open(L"gamma");
     // One item two levels deep: its own folder's Shell rename.
-    RenameSet(live,{L"alpha\\sub\\deep.txt"},L"renamed.txt");
+    RenameSet(live,{L"alpha\\sub\\deep.txt"},RenameText(live.Path(L"alpha\\sub\\deep.txt"),L"renamed.txt").c_str());
     // SetNameOf has completed when FinishRename returns.
     Check(std::filesystem::exists(live.Path(L"alpha\\sub\\renamed.txt")),
         "the item inside the expanded folder was not renamed on disk");
