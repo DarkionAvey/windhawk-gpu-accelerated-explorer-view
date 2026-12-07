@@ -1,5 +1,9 @@
  # Changelog
 
+## 1.1.35
+- **FIXED** In Miller columns other than the first, a slow second click on a selected name did not start a rename, as it does in Explorer and in the first column.
+- **FIXED** In folders where upper- and lower-case names are different items (case-sensitive folders), two folders such as "Report" and "report" could be mixed up: opening, closing or expanding one could act on the other, a column could reuse the other folder's list, and renaming one could also rename rows of the other. Changing only the case of a name and then changing it back is now kept too. Expanding or collapsing one of them no longer moves the other from the wrong place. Going from one to the other now lists the new folder instead of keeping the old rows, and cached rows, details and expanded folders of one are no longer shown for the other. Opening "report" no longer opens "REPORT", and selecting it no longer moves the selection to "REPORT". Explorer's own commands (Enter, the item menu) now act on the item you selected, not on the other one.  Renaming an expanded folder twice in a row (for example only changing its case and back) no longer renames the other folder too, no longer leaves a folder that never finishes loading, and no longer crashes.
+
 ## 1.1.34
 - **IMPROVED** Choosing Sort by or Group by in a column's menu closes the menu right away: the choice is saved to the folder in the background, in the order you made it, instead of while the menu waits. Slow or network folders no longer hold the menu open.
 
