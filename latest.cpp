@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.35
+// @version         1.1.36
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -2455,6 +2455,7 @@ struct ShellClickPolicy {
     bool underlineHot = false, underlineCold = false;
     bool checkSelect = false;
     bool itemTips = true; // Folder Options: "Show pop-up description for folder and desktop items".
+    bool iconsOnly = false; // Folder Options: "Always show icons, never thumbnails".
 };
 // Explorer's View > Compact view. Native compact Details rows measured
 // 27 px against 37 px (125% scale, Windows 11), with unchanged text. List
@@ -2470,9 +2471,10 @@ bool ReadCompactMode() {
 }
 ShellClickPolicy ReadShellClickPolicy() {
     SHELLSTATE settings{}; settings.fDoubleClickInWebView = -1;
-    SHGetSetSettings(&settings,SSF_DOUBLECLICKINWEBVIEW | SSF_AUTOCHECKSELECT | SSF_SHOWINFOTIP,FALSE);
+    SHGetSetSettings(&settings,SSF_DOUBLECLICKINWEBVIEW | SSF_AUTOCHECKSELECT | SSF_SHOWINFOTIP | SSF_ICONSONLY,FALSE);
     ShellClickPolicy policy;
     policy.itemTips = settings.fShowInfoTip != 0;
+    policy.iconsOnly = settings.fIconsOnly != 0;
     policy.checkSelect = settings.fAutoCheckSelect != 0;
     policy.singleClick = !settings.fDoubleClickInWebView;
     if (!policy.singleClick) return policy;
@@ -2793,6 +2795,7 @@ struct IconJob {
     unsigned viewportPriority = 0; // Visible demand precedes overscan within each independent lane.
     std::shared_ptr<std::atomic<bool>> cancelled;
     bool allowThumbnail = false;
+    bool folderPreview = false; // Ask the Shell for the folder's finished artwork.
     SharedPidl shellIdentity;
     std::wstring extension;
     int dpi = 96;
@@ -4546,6 +4549,9 @@ struct PresentationItems {
 struct IconKeyContext {
     UINT size=32;
     bool gridView=false, thumbnails=false;
+    // Folder content previews: thumbnail layouts, unless Explorer shows
+    // icons only. The Shell composes the preview from the folder's contents.
+    bool folderPreviews=false;
     bool operator==(const IconKeyContext&) const = default;
 };
 // The owner's last captured viewport row. Unchanged rows are shared by the
@@ -5338,12 +5344,22 @@ struct ViewState : FolderModel {
     // Coalesce Shell notifications; no per-item enumeration or Shell provider
     // calls are permitted inside a notification window message.
     bool shellIconsDirty = false;
+    // Diagnostics only: UPDATEIMAGE broadcasts since the last full icon
+    // invalidation, the time of that invalidation, and how many invalidations
+    // in a row cancelled a first load (a record that had no artwork yet).
+    unsigned shellImageEvents = 0;
+    ULONGLONG shellIconsInvalidatedAt = 0;
+    unsigned shellFirstLoadLossStreak = 0;
     bool shellAssociationsDirty = false;
     bool shellDriveDirty = false;
     // A hotplug event can precede the native This PC row update. Follow up
     // twice on the existing idle timer rather than waiting for the 60s probe.
     bool shellItemOverflow = false;
     std::vector<std::wstring> shellUpdatedItems;
+    // Listed folders whose contents changed below them. Only their content
+    // previews are stale; their details and sizes are not re-queried here.
+    std::vector<std::wstring> shellPreviewFolders;
+    bool shellPreviewOverflow = false;
     ULONGLONG shellVisualChangeAt = 0;
     ULONG systemNotifyRegistration = 0;
     // Reuse one genuine Shell default-folder icon across visited folders
@@ -6616,7 +6632,10 @@ bool MiddleTrimmedText(const ViewState& state, bool filename, bool bodyText) {
     if (filename) return ViewOptionEnabled(state, g_middleEllipsis);
     return bodyText && g_middleEllipsis.load(std::memory_order_relaxed) == ViewOption::AlwaysOn;
 }
+// Explorer's "Always show icons, never thumbnails" turns off file thumbnails
+// and folder content previews in every layout, as in Explorer.
 bool FileThumbnails(const ViewState& state) {
+    if (state.clickPolicy.iconsOnly) return false;
     return state.gridView ? state.layoutNativeMode != FVM_SMALLICON :
         g_listThumbnails.load(std::memory_order_relaxed);
 }
@@ -10331,13 +10350,20 @@ IconPixels LoadShellItemIcon(IWICImagingFactory* factory, const IconJob& job,
         const bool thumbnailItem = job.allowThumbnail && (!job.shellIdentity ||
             (SUCCEEDED(item.As(&shellItem)) && SUCCEEDED(shellItem->GetAttributes(SFGAO_STREAM, &content)) &&
              (content & SFGAO_STREAM)));
-        if (thumbnailItem) {
+        if (job.folderPreview) {
+            // The Shell's default request returns the folder's composed
+            // content preview, or its own icon (custom icons included) when
+            // it has none. THUMBNAILONLY fails for folders on a cold first
+            // request (STG_E_FILENOTFOUND, measured in 1.1.36). Folder art is
+            // finished: no extension decoration, no photo framing.
+            hr = item->GetImage(size,SIIGBF_BIGGERSIZEOK,&raw);
+        } else if (thumbnailItem) {
             hr = item->GetImage(size,static_cast<SIIGBF>(SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK),&raw);
             thumbnail = SUCCEEDED(hr) && raw;
             if (!thumbnail && raw) { DeleteObject(raw); raw=nullptr; }
         }
-        if (!thumbnail && thumbnailOnly) { if(status) *status=hr; return {}; }
-        if (!thumbnail) hr = item->GetImage(size,
+        if (!thumbnail && thumbnailOnly && !job.folderPreview) { if(status) *status=hr; return {}; }
+        if (!thumbnail && !job.folderPreview) hr = item->GetImage(size,
             static_cast<SIIGBF>(SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK),&raw);
     }
     std::unique_ptr<std::remove_pointer_t<HBITMAP>, decltype(&DeleteObject)> bitmap(raw, DeleteObject);
@@ -10352,6 +10378,15 @@ IconPixels LoadShellItemIcon(IWICImagingFactory* factory, const IconJob& job,
     if (FAILED(hr) || !source) { if (status) *status = FAILED(hr) ? hr : E_FAIL; return {}; }
     auto pixels = DecodeIconPixels(factory, source.Get(), status, job.pixelSize,
         4ULL*job.pixelSize*job.pixelSize);
+    // A decoded bitmap with no visible pixel draws nothing. Report a failure
+    // so that the caller's icon fallback runs.
+    if (pixels.Ready()) {
+        const auto bounds=IconAlphaBounds(pixels);
+        if (bounds.right<=bounds.left || bounds.bottom<=bounds.top) {
+            if (status) *status=E_FAIL;
+            return {};
+        }
+    }
     if (!thumbnail || !pixels.Ready() || !IconJobCurrent(*lane.owner,job)) return pixels;
     PipelineScope pipeline(*lane.owner,L"worker.thumbnail.decorate",job.requestId,job.token);
     const auto epoch = g_shellAssociationEpoch.load(std::memory_order_acquire);
@@ -10479,7 +10514,7 @@ DWORD WINAPI IconWorkerProc(LPVOID context) {
             // Ask the factory for genuine thumbnails only. Some icon-only results
             // contain a provider-drawn frame around tiny centered artwork; alpha
             // bounds cannot distinguish that frame from the icon. Prefer HICONs.
-            if (memoryReady && job.allowThumbnail && !job.useAttributes && IconJobCurrent(work, job))
+            if (memoryReady && (job.allowThumbnail || job.folderPreview) && !job.useAttributes && IconJobCurrent(work, job))
                 pixels = LoadShellItemIcon(factory.Get(), job, lane, &decodeResult, true);
             SHFILEINFOW info{};
             bool haveIndex = false;
@@ -10494,11 +10529,15 @@ DWORD WINAPI IconWorkerProc(LPVOID context) {
                     job.useAttributes ? job.attributes : 0, &info, sizeof(info),
                     flags | (job.shellIdentity && !job.useAttributes ? SHGFI_PIDL : 0)) != 0;
             icon.reset(info.hIcon);
+            // Keep SHGetFileInfoW's own icon until the image-list icon shows
+            // visible pixels; an image-list entry can decode fully transparent.
+            std::unique_ptr<std::remove_pointer_t<HICON>, decltype(&DestroyIcon)> firstIcon(nullptr, DestroyIcon);
             UINT decodeSize=job.pixelSize;
             if (memoryReady && !pixels.Ready() && haveIndex && IconJobCurrent(work, job)) {
                 ComPtr<IImageList> images;
                 HICON large = nullptr;
                 if (SUCCEEDED(ShellImageListForSize(job.pixelSize, images)) && SUCCEEDED(images->GetIcon(info.iIcon, ILD_TRANSPARENT, &large))) {
+                    firstIcon.reset(icon.release());
                     icon.reset(large);
                     int width=0,height=0;
                     if(SUCCEEDED(images->GetIconSize(&width,&height)) && width>0 && height>0)
@@ -10507,6 +10546,12 @@ DWORD WINAPI IconWorkerProc(LPVOID context) {
             }
             if (memoryReady && !pixels.Ready() && IconJobCurrent(work, job))
                 pixels = DecodeShellIcon(factory.Get(), icon.get(), &decodeResult, decodeSize, true);
+            if (memoryReady && !pixels.Ready() && firstIcon && IconJobCurrent(work, job)) {
+                if (g_perf.load(std::memory_order_relaxed))
+                    Wh_Log(L"[GPU icons] image-list icon %d empty; using SHGetFileInfoW icon path=%s",
+                        info.iIcon, job.path.c_str());
+                pixels = DecodeShellIcon(factory.Get(), firstIcon.get(), &decodeResult, job.pixelSize, true);
+            }
             if (memoryReady && !pixels.Ready() && !job.useAttributes && IconJobCurrent(work, job)) {
                 auto fallback=job; fallback.allowThumbnail=false;
                 pixels = LoadShellItemIcon(factory.Get(), fallback, lane, &decodeResult);
@@ -10730,13 +10775,32 @@ UINT IconRequestSize(const ViewState& state) {
     return ImageTierFor(desired,limit,ShellImageListSides());
 }
 IconKeyContext MakeIconKeyContext(const ViewState& state) {
-    return {IconRequestSize(state),state.gridView,FileThumbnails(state)};
+    const bool thumbnails=FileThumbnails(state);
+    return {IconRequestSize(state),state.gridView,thumbnails,thumbnails};
 }
+// The drag pile shows grid artwork: thumbnails and folder previews, unless
+// Explorer shows icons only.
+IconKeyContext DragIconKeyContext(const ViewState& state, UINT size) {
+    const bool thumbnails=!state.clickPolicy.iconsOnly;
+    return {size,true,thumbnails,thumbnails};
+}
+// Ordinary filesystem folders only. Drive roots and virtual containers keep
+// their provider icons; the Shell previews neither as folder contents.
+bool FolderPreviewEntry(const IconKeyContext& context, const Entry& e) {
+    return context.folderPreviews && e.folder && IsTargetPath(e.path) && !PathIsRootW(e.path.c_str());
+}
+// A folder preview is cached apart from the folder's icon, so neither can
+// stand in for the other when Explorer's icons-only preference changes.
+std::wstring FolderPreviewKey(std::wstring_view path) { return L"preview:" + std::wstring(path); }
 std::wstring IconKey(const IconKeyContext& context, const Entry& e, std::wstring& lookup,
                      bool& useAttrs, bool associationOnly = false, UINT previewLimit = 0) {
     auto key = IconKey(e, lookup, useAttrs, associationOnly);
     const bool thumbnail = !e.folder && context.thumbnails;
-    if (!associationOnly && ((e.shellIdentity && e.path.starts_with(L"windhawk:pidl:")) ||
+    if (!associationOnly && FolderPreviewEntry(context, e)) {
+        lookup = e.path;
+        key = FolderPreviewKey(e.path);
+        useAttrs = false;
+    } else if (!associationOnly && ((e.shellIdentity && e.path.starts_with(L"windhawk:pidl:")) ||
         thumbnail)) {
         // A thumbnail is per item, unlike its immediate shared filetype icon.
         // The same provider lane supplies either result, with identical
@@ -25251,7 +25315,7 @@ bool RequestEntryIcon(ViewState& state, const Entry& entry, bool associationOnly
     bool attributes = false;
     auto context=MakeIconKeyContext(state);
     if(sizeOverride) context.size=sizeOverride;
-    if(dragThumbnail) {context.gridView=true; context.thumbnails=true;}
+    if(dragThumbnail) context=DragIconKeyContext(state,context.size);
     const std::wstring key = IconKey(context, entry, path, attributes, associationOnly,preview ? 256 : 0);
     auto record = FindIconRecord(state, key);
     if (record && ((!record->needsRefresh && (record->resolved || record->pixels.Ready() || record->bitmap)) ||
@@ -25259,7 +25323,10 @@ bool RequestEntryIcon(ViewState& state, const Entry& entry, bool associationOnly
     // Budget decoded pixels plus a GPU copy instead of forcing every namespace
     // through a 256-item cliff. A 790-item folder of small icons fits cheaply;
     // large thumbnails still respect this tab's existing adaptive RAM budget.
-    const bool thumbnail = !associationOnly && (dragThumbnail ? !entry.folder:UsesThumbnails(state,entry));
+    const bool folderPreview = !associationOnly && FolderPreviewEntry(context, entry);
+    // Folder previews are scaled images, like thumbnails: tiers may share them.
+    const bool thumbnail = folderPreview ||
+        (!associationOnly && (dragThumbnail ? !entry.folder && context.thumbnails:UsesThumbnails(state,entry)));
     const size_t side = ImageKeySize(key);
     std::wstring cachedKey;
     auto* cached=FindIconRecord(state,key,true,false,&cachedKey);
@@ -25284,7 +25351,8 @@ bool RequestEntryIcon(ViewState& state, const Entry& entry, bool associationOnly
         2*key.size()*sizeof(wchar_t) + 8*side*side + 65536;
     IconJob job{state.hwnd, state.iconToken, key, path, 0, attributes,
         static_cast<DWORD>(entry.folder && attributes ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL)};
-    job.allowThumbnail = thumbnail;
+    job.allowThumbnail = thumbnail && !folderPreview;
+    job.folderPreview = folderPreview;
     job.pixelSize = static_cast<UINT>(side);
     if (job.allowThumbnail) {
         job.extension = PathFindExtensionW(entry.name.c_str());
@@ -25516,7 +25584,7 @@ void RequestVisibleIcons(ViewState& state) {
     std::vector<IconCache::value_type*> evictions; // One eviction scan per viewport, not per requested icon.
     const bool dragging=state.dragPreview && state.dragPreviewEpoch==state.mouseFolderEpoch;
     if(dragging) {
-        const IconKeyContext context{state.dragPreviewSize,true,true};
+        const IconKeyContext context=DragIconKeyContext(state,state.dragPreviewSize);
         std::wstring path; bool attrs=false;
         for(size_t i=0;i<state.dragPreview->imageCount;++i)
             wanted.try_emplace(IconKey(context,state.dragPreviewEntries[i],path,attrs),0);
@@ -39625,7 +39693,7 @@ void PublishDragPreview(ViewState& state) {
 
 void RefreshDragPreview(ViewState& state) {
     if(!state.dragPreview || state.dragPreviewEpoch!=state.mouseFolderEpoch) return;
-    const IconKeyContext context{state.dragPreviewSize,true,true};
+    const IconKeyContext context=DragIconKeyContext(state,state.dragPreviewSize);
     bool changed=false;
     for(size_t i=0;i<state.dragPreview->imageCount;++i) {
         const auto& entry=state.dragPreviewEntries[i];
@@ -42015,6 +42083,27 @@ void ProbeNativeSelectionOnIdle(ViewState& state, ULONGLONG now) {
 // update invalidates this tab's icon cache rather than guessing
 // which rows use that system index. This only schedules VISIBLE icon jobs.
 void InvalidateShellIcons(ViewState& state) {
+    if (g_perf.load(std::memory_order_relaxed)) {
+        // Evidence for lost first loads: a request in flight for a record
+        // that has never shown artwork is cancelled here. A rising streak
+        // means invalidations arrive before first loads can finish.
+        size_t firstLoads = 0, inFlight = 0, unresolved = 0;
+        for (const auto& [key,record] : state.icons) {
+            const bool artwork = record.bitmap || record.pixels.Ready();
+            if (record.pending) ++inFlight;
+            if (record.pending && !artwork) ++firstLoads;
+            if (!record.resolved && !artwork) ++unresolved;
+        }
+        state.shellFirstLoadLossStreak = firstLoads ? state.shellFirstLoadLossStreak + 1 : 0;
+        const ULONGLONG now = GetTickCount64();
+        Wh_Log(L"[GPU Shell] invalidate-all events=%u sincePrevious=%llu ms records=%zu "
+            L"inFlight=%zu firstLoadsCancelled=%zu unresolvedNoArtwork=%zu lossStreak=%u tab=%p",
+            state.shellImageEvents, state.shellIconsInvalidatedAt ? now - state.shellIconsInvalidatedAt : 0,
+            state.icons.size(), inFlight, firstLoads, unresolved, state.shellFirstLoadLossStreak,
+            state.activeTabHost);
+        state.shellIconsInvalidatedAt = now;
+    }
+    state.shellImageEvents = 0;
     CancelDepartedIconJobs(state, ++state.iconToken, true);
     // Status glyph resources share the Shell's image invalidation contract.
     // Only status cells hold decoded Shell images; text properties do not
@@ -42046,16 +42135,18 @@ void InvalidateShellIcons(ViewState& state) {
 void InvalidateShellIconKey(ViewState& state, const std::wstring& key) {
     CancelDepartedIconJobs(state,state.iconToken,false,key);
     const std::wstring base(BaseIconKey(key));
-    VisitImageTiers([&](UINT size) {
-        const auto variant=SizedImageKey(base,size);
+    const auto invalidate=[&](const std::wstring& variant) {
         const auto found = state.icons.find(variant);
         if (found != state.icons.end()) {
             auto& record=found->second;
             record.pending=false; record.resolved=false; record.needsRefresh=true;
             record.failures=0; record.sourceLimited=false;
         }
-        return true;
-    });
+    };
+    VisitImageTiers([&](UINT size) { invalidate(SizedImageKey(base,size)); return true; });
+    // List-view thumbnails tag the 32px tier too (see IconKey). The bare
+    // 32px key above is the per-file icon. Invalidate both records.
+    invalidate(L"@32|"+base);
 }
 
 // An UPDATEITEM is an item-specific hint. It is NOT license to enumerate the
@@ -42098,6 +42189,21 @@ void QueueShellItemUpdate(ViewState& state, const std::wstring& path) {
     state.shellVisualChangeAt = GetTickCount64();
 }
 
+// A change below a listed folder can change its content preview. Coalesce by
+// folder; a busy subtree marks the same row once per window.
+void QueueFolderPreviewUpdate(ViewState& state, const std::wstring& path) {
+    if (!state.inScope || path.empty() || GpuRowForNativePath(state, path) < 0) return;
+    if (std::find(state.shellPreviewFolders.begin(), state.shellPreviewFolders.end(), path) ==
+            state.shellPreviewFolders.end()) {
+        if (state.shellPreviewOverflow) return;
+        if (state.shellPreviewFolders.size() >= kMaxCoalescedShellItems) {
+            state.shellPreviewOverflow = true; // Every listed preview is stale.
+            state.shellPreviewFolders.clear();
+        } else state.shellPreviewFolders.push_back(path);
+    }
+    state.shellVisualChangeAt = GetTickCount64();
+}
+
 // Free-space hints do not imply a changed namespace. Coalesce them separately
 // from native settings/icon work so inactive tabs and active animations can
 // submit capacity I/O without touching the Shell view or waiting on its STA.
@@ -42118,6 +42224,7 @@ void QueueSystemShellChange(ViewState& state, LONG event) {
         SHCNE_DRIVEREMOVED | SHCNE_MEDIAINSERTED | SHCNE_MEDIAREMOVED);
     if (!visual) return;
     state.shellIconsDirty |= (visual & SHCNE_UPDATEIMAGE) != 0;
+    if (visual & SHCNE_UPDATEIMAGE) ++state.shellImageEvents;
     state.shellAssociationsDirty |= (visual & SHCNE_ASSOCCHANGED) != 0;
     state.shellDriveDirty |= (visual & (SHCNE_DRIVEADD | SHCNE_DRIVEREMOVED |
         SHCNE_MEDIAINSERTED | SHCNE_MEDIAREMOVED)) != 0;
@@ -42130,7 +42237,8 @@ void QueueSystemShellChange(ViewState& state, LONG event) {
 void FlushShellChangeHints(ViewState& state, ULONGLONG now) {
     if (!state.shellIconsDirty && !state.shellAssociationsDirty &&
         !state.shellDriveDirty && !state.shellItemOverflow &&
-        state.shellUpdatedItems.empty()) return;
+        state.shellUpdatedItems.empty() && state.shellPreviewFolders.empty() &&
+        !state.shellPreviewOverflow) return;
     if (now - state.shellVisualChangeAt < kShellVisualCoalesceMs) return;
     const bool assoc = std::exchange(state.shellAssociationsDirty, false);
     const bool icons = std::exchange(state.shellIconsDirty, false) || assoc;
@@ -42138,7 +42246,26 @@ void FlushShellChangeHints(ViewState& state, ULONGLONG now) {
     const bool overflow = std::exchange(state.shellItemOverflow, false);
     auto items = std::move(state.shellUpdatedItems);
     state.shellUpdatedItems.clear();
+    auto previewFolders = std::move(state.shellPreviewFolders);
+    state.shellPreviewFolders.clear();
+    const bool previewOverflow = std::exchange(state.shellPreviewOverflow, false);
     if (icons) InvalidateShellIcons(state);
+    else if (previewOverflow || !previewFolders.empty()) {
+        // Mark stale previews; old artwork stays drawn until its replacement
+        // arrives. Visible demand owns the next extraction.
+        if (previewOverflow) {
+            for (auto& [key,record] : state.icons) if (BaseIconKey(key).starts_with(L"preview:")) {
+                CancelDepartedIconJobs(state,state.iconToken,false,key);
+                record.pending=false; record.resolved=false; record.needsRefresh=true;
+                record.failures=0; record.sourceLimited=false;
+            }
+        }
+        for (const auto& folder : previewFolders) InvalidateShellIconKey(state, FolderPreviewKey(folder));
+        if (state.visible && PresentationVisible(state)) {
+            RequestVisibleIcons(state);
+            Redraw(state);
+        }
+    }
     if (assoc) {
         InvalidateColumnCatalog(state);
         // Column epochs invalidate cached type and Shell-property strings
@@ -42218,6 +42345,7 @@ void FlushShellChangeHints(ViewState& state, ULONGLONG now) {
             const auto key = IconKey(entry, lookup, useAttrs);
             InvalidateShellIconKey(state, key);
             if (key != entry.path) InvalidateShellIconKey(state, entry.path);
+            if (entry.folder) InvalidateShellIconKey(state, FolderPreviewKey(entry.path));
             // Sync providers report state changes as item updates.
             InvalidateShellIconKey(state, OverlayQueryKey(entry));
             // A type icon can be shared by many visible rows. The lookup is
@@ -45400,7 +45528,9 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             NoteInlineTreeChange(*s, created, renamed,
                 (event & (SHCNE_DELETE | SHCNE_RMDIR | SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER)) != 0);
         }
-        if (s && (structural || (event & SHCNE_UPDATEITEM)) && FolderSizesUsed(*s)) {
+        const bool folderSizes = s && FolderSizesUsed(*s);
+        const bool folderPreviews = s && MakeIconKeyContext(*s).folderPreviews;
+        if (s && (structural || (event & SHCNE_UPDATEITEM)) && (folderSizes || folderPreviews)) {
             // A change below a listed folder changes that row's contents and
             // provider-backed size, though not this folder's membership.
             std::wstring root = s->directoryWatch && !s->directoryWatch->path.empty() ?
@@ -45410,7 +45540,11 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 if (root.size() < 2 || path.size() <= root.size() ||
                     path.compare(0, root.size(), root) != 0) return;
                 const size_t end = path.find(L'\\', root.size());
-                if (end != std::wstring::npos) QueueShellItemUpdate(*s, path.substr(0, end));
+                if (end == std::wstring::npos) return;
+                // Folder sizes re-query the row; a content preview alone only
+                // re-extracts that folder's artwork.
+                if (folderSizes) QueueShellItemUpdate(*s, path.substr(0, end));
+                else QueueFolderPreviewUpdate(*s, path.substr(0, end));
             };
             containingRow(created);
             auto nestedStorage = std::make_unique<ShellPathStorage>();

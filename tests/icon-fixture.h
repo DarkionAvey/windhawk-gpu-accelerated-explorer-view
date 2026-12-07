@@ -94,6 +94,8 @@ struct Session {
 namespace FramedIconFixture {
 inline std::wstring path;
 inline std::atomic<unsigned> icons{0},thumbnails{0};
+// The provider answers with a bitmap that has no visible pixel.
+inline std::atomic<bool> transparent{false};
 class Factory final : public IShellItemImageFactory {
     std::atomic<ULONG> refs{1};
 public:
@@ -106,7 +108,7 @@ public:
     ULONG STDMETHODCALLTYPE Release() override {const auto n=--refs; if(!n) delete this; return n;}
     HRESULT STDMETHODCALLTYPE GetImage(SIZE size,SIIGBF flags,HBITMAP* output) override {
         if(!output) return E_POINTER; *output=nullptr;
-        if(flags&SIIGBF_THUMBNAILONLY) {++thumbnails;return E_FAIL;}
+        if(flags&SIIGBF_THUMBNAILONLY) {++thumbnails; if(!transparent) return E_FAIL;}
         ++icons; if(size.cx<=0 || size.cy<=0) return E_INVALIDARG;
         BITMAPINFO info{}; info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
         info.bmiHeader.biWidth=size.cx; info.bmiHeader.biHeight=-size.cy;
@@ -114,6 +116,7 @@ public:
         void* bits=nullptr; *output=CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&bits,nullptr,0);
         if(!*output || !bits) return E_OUTOFMEMORY;
         auto* pixels=static_cast<DWORD*>(bits); std::fill_n(pixels,size_t(size.cx)*size.cy,0);
+        if(transparent) return S_OK;
         for(int y=0;y<size.cy;++y) for(int x=0;x<size.cx;++x)
             if(x==0 || y==0 || x==size.cx-1 || y==size.cy-1 ||
                 (abs(x-size.cx/2)<8 && abs(y-size.cy/2)<6)) pixels[size_t(y)*size.cx+x]=0xFF7090C0;
@@ -124,9 +127,11 @@ public:
 
 namespace IconFixture {
 inline HANDLE gate = nullptr;
-inline std::atomic<unsigned> blocked{0};
+inline std::atomic<unsigned> blocked{0}, slowCalls{0};
 inline std::atomic<unsigned> transientCalls{0}, permanentCalls{0};
 inline std::atomic<bool> enabled{false}, blockAll{false};
+// System image-list index returned for "emptylist" items (-1: none).
+inline int emptyImage = -1;
 inline DWORD_PTR WINAPI FileInfo(LPCWSTR path, DWORD attributes, SHFILEINFOW* info, UINT size, UINT flags) {
     const bool synthetic = !(flags & SHGFI_PIDL) && path && std::wstring_view(path).starts_with(L"wh-icon-test:");
     if (enabled.load() && (flags & SHGFI_ICON) &&
@@ -136,10 +141,11 @@ inline DWORD_PTR WINAPI FileInfo(LPCWSTR path, DWORD attributes, SHFILEINFOW* in
         if (synthetic && name.find(L"transient") != name.npos && ++transientCalls == 1) return 0;
         if (synthetic && name.find(L"permanent") != name.npos) { ++permanentCalls; return 0; }
         if (synthetic && (blockAll.load() || name.find(L"slow") != name.npos)) {
-            ++blocked;
+            ++blocked; ++slowCalls;
             WaitForSingleObject(gate, INFINITE);
             --blocked;
         }
+        if (synthetic && emptyImage >= 0 && name.find(L"emptylist") != name.npos) info->iIcon = emptyImage;
         info->hIcon = CopyIcon(LoadIconW(nullptr, IDI_APPLICATION));
         return info->hIcon ? 1 : 0;
     }
@@ -148,7 +154,7 @@ inline DWORD_PTR WINAPI FileInfo(LPCWSTR path, DWORD attributes, SHFILEINFOW* in
 struct Session {
     Session() {
         gate = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        enabled = true; blockAll = false; transientCalls = permanentCalls = 0;
+        enabled = true; blockAll = false; transientCalls = permanentCalls = slowCalls = 0;
     }
     ~Session() { enabled = false; if (gate) SetEvent(gate); }
 };

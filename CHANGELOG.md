@@ -1,5 +1,13 @@
  # Changelog
 
+## 1.1.36
+- **ADDED** Folders show a preview of their contents (for example their photos), as in Explorer, in views that show thumbnails. Folders with a custom icon or with nothing to preview keep their own icon. The preview updates when the folder's contents change.
+- **ADDED** The Explorer option "Always show icons, never thumbnails" now works: files and folders show icons in every view and when dragged.
+
+- **FIXED** Some file icons could stay blank when the large system icon was empty: the mod now uses the icon that Windows gave first.
+- **FIXED** A thumbnail or icon with no visible pixels was accepted, so the file stayed blank. The file icon now shows instead.
+- **FIXED** With "Show thumbnails in list views" on, a changed file (for example a sync status change) could keep its old small thumbnail.
+
 ## 1.1.35
 - **FIXED** In Miller columns other than the first, a slow second click on a selected name did not start a rename, as it does in Explorer and in the first column.
 - **FIXED** In folders where upper- and lower-case names are different items (case-sensitive folders), two folders such as "Report" and "report" could be mixed up: opening, closing or expanding one could act on the other, a column could reuse the other folder's list, and renaming one could also rename rows of the other. Changing only the case of a name and then changing it back is now kept too. Expanding or collapsing one of them no longer moves the other from the wrong place. Going from one to the other now lists the new folder instead of keeping the old rows, and cached rows, details and expanded folders of one are no longer shown for the other. Opening "report" no longer opens "REPORT", and selecting it no longer moves the selection to "REPORT". Explorer's own commands (Enter, the item menu) now act on the item you selected, not on the other one.  Renaming an expanded folder twice in a row (for example only changing its case and back) no longer renames the other folder too, no longer leaves a folder that never finishes loading, and no longer crashes.

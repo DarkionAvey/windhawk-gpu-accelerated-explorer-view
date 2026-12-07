@@ -25,12 +25,16 @@ inline thread_local unsigned themeQueries=0, systemColorQueries=0, accentQueries
 inline thread_local unsigned visibilityQueries=0;
 inline thread_local bool showHidden=false, showProtected=false;
 inline thread_local bool singleClick=false;
+// Folder Options' "Always show icons, never thumbnails".
+inline thread_local bool iconsOnly=false;
 inline thread_local DWORD iconUnderline=2;
 inline thread_local std::wstring browserUnderline=L"yes";
 inline thread_local unsigned clickQueries=0;
 // Live Shell fixtures pin only Explorer's click policy (double-click, the
 // Windows default) so the user's "single-click to open" cannot change what a
-// click means; every other setting stays real. A Session overrides it.
+// click means. The thumbnail default (show thumbnails) is pinned with it,
+// so the user's "Always show icons" cannot change what a test draws. Every
+// other setting stays real. A Session overrides both.
 inline thread_local unsigned doubleClickPins=0;
 struct DoubleClickPin {
     DoubleClickPin() {++doubleClickPins;}
@@ -40,9 +44,12 @@ struct DoubleClickPin {
 inline void WINAPI ShellSettings(LPSHELLSTATE value,DWORD mask,BOOL set) {
     if(!enabled && !set && doubleClickPins && (mask & SSF_DOUBLECLICKINWEBVIEW)) {
         ::SHGetSetSettings(value,mask & ~SSF_DOUBLECLICKINWEBVIEW,FALSE);
-        value->fDoubleClickInWebView=-1; return;
+        value->fDoubleClickInWebView=-1;
+        if(mask & SSF_ICONSONLY) value->fIconsOnly=FALSE;
+        return;
     }
     if(!enabled || set) {::SHGetSetSettings(value,mask,set); return;}
+    if(mask & SSF_ICONSONLY) value->fIconsOnly=iconsOnly;
     if(mask & (SSF_SHOWALLOBJECTS|SSF_SHOWSUPERHIDDEN)) ++visibilityQueries;
     if(mask & SSF_DOUBLECLICKINWEBVIEW) {++clickQueries; value->fDoubleClickInWebView=singleClick ? 0:-1;}
     if(mask & SSF_SHOWALLOBJECTS) value->fShowAllObjects=showHidden;
@@ -170,7 +177,7 @@ struct Session {
     Session() {enabled=true; highContrast=failApp=failSystem=false; dpi=96; wheel=3;
         activations=fontQueries=fillQueries=0; accentStatus=S_OK; accent=0xFF0078D7;
         themeQueries=systemColorQueries=accentQueries=0;
-        visibilityQueries=clickQueries=0; showHidden=showProtected=singleClick=newWindow=false;
+        visibilityQueries=clickQueries=0; showHidden=showProtected=singleClick=newWindow=iconsOnly=false;
         iconUnderline=2; browserUnderline=L"yes";
         window=RGB(255,255,255); text=RGB(0,0,0);
         appBg={255,24,24,24}; appFg={255,240,240,240}; appAccent={255,0x2E,0x7D,0x32};

@@ -1554,6 +1554,7 @@ static float ExpectedIconCaptionSize(int dpi, int percent = 100) {
 #include "edge-autoscroll-smoke.h"
 #include "recycle-smoke.h"
 #include "icon-smoke.h"
+#include "folder-preview-smoke.h"
 #include "provider-smoke.h"
 #include "cold-scroll-smoke.h"
 #include "pointer-sampling-smoke.h"

@@ -431,3 +431,161 @@ static void TestIconUploadBatches() {
     DropTarget(state); DestroyWindow(state.hwnd);
     std::cout << "PASS: timed icon upload batches, GPU association/per-file pixels, and progress during structural motion\n";
 }
+
+// Audit (1.1.1, claim A): Shell UPDATEIMAGE broadcasts arrive while first
+// loads are still in a slow provider. Each broadcast goes through the
+// production queue and coalesced flush. After the broadcasts stop, every
+// visible icon must finish; none may stay blank.
+static void TestIconImageBroadcastRecovery() {
+    IconFixture::Session fixture;
+    Check(IconFixture::gate != nullptr, "icon provider gate");
+    constexpr int kRows = 12, kBroadcasts = 20;
+    size_t cancelledFirstLoads = 0, providers = 0;
+    {
+        ViewState state;
+        state.hwnd = IconTestWindow(); state.background->hwnd = state.hwnd;
+        state.visible = state.inScope = state.detailsViewActive = true;
+        state.columnsView = false; state.rowPx = 34.f; state.iconToken = 500;
+        for (int i = 0; i < kRows; ++i) {
+            Entry entry;
+            entry.name = L"slow" + std::to_wstring(i) + L".exe";
+            entry.path = L"wh-icon-test:broadcast:" + entry.name;
+            state.entries.push_back(std::move(entry));
+        }
+        state.total = kRows;
+        providers = state.background->iconProviders.size();
+        RequestVisibleIcons(state);
+        Check(Eventually([&] { return IconFixture::blocked.load() == providers; }),
+            "slow first loads did not occupy the icon providers");
+        for (int i = 0; i < kBroadcasts; ++i) {
+            for (const auto& [key, record] : state.icons)
+                if (record.pending && !record.bitmap && !record.pixels.Ready()) ++cancelledFirstLoads;
+            QueueSystemShellChange(state, SHCNE_UPDATEIMAGE);
+            FlushShellChangeHints(state, GetTickCount64() + kShellVisualCoalesceMs + 1);
+            Check(!state.shellIconsDirty, "a coalesced image broadcast was not reconciled");
+        }
+        SetEvent(IconFixture::gate); // The broadcasts stop; providers answer.
+        const auto missing = [&] {
+            int count = 0;
+            for (const auto& entry : state.entries) {
+                const auto found = state.icons.find(IconLookupKey(state, entry));
+                if (found == state.icons.end() || !found->second.pixels.Ready()) ++count;
+            }
+            return count;
+        };
+        // Wait only for the mod's own completion: delivered results and the
+        // follow-up viewport demand that a paint would run.
+        Eventually([&] {
+            ReceiveIcons(state);
+            if (state.viewportDemandPending) RequestVisibleIcons(state);
+            return missing() == 0;
+        });
+        const int blank = missing();
+        std::cout << "PROFILE: icon-image-broadcast rows=" << kRows << " broadcasts=" << kBroadcasts
+                  << " providers=" << providers << " firstLoadsCancelled=" << cancelledFirstLoads
+                  << " providerCalls=" << IconFixture::slowCalls.load() << " blank=" << blank << "\n";
+        Check(blank == 0, "icons stayed blank after Shell image broadcasts cancelled their first loads");
+    }
+    CloseHandle(IconFixture::gate); IconFixture::gate = nullptr;
+    std::cout << "PASS: icons cancelled by Shell image broadcasts during slow first loads all finish once the broadcasts stop\n";
+}
+
+// Audit (1.1.1, claim C): with list thumbnails on, the 32px thumbnail key is
+// tagged "@32|path". An item update must invalidate that record and the
+// bare 32px icon record, through the production UPDATEITEM key path.
+static void TestListThumbnailItemInvalidation() {
+    const bool thumbnails = g_listThumbnails.exchange(true);
+    struct Restore { bool value; ~Restore() { g_listThumbnails = value; } } restore{thumbnails};
+    ViewState state;
+    state.gridView = false; state.iconPx = 32.f; state.rowPx = 34.f;
+    Entry entry; entry.name = L"photo.jpg"; entry.path = L"wh-icon-test:thumbnail:photo.jpg";
+    state.entries.push_back(entry); state.total = 1;
+    std::wstring lookup; bool attributes = false;
+    const auto tagged = IconKey(state, entry, lookup, attributes);
+    Check(tagged == L"@32|" + entry.path, "PRECONDITION: a 32px list thumbnail key is tagged");
+    for (const auto& key : {tagged, entry.path}) {
+        auto& record = state.icons[key];
+        record.resolved = true; record.needsRefresh = false; record.failures = 1;
+    }
+    InvalidateShellIconKey(state, entry.path);
+    for (const auto& key : {tagged, entry.path}) {
+        const auto& record = state.icons.at(key);
+        Regression::Scope scope(key == entry.path ? "key=bare-32" : "key=tagged-32");
+        Check(record.needsRefresh && !record.resolved && !record.failures,
+            "an item update left a 32px icon or list thumbnail marked current");
+    }
+    std::cout << "PASS: an item update invalidates both the tagged 32px list thumbnail and the 32px icon\n";
+}
+
+// Audit (1.1.1, claim D): SHGetFileInfoW returns a visible HICON, but the
+// system image-list entry it names has no visible pixel. The worker must
+// keep the first icon instead of leaving the item blank. The transparent
+// entry is added only to this process's own image list.
+static void TestEmptyImageListIconFallback() {
+    IconFixture::Session fixture;
+    ViewState state;
+    state.hwnd = IconTestWindow(); state.background->hwnd = state.hwnd;
+    state.visible = state.inScope = state.detailsViewActive = true;
+    state.columnsView = false; state.gridView = false; state.iconPx = 32.f; state.rowPx = 34.f;
+    const bool thumbnails = g_listThumbnails.exchange(false);
+    struct Restore { bool value; ~Restore() { g_listThumbnails = value; } } restore{thumbnails};
+    Check(IconRequestSize(state) == 32, "PRECONDITION: 32px icon request");
+    ComPtr<IImageList> images;
+    Check(SUCCEEDED(ShellImageListForSize(32, images)), "PRECONDITION: Shell image list for 32px");
+    int side = 0, height = 0;
+    Check(SUCCEEDED(images->GetIconSize(&side, &height)) && side > 0, "PRECONDITION: image-list size");
+    BITMAPINFO info{}; info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = side; info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    Check(color && bits, "transparent icon colour");
+    std::fill_n(static_cast<DWORD*>(bits), size_t(side) * height, 0);
+    std::vector<BYTE> maskBits(size_t((side + 15) / 16 * 2) * height, 0xFF);
+    HBITMAP mask = CreateBitmap(side, height, 1, 1, maskBits.data());
+    ICONINFO parts{TRUE, 0, 0, mask, color};
+    HICON empty = CreateIconIndirect(&parts);
+    DeleteObject(mask); DeleteObject(color);
+    int index = -1;
+    Check(empty && SUCCEEDED(images->ReplaceIcon(-1, empty, &index)) && index >= 0, "transparent image-list entry");
+    DestroyIcon(empty);
+    IconFixture::emptyImage = index;
+    struct Clear { ~Clear() { IconFixture::emptyImage = -1; } } clear;
+    Entry entry; entry.name = L"emptylist.exe"; entry.path = L"wh-icon-test:emptylist.exe";
+    state.entries.push_back(entry); state.total = 1;
+    const auto key = IconLookupKey(state, state.entries[0]);
+    RequestVisibleIcons(state);
+    // Wait only for the mod's completion: the worker's result is received.
+    Eventually([&] {
+        ReceiveIcons(state);
+        const auto found = state.icons.find(key);
+        return found != state.icons.end() && !found->second.pending && found->second.resolved;
+    });
+    const auto found = state.icons.find(key);
+    Check(found != state.icons.end() && found->second.pixels.Ready(),
+        "an empty image-list icon left the item blank; the visible SHGetFileInfoW icon was discarded");
+    std::cout << "PASS: an empty system image-list entry falls back to the visible SHGetFileInfoW icon\n";
+}
+
+// Audit (1.1.1, claim E): an image factory that answers with a bitmap that
+// has no visible pixel is a failure, so the caller's icon fallback runs.
+static void TestTransparentFactoryImageFallback(const std::wstring& fixture) {
+    ComPtr<IWICImagingFactory> wic;
+    Check(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))),
+        "transparent factory WIC");
+    FramedIconFixture::path = (std::filesystem::path(fixture) / L"transparent.bin").wstring();
+    FramedIconFixture::transparent = true;
+    struct Clear { ~Clear() { FramedIconFixture::path.clear(); FramedIconFixture::transparent = false; } } clear;
+    ViewState state;
+    for (const bool thumbnail : {true, false}) {
+        Regression::Scope scope(thumbnail ? "image=thumbnail" : "image=icon");
+        FramedIconFixture::icons = FramedIconFixture::thumbnails = 0;
+        IconJob job; job.path = FramedIconFixture::path; job.pixelSize = 64;
+        job.allowThumbnail = thumbnail; job.token = state.background->iconGeneration.load();
+        HRESULT status = S_OK;
+        const auto pixels = LoadShellItemIcon(wic.Get(), job, state.background->iconProviders[0], &status, thumbnail);
+        Check(FramedIconFixture::icons + FramedIconFixture::thumbnails > 0, "PRECONDITION: the fixture provider answered");
+        Check(!pixels.Ready() && FAILED(status), "an image with no visible pixel was accepted as the item's artwork");
+    }
+    std::cout << "PASS: image-factory bitmaps with no visible pixel are failures, for thumbnails and icons\n";
+}
