@@ -1,5 +1,8 @@
  # Changelog
 
+## 1.1.37
+- **ADDED** New option "Ctrl+wheel and pinch-to-zoom behavior". "Zoom smoothly" keeps the current behavior. "Change the view (Explorer's default behavior)" makes each Ctrl+wheel step, or a pinch, go to the next view: Content, Tiles, Details, List, then the icon views, which still zoom smoothly. A pinch needs a little more finger movement than in Explorer. Pinching further at Content gives a small bounce to show that it is the last view.
+
 ## 1.1.36
 - **ADDED** Folders show a preview of their contents (for example their photos), as in Explorer, in views that show thumbnails. Folders with a custom icon or with nothing to preview keep their own icon. The preview updates when the folder's contents change.
 - **ADDED** The Explorer option "Always show icons, never thumbnails" now works: files and folders show icons in every view and when dragged.

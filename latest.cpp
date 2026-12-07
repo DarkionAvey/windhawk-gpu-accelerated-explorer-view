@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.36
+// @version         1.1.37
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -159,6 +159,11 @@ Enable **Enable logging** when reproducing a bug and include Windhawk's log in t
     - twoFingerContextMenu: true
       $name: Two-finger tap for context menus
       $description: On a touchscreen, tap an item or empty space with two fingers to show the same context menu as right-click.
+    - zoomGesture: zoom
+      $name: Ctrl+wheel and pinch-to-zoom behavior
+      $options:
+        - zoom: Zoom smoothly
+        - viewMode: Change the view (Explorer's default behavior)
   $name: Additional mouse and touch gestures
 - Columns:
     - folderPlacement: explorerDefault
@@ -1657,6 +1662,8 @@ enum class ViewOption { GridOnly, AlwaysOn, AlwaysOff };
 std::atomic<ViewOption> g_filenameOnly{ViewOption::GridOnly};
 std::atomic<ViewOption> g_middleEllipsis{ViewOption::GridOnly};
 std::atomic<bool> g_listThumbnails{false};
+// Ctrl+wheel and pinch step through Explorer's views instead of zooming.
+std::atomic<bool> g_zoomChangesView{false};
 std::atomic<bool> g_animateHover{true};
 std::atomic<bool> g_detailedItemTips{true};
 // Internal until exposed as "animated item interactions". Header sorting is
@@ -5829,6 +5836,25 @@ struct ViewState : FolderModel {
     // history swipe (no continuity from scrolling into Back/Forward).
     bool swipePanScrolled = false;
     double touchpadPinchHeight96 = 0.;
+    // Pinch scale (natural log) not yet spent on a view step.
+    float viewStepPinchLog = 0.f;
+    // The current pinch is stepping views (it has no zoom start height).
+    bool viewStepPinchOwned = false;
+    // A pinch past the last view (Content) scales the view down a little
+    // and springs back on release.
+    bool viewStepEdgeBand = false;
+    // The pinch started in Content: only then may it bounce. A pinch that
+    // arrives at Content stops there.
+    bool viewStepPinchFromContent = false;
+    // The bounce scales the whole view (composition root), never its layout.
+    // The input thread sets factor and centre; the presentation lane, which
+    // owns the composition, applies them (swipe feedback snapshot).
+    float viewStepEdgeFactor = 1.f;
+    float viewStepEdgeCenterX = 0.f, viewStepEdgeCenterY = 0.f;
+    // Presentation lane only.
+    ComPtr<IDCompositionScaleTransform> viewStepEdgeScale;
+    IDCompositionVisual* viewStepEdgeRoot = nullptr; // Root the transform is set on (identity only).
+    float viewStepEdgeShown = 1.f;
     int pinchRevealRow = -1; // Selection fully visible when a direct pinch began.
     int pinchAnchorRow = -1;
     float pinchAnchorFraction = 0.f;
@@ -6254,7 +6280,8 @@ void HideItemTip(ViewState& state, bool suppress = false);
 // providers or mutable directory/selection arrays cross this boundary.
 #define SWIPE_FEEDBACK_FIELDS(X) \
     X(swipeFeedbackActive) X(swipeFeedbackFading) X(swipeFeedbackDrag) X(swipeFeedbackThreshold) \
-    X(swipeFeedbackDirection) X(swipeFeedbackOriginY) X(swipeIndicator) X(swipeOutgoingIndicator) X(swipeFeedbackRevision)
+    X(swipeFeedbackDirection) X(swipeFeedbackOriginY) X(swipeIndicator) X(swipeOutgoingIndicator) X(swipeFeedbackRevision) \
+    X(viewStepEdgeBand) X(viewStepEdgeFactor) X(viewStepEdgeCenterX) X(viewStepEdgeCenterY)
 
 struct SwipeFeedbackSnapshot {
 #define SWIPE_FIELD(name) std::remove_cvref_t<decltype(std::declval<ViewState>().name)> name{};
@@ -7994,8 +8021,10 @@ void TraceTouchDrag(const ViewState& state, PCWSTR stage, bool stack = false) {
     SetLastError(error);
 }
 
+void ReleaseViewStepEdgeBand(ViewState& state);
 void StopTouch(ViewState& state) {
     if (state.touch.active) TraceTouchDrag(state,L"stop",true);
+    ReleaseViewStepEdgeBand(state); // A finished or cancelled pinch springs back.
     const bool control = state.touch.control;
     const bool owned = state.touch.active || state.touch.primary;
     const bool feedback = state.swipeFeedbackActive || state.swipeFeedbackFading || state.swipeOutgoingIndicator.moving;
@@ -9930,6 +9959,10 @@ bool LoadSettings() {
     g_doubleClickUp.store(intSetting(L"Gestures.doubleClickUp") != 0);
     g_middleClickNewTab.store(intSetting(L"Gestures.middleClickNewTab") != 0);
     g_twoFingerContextMenu.store(intSetting(L"Gestures.twoFingerContextMenu") != 0);
+    {
+        const auto gesture = stringSetting(L"Gestures.zoomGesture");
+        g_zoomChangesView.store(_wcsicmp(gesture.get(), L"viewMode") == 0);
+    }
     g_showNativeViewToggleButton.store(intSetting(L"Navigation.showNativeViewToggleButton") != 0);
     g_touchpadDirectManipulation.store(
         intSetting(L"Navigation.touchpadDirectManipulation") != 0);
@@ -38605,6 +38638,114 @@ void CapturePinchAnchor(ViewState& state, POINT contact) {
         state.pinchAnchorPath=state.entries[size_t(state.pinchAnchorRow)].path;
 }
 
+// Explorer's Ctrl+wheel view order, from Extra large icons to Content (the
+// View menu order). Icon views use Explorer's View-menu sizes; other views
+// take the size Explorer chooses for them (probed in 1.1.37). The change goes
+// to Explorer's own view; its ViewModeChanged notice drives the GPU layout,
+// as for a View-menu command.
+constexpr int kViewStepIconSizes[] = {256, 96, 48, 16};
+constexpr FOLDERVIEWMODE kViewStepModes[] = {FVM_LIST, FVM_DETAILS, FVM_TILE, FVM_CONTENT};
+// Pinch scale for one view step. Explorer gets no pinch: Windows converts it
+// to Ctrl+wheel, one 120 delta (one view) per finger-span growth of about
+// 16%, natural log 0.15 (median of 27 steps, native touchscreen, 1.1.37).
+// That jumps views with almost no finger movement, so the mod takes twice
+// Explorer's distance per view (user review of 1.1.37).
+constexpr float kViewStepPinchLog = 2.f * 0.15f;
+
+// steps > 0 moves toward Extra large icons; steps < 0 toward Content.
+void StepViewMode(ViewState& state, int steps) {
+    if (!steps || !state.folderView) return;
+    // Explorer's view answers at once; its notice to the GPU layout comes
+    // later. Step from the view Explorer has now, not the last one drawn.
+    RefreshNativeViewMode(state, true);
+    // Position in the order: 0..3 icon sizes, 4..7 the other views.
+    const UINT mode = state.cachedNativeMode;
+    const int iconSize = state.nativeIconSize;
+    int index = -1;
+    for (int i = 0; i < 4; ++i) if (kViewStepModes[i] == mode) index = 4 + i;
+    const bool icons = index < 0 && IsIconViewMode(mode, state.thisPcGpu) && mode != FVM_TILE;
+    if (index < 0 && !icons) return; // A mode outside Explorer's order.
+    int target;
+    if (icons) {
+        // Between two sizes, the first step goes to the next size in that direction.
+        target = steps > 0 ? -1 : 4;
+        if (steps > 0) { for (int i = 3; i >= 0; --i) if (kViewStepIconSizes[i] > iconSize) { target = i; break; } }
+        else { for (int i = 0; i < 4; ++i) if (kViewStepIconSizes[i] < iconSize) { target = i; break; } }
+        if (target < 0) return; // Already at Extra large icons.
+        target -= steps > 0 ? steps - 1 : steps + 1;
+    } else target = index - steps;
+    target = std::clamp(target, 0, 7);
+    const auto view = state.folderView;
+    if (target < 4) view->SetViewModeAndIconSize(target == 3 ? FVM_SMALLICON : FVM_ICON, kViewStepIconSizes[target]);
+    else if (kViewStepModes[target - 4] == mode) return;
+    else view->SetCurrentViewMode(kViewStepModes[target - 4]);
+}
+
+double ApplyRowHeight(ViewState& state, double requested96, const POINT* contact);
+ComPtr<IDCompositionAnimation> UiCompositionCurve(ViewState& state, float from, float to,
+                                                 LARGE_INTEGER origin, float seconds);
+// Edge feedback: pinching past Content scales the whole view down around the
+// pinch, as a scaleX/scaleY on the main view: no layout, scroll or row
+// change, around the view centre. The common rubber-band curve (0.55) resists more the
+// further the pinch goes and never passes half a native pinch step (ln 0.075).
+void ApplyViewStepEdgeBand(ViewState& state, float pastEdgeLog, const POINT*) {
+    RECT client{}; GetClientRect(state.hwnd, &client);
+    constexpr double limit = 0.075, coefficient = 0.55;
+    const double past = std::max(0.f, pastEdgeLog);
+    const double shrink = limit * (1. - 1. / (past * coefficient / limit + 1.));
+    state.viewStepEdgeFactor = float(std::exp(-shrink));
+    state.viewStepEdgeCenterX = float(client.right) / 2.f;
+    state.viewStepEdgeCenterY = float(client.bottom) / 2.f;
+    state.viewStepEdgeBand = true;
+    PublishSwipeFeedback(state);
+}
+// Release (or a pinch back toward the views): the lane springs back.
+void ReleaseViewStepEdgeBand(ViewState& state) {
+    if (!std::exchange(state.viewStepEdgeBand, false)) return;
+    state.viewStepEdgeFactor = 1.f;
+    PublishSwipeFeedback(state);
+}
+// Presentation lane: show the published band on the composition root, or
+// spring it back to 1 with the mod's UI transition curve on the
+// compositor's clock.
+void RenderViewStepEdgeBand(ViewState& state) {
+    const float factor = state.viewStepEdgeBand ? state.viewStepEdgeFactor : 1.f;
+    if (factor == state.viewStepEdgeShown && state.viewStepEdgeRoot == state.compositionRoot.Get()) return;
+    if (!state.composition || !state.compositionRoot) return;
+    if (!state.viewStepEdgeScale || state.viewStepEdgeRoot != state.compositionRoot.Get()) {
+        state.viewStepEdgeScale.Reset(); state.viewStepEdgeShown = 1.f;
+        HRESULT hr = state.composition->CreateScaleTransform(&state.viewStepEdgeScale);
+        if (SUCCEEDED(hr)) hr = state.compositionRoot->SetTransform(state.viewStepEdgeScale.Get());
+        if (FAILED(hr)) {
+            if (g_perf.load(std::memory_order_relaxed))
+                Wh_Log(L"[GPU zoom] edge band transform failed hr=0x%08X", unsigned(hr));
+            state.viewStepEdgeScale.Reset(); state.viewStepEdgeRoot = nullptr; return;
+        }
+        state.viewStepEdgeRoot = state.compositionRoot.Get();
+        if (factor == 1.f) return;
+    }
+    auto& scale = *state.viewStepEdgeScale.Get();
+    if (state.viewStepEdgeBand) {
+        scale.SetCenterX(state.viewStepEdgeCenterX); scale.SetCenterY(state.viewStepEdgeCenterY);
+        scale.SetScaleX(factor); scale.SetScaleY(factor);
+    } else {
+        LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+        const auto curve = UiCompositionCurve(state, state.viewStepEdgeShown, 1.f, now, kUiTransitionDurationMs / 1000.f);
+        if (curve) { scale.SetScaleX(curve.Get()); scale.SetScaleY(curve.Get()); }
+        else { scale.SetScaleX(1.f); scale.SetScaleY(1.f); }
+    }
+    state.viewStepEdgeShown = factor;
+    state.composition->Commit();
+}
+// Inside Explorer's icon views (Small to Extra large), Ctrl+wheel and pinch
+// zoom progressively in both options. The drawn layout must already be that
+// icon view: while Explorer's change notice is on its way, it is not.
+bool ProgressiveIconZoom(const ViewState& state) {
+    const UINT mode = state.cachedNativeMode;
+    return NativeIconGrid(state) && state.layoutNativeMode == mode &&
+        IsIconViewMode(mode, state.thisPcGpu) && mode != FVM_TILE;
+}
+
 double ApplyRowHeight(ViewState& state, double requested96, const POINT* contact = nullptr) {
     const int current = ZoomHeight96(state);
     if (!std::isfinite(requested96)) return current;
@@ -38918,6 +39059,7 @@ void ApplyManipulationStatus(ViewState& state, WPARAM wParam) {
             RegisterAnimationWindow(state.hwnd);
         }
     } else { // 2 = finger lifted into inertia; 0 = READY fallback.
+        ReleaseViewStepEdgeBand(state);
         if (!state.swipeReleased) {
             state.swipeReleased = true;
             const float x = state.swipeEdgeX;
@@ -39057,6 +39199,42 @@ void ApplyManipulationPan(ViewState& state, float physicalX, float dy) {
 }
 
 void ApplyManipulationPinch(ViewState& state, float logDelta, const POINT* contact = nullptr) {
+    if (g_zoomChangesView.load(std::memory_order_relaxed)) {
+        const bool icons = ProgressiveIconZoom(state);
+        // A pinch-in at the smallest icon size continues to List.
+        const bool belowIcons = icons && state.touchpadPinching && !state.viewStepPinchOwned &&
+            logDelta < 0.f && state.touchpadPinchHeight96 <= 16.;
+        if (!icons || belowIcons) {
+            // The gesture owns input as a pinch (no pan), but changes views.
+            if (!state.touchpadPinching) {
+                state.viewStepPinchLog = 0.f; state.viewStepPinchOwned = false;
+                state.viewStepPinchFromContent = state.cachedNativeMode == FVM_CONTENT && ContentLayout(state);
+            }
+            state.touchpadPinching = true;
+            if (!belowIcons) state.viewStepPinchOwned = true;
+            // Explorer's icon view arrived but is not drawn yet: wait for it.
+            if (!icons && IsIconViewMode(state.cachedNativeMode, state.thisPcGpu) &&
+                state.cachedNativeMode != FVM_TILE) return;
+            state.viewStepPinchLog += logDelta;
+            // Content is the last view. A pinch that arrived here stops; a new
+            // pinch further in, from Content, bounces.
+            if (state.cachedNativeMode == FVM_CONTENT && ContentLayout(state) && state.viewStepPinchLog < 0.f) {
+                if (state.viewStepPinchFromContent) ApplyViewStepEdgeBand(state, -state.viewStepPinchLog, contact);
+                else state.viewStepPinchLog = 0.f;
+                return;
+            }
+            ReleaseViewStepEdgeBand(state);
+            const int steps = int(state.viewStepPinchLog / kViewStepPinchLog);
+            if (steps) {
+                state.viewStepPinchLog -= steps * kViewStepPinchLog;
+                StepViewMode(state, steps);
+            }
+            return;
+        }
+        // Into the icon views from a stepped view: zoom starts fresh here.
+        if (state.viewStepPinchOwned) { state.viewStepPinchOwned = false; state.touchpadPinching = false; }
+        state.viewStepPinchLog = 0.f;
+    }
     if (!state.touchpadPinching) {
         if (contact) AdvanceRowHeight(state);
         // Decided once per gesture: a cell outgrowing the viewport must not
@@ -43404,7 +43582,7 @@ DWORD WINAPI PresentationWorkerProc(LPVOID context) {
         // Publish a new foreground intent before content preparation can enter
         // text/resource/layout work. An already committed DWM fade needs no CPU
         // continuation while that work runs.
-        if(foregroundChanged && state.graphicsReady) RenderSwipeFeedback(state);
+        if(foregroundChanged && state.graphicsReady) {RenderSwipeFeedback(state); RenderViewStepEdgeBand(state);}
         if(model && !model->active) {
             traceAwaiting(false,L"inactive",*model);
             awaitingNames=false;
@@ -46837,7 +47015,12 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 s->wheelRemainder += delta;
                 const int steps = s->wheelRemainder / WHEEL_DELTA;
                 s->wheelRemainder -= steps * WHEEL_DELTA;
-                if (steps) {
+                // Explorer's views: one view per wheel detent, except inside
+                // the icon views, which zoom; below Small icons comes List.
+                if (steps && g_zoomChangesView.load(std::memory_order_relaxed) &&
+                    (!ProgressiveIconZoom(*s) || (steps < 0 && ZoomHeight96(*s) <= 16))) {
+                    StepViewMode(*s, steps);
+                } else if (steps) {
                     const int old96 = ZoomHeight96(*s);
                     ApplyRowHeight(*s, static_cast<double>(old96) + steps * 2);
                 } else if (delta) ScheduleZoomAutoRefit(*s, false);

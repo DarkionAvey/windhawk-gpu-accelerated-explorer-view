@@ -157,7 +157,7 @@ inline const Boolean booleans[]={
 inline const std::pair<const wchar_t*,const wchar_t*> strings[]={
     {L"Appearance.fontFamily",L""},{L"Appearance.textAntialiasing",L"system"},{L"Appearance.middleEllipsis",L"gridOnly"},
     {L"Selection.filenameOnlySelection",L"gridOnly"},{L"Selection.selectionColor",L"accent"},
-    {L"Columns.folderPlacement",L"explorerDefault"},{L"theme",L""},
+    {L"Columns.folderPlacement",L"explorerDefault"},{L"Gestures.zoomGesture",L"zoom"},{L"theme",L""},
 };
 // Every option as written in the settings block: key, default and, for
 // $options lists, each choice in schema order.
@@ -217,7 +217,7 @@ static void TestUserOptions() {
     const auto middle=g_middleEllipsis.load(),filename=g_filenameOnly.load();
     const auto antialiasing=g_textAntialiasing.load();
     const auto rgb=g_selectionRgb.load(); const auto wheel=g_wheelLines.load();
-    const bool accent=g_dynamicAccent.load();
+    const bool accent=g_dynamicAccent.load(); const bool zoomChangesView=g_zoomChangesView.load();
     struct Restore {
         std::vector<std::function<void()>>& callbacks; std::function<void()> strings;
         ~Restore() {for(auto& callback:callbacks) callback(); strings(); SettingsFixture::values=nullptr;}
@@ -225,7 +225,7 @@ static void TestUserOptions() {
         AcquireSRWLockExclusive(&g_fontFamilyLock); g_fontFamily=family; ReleaseSRWLockExclusive(&g_fontFamilyLock);
         g_folderPlacement=placement; g_middleEllipsis=middle; g_filenameOnly=filename;
         g_textAntialiasing=antialiasing; ++g_textRenderingRevision;
-        g_selectionRgb=rgb; g_dynamicAccent=accent; g_wheelLines=wheel;
+        g_selectionRgb=rgb; g_dynamicAccent=accent; g_wheelLines=wheel; g_zoomChangesView=zoomChangesView;
     }};
     SettingsFixture::reads.clear(); SettingsFixture::values=&values; LoadSettings();
     Check(SettingsFixture::reads.size()==schema.size(),"an exposed option is not loaded");
@@ -234,7 +234,8 @@ static void TestUserOptions() {
     for(const auto& option:booleans) Check(option.setting->load()==option.initial,"boolean default binding");
     for(auto* setting:diagnostics) Check(!setting->load(),"unified logging default left a diagnostic enabled");
     Check(ConfiguredFontFamily().empty() && g_dynamicAccent && g_middleEllipsis==ViewOption::GridOnly &&
-        g_filenameOnly==ViewOption::GridOnly && g_folderPlacement==FolderPlacement::ExplorerDefault,"string default binding");
+        g_filenameOnly==ViewOption::GridOnly && g_folderPlacement==FolderPlacement::ExplorerDefault &&
+        !g_zoomChangesView,"string default binding");
     const auto set=[&](const wchar_t* key,const std::wstring& value) {values[key]=value; LoadSettings();};
     for(const auto& [value,mode]:std::initializer_list<std::pair<const wchar_t*,TextAntialiasing>>{
         {L"system",TextAntialiasing::System},{L"smooth",TextAntialiasing::Smooth},
@@ -282,6 +283,11 @@ static void TestUserOptions() {
         {L"FOLDERSTOP",FolderPlacement::AlwaysTop},{L"unknown",FolderPlacement::ExplorerDefault}}) {
         set(L"Columns.folderPlacement",value); Check(g_folderPlacement==expectedMode,"folder placement choice/fallback binding");
     }
+    for(const auto& [value,changesView]:std::initializer_list<std::pair<const wchar_t*,bool>>{
+        {L"viewMode",true},{L"zoom",false},{L"VIEWMODE",true},{L"unknown",false}}) {
+        set(L"Gestures.zoomGesture",value); Check(g_zoomChangesView==changesView,"zoom gesture choice/fallback binding");
+    }
+    values[L"Gestures.zoomGesture"]=schema.at(L"Gestures.zoomGesture"); LoadSettings();
     set(L"Appearance.fontFamily",L" \tSegoe UI\r\n ");
     Check(ConfiguredFontFamily()==L"Segoe UI","font family trimming/binding");
     set(L"Appearance.fontFamily",L" \t\r\n"); Check(ConfiguredFontFamily().empty(),"blank font family fallback");

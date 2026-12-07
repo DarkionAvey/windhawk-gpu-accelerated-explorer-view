@@ -54,6 +54,7 @@ inline const Coverage kCoverage[]={
     {L"Gestures.doubleClickUp",L"additional-gestures"},
     {L"Gestures.middleClickNewTab",L"additional-gestures"},
     {L"Gestures.twoFingerContextMenu",L"additional-gestures"},
+    {L"Gestures.zoomGesture",L"option-effects-zoom"},
     {L"Columns.folderPlacement",L"option-live-sweep-details"},
     {L"Columns.autoRefitColumns",L"resize-auto-refit"},
     {L"Columns.expandableFolders",L"inline-dirs-expand-collapse"},
@@ -665,8 +666,62 @@ static void TestZoomInputs(const std::wstring& fixture) {
         canvas.Apply(settings,L"Appearance.nativeGridTextPercent",L"100");
         Check(std::abs(state.iconPx-icon)<.5f,"settings change kept the grid zoom");
     }
+    // "Change the view": Ctrl+wheel and pinch step Explorer's own view in the
+    // View menu order (Content, Tiles, Details, List, Small to Extra large
+    // icons) instead of zooming rows; inside the icon views zoom stays
+    // progressive. The view is read back from Explorer's IFolderView2.
+    {
+        Regression::Scope scope("zoom gesture changes the view");
+        Canvas canvas(folder,int(names.size()),96,false);
+        auto& state=canvas.state;
+        PrepareProbe(canvas,settings);
+        canvas.Layout(FVM_DETAILS,16);
+        canvas.Apply(settings,L"Gestures.zoomGesture",L"viewMode");
+        const auto native=[&] {
+            FOLDERVIEWMODE mode{}; int size=0;
+            Check(SUCCEEDED(state.folderView->GetViewModeAndIconSize(&mode,&size)),"native view mode readback");
+            return std::pair<UINT,int>{UINT(mode),size};
+        };
+        const auto wheel=[&](int notches) {
+            OverlayProc(state.hwnd,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,WORD(short(notches*WHEEL_DELTA))),0);
+            canvas.Settle();
+        };
+        const auto pinch=[&](float scale) {
+            ApplyManipulationStatus(state,1); ApplyManipulationPinch(state,std::log(scale)); ApplyManipulationStatus(state,0);
+            canvas.Settle();
+        };
+        const float row=state.rowPx;
+        wheel(1);
+        Check(native().first==FVM_LIST,"Ctrl+wheel up from Details did not change to List");
+        Check(std::abs(state.rowPx-row)<.01f,"view-changing Ctrl+wheel also zoomed the rows");
+        wheel(-1);
+        Check(native().first==FVM_DETAILS,"Ctrl+wheel down from List did not return to Details");
+        // A pinch smaller than twice Explorer's step (ln 0.30) keeps the view.
+        pinch(1.25f);
+        Check(native().first==FVM_DETAILS && std::abs(state.rowPx-row)<.01f,"a small pinch changed the view or zoomed");
+        pinch(1.5f);
+        Check(native().first==FVM_LIST,"pinch-out from Details did not change to List");
+        pinch(.5f);
+        Check(native().first==FVM_TILE,"pinch-in of two steps from List did not change to Tiles");
+        // Inside the icon views Ctrl+wheel zooms the icons; Explorer's view stays.
+        canvas.Layout(FVM_ICON,48);
+        const float icon=state.iconPx;
+        wheel(8);
+        Check(native()==std::pair<UINT,int>{FVM_ICON,48},"Ctrl+wheel inside the icon views changed Explorer's view");
+        Check(state.iconPx>icon*1.2f,"Ctrl+wheel inside the icon views did not zoom progressively");
+        // "Zoom smoothly" zooms Details rows and keeps Explorer's view.
+        canvas.Layout(FVM_DETAILS,16);
+        canvas.Apply(settings,L"Gestures.zoomGesture",L"zoom");
+        const float zoomRow=state.rowPx;
+        wheel(3);
+        Check(native().first==FVM_DETAILS,"Ctrl+wheel changed the view when the option zooms");
+        Check(state.rowPx>zoomRow+1.f,"Ctrl+wheel did not zoom the rows when the option zooms");
+    }
+    settings.RequireExercised(L"option-effects-zoom");
     std::cout<<"PASS: Ctrl+wheel and touchpad pinch change row height within limits, keep text ratio and exact filename "
-        "highlights, scale grid icons proportionally, and a settings change restores option values\n";
+        "highlights, scale grid icons proportionally, and a settings change restores option values; the zoom gesture "
+        "option steps Explorer's view in menu order (wheel per notch, pinch at twice Explorer's threshold) and keeps "
+        "icon views progressive\n";
 }
 
 // Every DPI-dependent distance of the view's item layout scales with its DPI.
@@ -1316,7 +1371,20 @@ static void TestLiveSweep(const std::wstring& fixture,std::initializer_list<std:
                 for(const auto& option:OptionCatalog::Schema()) for(const auto& value:ProbeValues(option)) {
                     const auto state=Busy(busy++%int(Busy::Count));
                     Regression::Scope scope(Text(option.key,value)+" while "+BusyName(state));
+                    // With "Change the view" on, Ctrl+wheel is that option's
+                    // effect: Explorer's own view steps (two notches from
+                    // Details/List/Tiles; icon views zoom). Check it, then return to the view
+                    // under test before this change is judged.
+                    const bool stepsView=state==Busy::Zoom && settings.values.at(L"Gestures.zoomGesture")==L"viewMode" &&
+                        (mode==FVM_DETAILS || mode==FVM_LIST || mode==FVM_TILE || mode==FVM_CONTENT);
                     BeginBusy(live,state);
+                    if(stepsView) {
+                        FOLDERVIEWMODE stepped{}; int steppedSize=0;
+                        Check(SUCCEEDED(live.folderView->GetViewModeAndIconSize(&stepped,&steppedSize)),"live native view readback");
+                        Check(UINT(stepped)!=mode,"Ctrl+wheel with zoomGesture=viewMode did not change Explorer's view");
+                        Check(live.state->rowHeight96==std::array<int,2>{},"Ctrl+wheel with zoomGesture=viewMode also zoomed");
+                        live.SetMode(mode,size);
+                    }
                     const bool preserve=option.key==L"theme" || settings.values.at(option.key)==value;
                     const ExpectedZoom zoom=preserve ? ExpectedZoom{live.state->rowHeight96,live.state->preciseRowHeight96}:ExpectedZoom{};
                     const HWND editor=live.state->rename.editor;
