@@ -1,5 +1,8 @@
  # Changelog
 
+## 1.1.38
+- **ADDED** Themes can now have a `<variables>` tag to change some internal values without a new option: a separate left and right margin (`view-edge-margin-start`, `view-edge-margin-end`) and the speed of all animations (`global-animation-duration-scale`: 10 is ten times slower, 0 turns animations off). Variables always override the matching option. See the theming guide.
+
 ## 1.1.37
 - **ADDED** New option "Ctrl+wheel and pinch-to-zoom behavior". "Zoom smoothly" keeps the current behavior. "Change the view (Explorer's default behavior)" makes each Ctrl+wheel step, or a pinch, go to the next view: Content, Tiles, Details, List, then the icon views, which still zoom smoothly. A pinch needs a little more finger movement than in Explorer. Pinching further at Content gives a small bounce to show that it is the last view.
 

@@ -95,6 +95,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("theme-parser-values", PARALLEL, TestThemeParserValues()),
     REGRESSION("theme-parser-settings", PARALLEL, TestThemeParserSettings()),
     REGRESSION("theme-parser-recovery", PARALLEL, TestThemeParserRecovery()),
+    REGRESSION("theme-variables", PARALLEL, TestThemeVariables()),
     REGRESSION("theme-column-header", PARALLEL, TestThemedColumnHeader()),
     REGRESSION("theme-group-heading", PARALLEL, TestThemedGroupHeading()),
     REGRESSION("theme-thumbnail", PARALLEL, TestThemedThumbnail()),

@@ -753,7 +753,7 @@ static void TestDpiScaledGeometry(const std::wstring& fixture) {
         if(!nativeImage) {add("row",state.rowPx); add("icon",IconPixelSize(state));}
         add("font",state.fontPx);
         add("group heading",GroupHeadingHeight(state)); add("Name trailing gap",NameTrailingGap(state));
-        add("edge margin",EdgeMarginPx(state));
+        add("edge margin start",EdgeMarginStartPx(state)); add("edge margin end",EdgeMarginEndPx(state));
         for(int row:{0,1}) {
             const std::string at=" [row "+std::to_string(row)+"]";
             const auto visual=LayoutRowVisual(state,row,1.f);
@@ -836,6 +836,25 @@ static void TestAppearance(const std::wstring& fixture) {
             }
         }
         canvas.Apply(settings,L"Appearance.edgeMargin",L"10");
+        // Theme variables view-edge-margin-start/-end: each side on its own, in
+        // reading order. The highlight starts at the start margin; its far
+        // edge moves in by exactly the change of the end margin.
+        {
+            const auto trailingEdge=[&](const Box& box) {return rtl ? client.right-1-box.left : box.right;};
+            const auto measure=[&](int start,int end) {
+                canvas.Apply(settings,L"theme",L"<theme><variables view-edge-margin-start=\""+std::to_wstring(start)+
+                    L"px\" view-edge-margin-end=\""+std::to_wstring(end)+L"px\" /></theme>");
+                canvas.Select({wide}); const auto image=canvas.Render(); canvas.Select({});
+                return image.Find(canvas.RowBand(wide),[](const BYTE* p) {return p[2]>=128 && p[1]<=8 && p[3]>=128;});
+            };
+            const auto zeroEnd=measure(30,0), wideEnd=measure(30,50);
+            Check(std::abs(leadingEdge(zeroEnd)-30)<=1 && std::abs(leadingEdge(wideEnd)-30)<=1,
+                "view-edge-margin-start did not set the start side only");
+            Check(std::abs((trailingEdge(zeroEnd)-trailingEdge(wideEnd))-50)<=1,"view-edge-margin-end did not set the end side only");
+            canvas.Apply(settings,L"theme",L"");
+            Check(std::abs(leadingEdge(measure(10,10))-10)<=1,"edge margin variables changed the default layout");
+            canvas.Apply(settings,L"theme",L"");
+        }
         // List corner rounding: top scanline inset follows the radius; -1 is a pill.
         for(int radius:{0,8,-1}) {
             canvas.Apply(settings,L"Selection.selectionRadius",std::to_wstring(radius));

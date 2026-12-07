@@ -113,7 +113,7 @@ static void TestInlineDriveBars(HWND frame) {
         const auto savedColumns=state.columns;
         state.columns={savedColumns[nameIndex]};
         state.columns[0].width=Scale96(55,ViewDpi(state));
-        const int labelOnlyWidth=int(std::ceil(2.f*EdgeMarginPx(state)+
+        const int labelOnlyWidth=int(std::ceil(EdgeMarginStartPx(state)+EdgeMarginEndPx(state)+
             NameTextOrigin(state)-NameColumnStart(state)+measured+1.f+8.f+gap));
         Check(SetWindowPos(state.hwnd,nullptr,0,0,labelOnlyWidth,400,
             SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE),"label-only viewport");

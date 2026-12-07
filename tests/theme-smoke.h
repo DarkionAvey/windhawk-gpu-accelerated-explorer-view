@@ -569,6 +569,92 @@ static void TestThemeParserSettings() {
     std::cout<<"PASS: real settings host, theme-only routing decision, last-valid retention, blank reset and snapshot ownership\n";
 }
 
+// <variables>: internal values on one top-level tag, apart from themable
+// elements. Values clamp to the matching option's range; invalid or unknown
+// ones are ignored. A variable edit is reported as an option change, so the
+// view relayouts, and it reaches the values the code reads.
+static void TestThemeVariables() {
+    using namespace ThemeRegression;
+    const auto variables=[](std::wstring_view xml) {
+        auto document=Parse(xml); Theme::CompileVariables(*document); return document->compiledVariables;
+    };
+    const auto all=variables(LR"(<theme><variables view-edge-margin-start="24px" view-edge-margin-end="4"
+        global-animation-duration-scale="2" /></theme>)");
+    Check(all.viewEdgeMarginStart96==24 && all.viewEdgeMarginEnd96==4 && all.globalAnimationDurationScale==2.,
+        "variables were not read with their units");
+    const auto clamped=variables(LR"(<variables view-edge-margin-start="900px" view-edge-margin-end="-5px"
+        global-animation-duration-scale="50" />)");
+    Check(clamped.viewEdgeMarginStart96==400 && clamped.viewEdgeMarginEnd96==0 && clamped.globalAnimationDurationScale==10.,
+        "variables were not limited to their ranges");
+    Check(variables(LR"(<variables global-animation-duration-scale="0" />)").globalAnimationDurationScale==0. &&
+        variables(LR"(<variables global-animation-duration-scale="-2" />)").globalAnimationDurationScale==0. &&
+        variables(LR"(<variables global-animation-duration-scale="0.25" />)").globalAnimationDurationScale==.25,
+        "the animation scale did not accept 0 to 10 with fractions");
+    const auto invalid=variables(LR"(<variables view-edge-margin-start="wide" no-such-variable="3"
+        global-animation-duration-scale="nan" view-edge-margin-end="7px" />)");
+    Check(!invalid.viewEdgeMarginStart96 && !invalid.globalAnimationDurationScale && invalid.viewEdgeMarginEnd96==7,
+        "an invalid or unknown variable was used or discarded its valid siblings");
+    const auto merged=variables(LR"(<theme><variables view-edge-margin-start="1" view-edge-margin-end="2" />
+        <element name="RenderItemTip" background="#123456" /><variables view-edge-margin-start="3" /></theme>)");
+    Check(merged.viewEdgeMarginStart96==3 && merged.viewEdgeMarginEnd96==2,"repeated variables tags did not merge, last value first");
+    const auto separate=Parse(LR"(<theme><variables view-edge-margin-start="5" /><element name="RenderItemTip" background="#123456" /></theme>)");
+    Check(!separate->elements.contains(L"variables") && separate->tooltips[0].background.color.rgb==0x123456 &&
+        separate->variables.size()==1,"variables became a themable element or changed an element");
+    for(const auto* xml:{LR"(<element name="RenderItemTip"><variables view-edge-margin-start="5" /></element>)",
+        LR"(<variables><dark view-edge-margin-start="5" /></variables>)"}) {
+        bool rejected=false;
+        try {(void)Theme::Parser{}.ParseXml(xml);} catch(const Theme::ParseError&) {rejected=true;}
+        Check(rejected,"variables inside an element, or with light/dark children, were accepted");
+    }
+    const auto recovered=variables(LR"(<theme><variables view-edge-margin-start="12px" broken=unquoted view-edge-margin-end="6px" />)");
+    Check(recovered.viewEdgeMarginStart96==12 && recovered.viewEdgeMarginEnd96==6,"recovery lost intact variables");
+
+    OptionEffects::Settings settings;
+
+    const int option=g_edgeMargin96.load();
+    Load(settings,L"<theme><variables view-edge-margin-start=\"30px\" global-animation-duration-scale=\"2\" /></theme>");
+    Check(g_edgeMarginStart96==30 && g_edgeMarginEnd96==-1 && g_animationDurationScale==2.,
+        "variables did not reach the values the view reads");
+    settings.Set(L"theme",L"<theme><variables view-edge-margin-start=\"31px\" global-animation-duration-scale=\"2\" /></theme>");
+    Check(LoadSettings(),"a variable edit was not reported as an option change");
+    settings.Set(L"theme",L"<theme><variables view-edge-margin-start=\"31px\" global-animation-duration-scale=\"2\" />"
+        L"<element name=\"RenderItemTip\" background=\"#123456\" /></theme>");
+    Check(!LoadSettings(),"an element-only edit next to unchanged variables was reported as an option change");
+    {
+        ViewState state; state.qpcFrequency=1000.;
+        // Built-in durations 260/180/80 ms at half speed.
+        Check(ULONGLONG(kUiTransitionDurationMs)==520 && ULONGLONG(kScrollSmoothingDurationMs)==360 &&
+            ULONGLONG(kHoverAnimationDurationMs)==160,"the animation scale did not lengthen the built-in durations");
+        Check(std::abs(TouchElapsedMs(state,LARGE_INTEGER{.QuadPart=1},LARGE_INTEGER{.QuadPart=1001})-500.)<1e-9,
+            "the animation scale did not slow animation time");
+        Stop(state.background);
+    }
+
+    {
+        // 0 turns animations off: each ends at once, with no infinite or
+        // undefined time.
+        Load(settings,L"<theme><variables global-animation-duration-scale=\"0\" /></theme>");
+        ViewState state; state.qpcFrequency=1000.;
+        Check(ULONGLONG(kUiTransitionDurationMs)==1 && ULONGLONG(kScrollSmoothingDurationMs)==1 &&
+            ULONGLONG(kHoverAnimationDurationMs)==1,"a zero animation scale did not end animations at once");
+        Check(TouchElapsedMs(state,LARGE_INTEGER{.QuadPart=1},LARGE_INTEGER{.QuadPart=2})>=1000.,
+            "a zero animation scale left animation time running");
+        Stop(state.background);
+    }
+    // A variable always overrides its option, also when the option changes.
+    Load(settings,L"<theme><variables view-edge-margin-start=\"30px\" /></theme>");
+    settings.Set(L"Appearance.edgeMargin",L"70"); LoadSettings();
+    Check(g_edgeMarginStart96==30 && EdgeMargin96(g_edgeMarginStart96)==30 && EdgeMargin96(g_edgeMarginEnd96)==70,
+        "the option replaced a set variable, or an unset side ignored the option");
+    settings.Set(L"Appearance.edgeMargin",std::to_wstring(option)); LoadSettings();
+    Load(settings,L"");
+    Check(g_edgeMarginStart96==-1 && g_edgeMarginEnd96==-1 && g_animationDurationScale==1. && g_edgeMargin96==option,
+        "removing the variables did not return to the option and built-in values");
+    Check(ULONGLONG(kUiTransitionDurationMs)==260,"the built-in duration did not return");
+    std::cout<<"PASS: variables tag: units, ranges, invalid/unknown values, merging, separation from elements, recovery, "
+        "option-change routing, per-side margin values and animation scale on durations and time\n";
+}
+
 static void TestThemeParserRecovery() {
     using namespace ThemeRegression;
     const auto doc=Parse(LR"xml(<theme>

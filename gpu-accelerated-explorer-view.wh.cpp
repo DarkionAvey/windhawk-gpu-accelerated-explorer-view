@@ -2,7 +2,7 @@
 // @id              gpu-accelerated-explorer-view
 // @name            GPU-accelerated explorer.exe list and grid views
 // @description     GPU-accelerated list and grid views replacement for explorer.exe. Includes smooth scrolling and interactive animations
-// @version         1.1.37
+// @version         1.1.38
 // @author          DarkionAvey
 // @include         explorer.exe
 // @architecture    x86-64
@@ -350,8 +350,17 @@ struct DriveStyle {
 };
 using Elements = std::map<std::wstring, Element, std::less<>>;
 inline const SurfaceStyle defaultGroupHeading{.autoTextColor=true};
+// <variables> values: internal mod values a power user may override. They
+// are not themable elements and have no light/dark forms. Absent or invalid
+// values keep the mod option or the built-in value.
+struct Variables {
+    std::optional<int> viewEdgeMarginStart96, viewEdgeMarginEnd96;
+    std::optional<double> globalAnimationDurationScale;
+};
 struct Document {
     Elements elements;
+    Properties variables;
+    Variables compiledVariables;
     std::array<std::array<SurfaceStyle, 3>, 2> highlights;
     std::array<bool, 2> highlightEnabled{};
     std::array<SurfaceStyle, 2> tooltips;
@@ -480,7 +489,7 @@ struct Parser {
         Check(reader->SetInput(stream.Get()), L"Cannot open XML input");
         // Track semantic scope independently of XML depth: optional theme
         // wrappers never change which element owns its appearance properties.
-        struct Scope { Element* element = nullptr; bool appearance = false, scale = false;
+        struct Scope { Element* element = nullptr; bool appearance = false, scale = false, variables = false;
             int mode = -1; ScaleStop* stop = nullptr; const std::wstring* elementName = nullptr; };
         Scope scope;
         std::vector<Scope> parents;
@@ -496,7 +505,12 @@ struct Parser {
                 const auto tag = Name();
                 auto attributes = Attributes();
                 const Scope parent = scope;
-                if (tag == L"theme") {
+                if (scope.variables) Fail(L"Write variables as attributes of the variables tag, without child entries");
+                if (tag == L"variables") {
+                    if (scope.element) Fail(L"Put variables directly inside the theme, not inside an element");
+                    merge(document->variables, std::move(attributes));
+                    scope = {.variables = true};
+                } else if (tag == L"theme") {
                     // Grouping only, including repeated/nested wrappers.
                     // Attributes on a wrapper never become element properties.
                 } else if (tag == L"scale") {
@@ -657,6 +671,12 @@ struct Parser {
                 for(const auto& [property,value]:properties) {repaired+=L" "+property+L"=\""+Escape(value)+L"\""; ++useful;}
                 repaired+=empty ? L" />":L">";
                 if(!empty) scaleScopes.push_back(name);
+                continue;
+            }
+            if(name==L"variables") {
+                closeElement(); repaired+=L"<variables";
+                for(const auto& [property,value]:properties) {repaired+=L" "+property+L"=\""+Escape(value)+L"\""; ++useful;}
+                repaired+=L" />";
                 continue;
             }
             if(name==L"light" || name==L"dark") {
@@ -1067,6 +1087,27 @@ void CompileStyles(Document& document) {
         }
     }
 }
+// The variables registry. Names read from the outer scope to the inner one,
+// as a mod option would be named. Ranges match the matching mod option.
+void CompileVariables(Document& document) {
+    auto& compiled = document.compiledVariables;
+    const auto pixels = [](std::wstring_view text) {
+        text = Parser::Trim(text);
+        if (text.ends_with(L"px")) text.remove_suffix(2);
+        return std::clamp(int(std::lround(Number(text))), 0, 400);
+    };
+    for (const auto& [name, text] : document.variables) {
+        try {
+            if (name == L"view-edge-margin-start") compiled.viewEdgeMarginStart96 = pixels(text);
+            else if (name == L"view-edge-margin-end") compiled.viewEdgeMarginEnd96 = pixels(text);
+            else if (name == L"global-animation-duration-scale")
+                compiled.globalAnimationDurationScale = std::clamp(double(Number(text)), 0., 10.);
+            else Wh_Log(L"[GPU theme] Unknown variable %s; ignored", name.c_str());
+        } catch (const std::exception&) {
+            Wh_Log(L"[GPU theme] Invalid value for variable %s; using the default", name.c_str());
+        }
+    }
+}
 void Load() {
     // Called only from LoadSettings (initialization/settings callback), never
     // from Explorer input, layout, theme broadcasts or presentation frames.
@@ -1075,7 +1116,8 @@ void Load() {
         const auto setting = WindhawkUtils::StringSetting::make(L"theme");
         auto replacement = Parser{}.Parse(setting.get());
         CompileStyles(*replacement);
-        size_t count = 0;
+        CompileVariables(*replacement);
+        size_t count = replacement->variables.size();
         for (const auto& [name, element] : replacement->elements) {
             count += element.universal.size();
             for (const auto& properties : element.modes) count += properties.size();
@@ -1568,26 +1610,30 @@ constexpr int kScrollbarContentGap96 = 5;
 constexpr int kHorizontalScrollbarHeight96 = 13;
 constexpr int kHeader96 = 38;
 constexpr int kCompactHeader96 = 28;
-// Internal animation debugging control. Edit and recompile: 2.0 doubles
-// durations (half speed), 0.5 halves durations (double speed).
-constexpr double kAnimationDurationScale = 1.0;
-static_assert(kAnimationDurationScale > 0. &&
-    kAnimationDurationScale < std::numeric_limits<double>::infinity(),
-    "Animation duration scale must be finite and positive");
-constexpr ULONGLONG AnimationMilliseconds(double milliseconds) {
-    return static_cast<ULONGLONG>(std::max(1., milliseconds * kAnimationDurationScale));
+// Animation speed: the global-animation-duration-scale variable, as Android's
+// animator duration scale. Each duration is multiplied by it: 10 is ten times
+// slower, 0.5 twice as fast, 0 turns animations off (each ends at once).
+std::atomic<double> g_animationDurationScale{1.0};
+inline double AnimationDurationScale() { return g_animationDurationScale.load(std::memory_order_relaxed); }
+inline ULONGLONG AnimationMilliseconds(double milliseconds) {
+    return static_cast<ULONGLONG>(std::max(1., milliseconds * AnimationDurationScale()));
 }
+// A built-in duration at the current animation scale, read at each use.
+struct AnimationDuration {
+    double milliseconds;
+    operator ULONGLONG() const { return AnimationMilliseconds(milliseconds); }
+};
 // One transition duration for keyboard selection, vertical/horizontal scroll
 // easing, and transient feedback. All animations share the DWM-paced frames.
 // UI transitions: Material's emphasized curve (EaseOutCubic) over 260 ms.
-constexpr ULONGLONG kUiTransitionDurationMs = AnimationMilliseconds(260.);
+inline const AnimationDuration kUiTransitionDurationMs{260.};
 // Scroll smoothing follows input (wheel, thumb, track, keyboard): short and
 // front-loaded so a grabbed thumb tracks the pointer (EaseScrollSmoothing).
-constexpr ULONGLONG kScrollSmoothingDurationMs = AnimationMilliseconds(180.);
+inline const AnimationDuration kScrollSmoothingDurationMs{180.};
 constexpr UINT kPresentationBuffers = 2; // Flip-sequential buffers retain older frames.
 // Independent hover animation duration (milliseconds). Change this constant
 // and recompile to experiment without altering selection/scroll animations.
-constexpr ULONGLONG kHoverAnimationDurationMs = AnimationMilliseconds(80.);
+inline const AnimationDuration kHoverAnimationDurationMs{80.};
 // Directory animations sample only the current viewport and a small overhang.
 // All path matching happens on the directory worker, never during painting.
 constexpr int kRowTransitionOverscan = 4;
@@ -1721,6 +1767,13 @@ std::atomic<TextAntialiasing> g_textAntialiasing{TextAntialiasing::System};
 std::atomic<unsigned long long> g_textRenderingRevision{1};
 std::atomic<bool> g_dimDotFiles{true};
 std::atomic<int> g_edgeMargin96{10};
+// Per-side overrides, in reading order, from the view-edge-margin-start/-end
+// theme variables; -1 keeps Appearance.edgeMargin for that side.
+std::atomic<int> g_edgeMarginStart96{-1}, g_edgeMarginEnd96{-1};
+int EdgeMargin96(const std::atomic<int>& side) {
+    const int value = side.load(std::memory_order_relaxed);
+    return value >= 0 ? value : g_edgeMargin96.load(std::memory_order_relaxed);
+}
 std::atomic<bool> g_perf{false};
 std::atomic<bool> g_selectionLogging{false};
 std::atomic<bool> g_frameTimeLogging{false};
@@ -6624,7 +6677,8 @@ void QueueNativeRows(ViewState& state, bool capture = true) {
 // are recalculated on a snapshot/one animation frame, never by Shell queries.
 int DpiOf(HWND hwnd);
 int Scale96(int value, int dpi);
-float EdgeMarginPx(const ViewState& state);
+float EdgeMarginStartPx(const ViewState& state);
+float EdgeMarginEndPx(const ViewState& state);
 int VerticalScrollbarClearance(int dpi);
 
 // Grid modes share one cell pipeline. Tiles are compact cells with stacked
@@ -6731,7 +6785,7 @@ GridPacking PackGrid(const ViewState& state,float row,float font,float icon,floa
             icon + font * 12.f + Scale96(24, dpi)) :
         small ? std::max(smallPitch, checkboxSpace + icon + font * 6.f) :
         std::max(static_cast<float>(GetSystemMetricsForDpi(SM_CXICONSPACING,dpi)), icon + Scale96(16, dpi)));
-    float width = std::max(1.f, client.right - 2.f * EdgeMarginPx(state));
+    float width = std::max(1.f, client.right - EdgeMarginStartPx(state) - EdgeMarginEndPx(state));
     auto extent = [&](int columns) {
         const auto lines = [columns](int n) { return (n + columns - 1) / columns; };
         const float heading = GroupHeadingHeight(state,row,font);
@@ -7602,7 +7656,7 @@ void StopHoverAnimation(ViewState& state);
 float MillerBarSlot(const ViewState& state) {
     const int dpi = ViewDpi(state);
     const float inset = float(Scale96(kScrollbarInset96, dpi));
-    return inset + float(Scale96(kScrollbarWidth96, dpi)) + std::max(0.f, inset - EdgeMarginPx(state));
+    return inset + float(Scale96(kScrollbarWidth96, dpi)) + std::max(0.f, inset - EdgeMarginEndPx(state));
 }
 void UpdateMillerBarRoom(ViewState& s);
 void UpdateMillerBarRooms(ViewState& state);
@@ -10028,6 +10082,18 @@ bool LoadSettings() {
     g_secondaryOpacity.store(std::clamp(intSetting(L"Appearance.secondaryTextOpacity"), 0, 100));
     g_dimDotFiles.store(intSetting(L"Appearance.dimDotFiles") != 0);
     g_edgeMargin96.store(std::clamp(intSetting(L"Appearance.edgeMargin"), 0, 400));
+    {
+        // Theme variables act as options: a change relayouts like one.
+        const auto theme = Theme::Snapshot();
+        const Theme::Variables variables = theme ? theme->compiledVariables : Theme::Variables{};
+        g_edgeMarginStart96.store(variables.viewEdgeMarginStart96.value_or(-1));
+        g_edgeMarginEnd96.store(variables.viewEdgeMarginEnd96.value_or(-1));
+        g_animationDurationScale.store(variables.globalAnimationDurationScale.value_or(1.0));
+        observed.emplace(L"variables.view-edge-margin-start", g_edgeMarginStart96.load());
+        observed.emplace(L"variables.view-edge-margin-end", g_edgeMarginEnd96.load());
+        observed.emplace(L"variables.global-animation-duration-scale",
+            std::to_wstring(g_animationDurationScale.load()));
+    }
     const bool logging = intSetting(L"enableLogging") != 0;
     g_perf.store(logging);
     g_selectionLogging.store(logging);
@@ -18370,7 +18436,7 @@ void FitMillerColumns(ViewState& state) {
     if (m.columns.empty()) { m.stripWidth = 0.f; return; }
     RECT full{}; FullClientRect(state, &full);
     const float viewport = float(std::max(0L, full.right - full.left));
-    const float fixed = EdgeMarginPx(state) * 2.f + std::max(0.f, NameTextOrigin(state, false) - ListStartX(state)) +
+    const float fixed = EdgeMarginStartPx(state) + EdgeMarginEndPx(state) + std::max(0.f, NameTextOrigin(state, false) - ListStartX(state)) +
         MillerChevronReserve(state) + MillerBarSlot(state) +
         ColumnTextWidth(state, std::wstring(kMillerColumnTextDigits, L'0'), false, false);
     float x = 0.f;
@@ -20015,14 +20081,16 @@ int LogicalX(const ViewState& state, int physicalX) {
 
 // Geometry is expressed in logical reading order. Columns keep intrinsic
 // zero-based offsets and acquire this shared start offset only for display.
-float EdgeMarginPx(const ViewState& state) {
-    return static_cast<float>(Scale96(
-        g_edgeMargin96.load(std::memory_order_relaxed), ViewDpi(state)));
+float EdgeMarginStartPx(const ViewState& state) {
+    return static_cast<float>(Scale96(EdgeMargin96(g_edgeMarginStart96), ViewDpi(state)));
+}
+float EdgeMarginEndPx(const ViewState& state) {
+    return static_cast<float>(Scale96(EdgeMargin96(g_edgeMarginEnd96), ViewDpi(state)));
 }
 float ListStartX(const ViewState& state) {
     RECT client{};
     ViewClientRect(state, &client);
-    return std::min(EdgeMarginPx(state), std::max(0.f, client.right * .5f));
+    return std::min(EdgeMarginStartPx(state), std::max(0.f, client.right * .5f));
 }
 float ListEndX(ViewState& state);
 float ListViewportWidth(ViewState& state);
@@ -20637,7 +20705,7 @@ float HorizontalHeight(const ViewState& state) {
         !ColumnsPresented(state) || state.columnContentWidth <= 0.f) return 0.f;
     RECT rc{}; ViewClientRect(state, &rc);
     const int dpi = ViewDpi(state);
-    float viewport = static_cast<float>(rc.right) - 2.f * EdgeMarginPx(state);
+    float viewport = static_cast<float>(rc.right) - EdgeMarginStartPx(state) - EdgeMarginEndPx(state);
     // Calculate scrollbar clearance without calling ListEndX: the latter
     // queries ViewHeight, so mutual recursion would be unsafe here.
     const bool vertical = DocumentHeight(state) >
@@ -21454,7 +21522,7 @@ float ListAvailableEndX(ViewState& state) {
 
 float ListEndX(ViewState& state) {
     return std::max(ListStartX(state),
-        ListAvailableEndX(state) - EdgeMarginPx(state));
+        ListAvailableEndX(state) - EdgeMarginEndPx(state));
 }
 
 float ListViewportWidth(ViewState& state) {
@@ -21698,7 +21766,7 @@ void StartColumnTransition(ViewState& state,
     PipelineEvent(*state.background,{.operation=L"columns.motion.start[headerFrom,headerTo,columns,duration]",
         .a=static_cast<unsigned long long>(state.columnTransitionStartedQpc.QuadPart),
         .b=unsigned(viewMode) | unsigned(state.columnTransitionSpring)<<1,
-        .v={state.columnHeaderFrom,state.columnHeaderTo,double(state.columns.size()),kUiTransitionDurationMs}},true);
+        .v={state.columnHeaderFrom,state.columnHeaderTo,double(state.columns.size()),double(ULONGLONG(kUiTransitionDurationMs))}},true);
     RegisterViewAnimation(state);
 }
 
@@ -25778,10 +25846,11 @@ float ClipboardIconWiggleAmplitude(float size96) {
 }
 float ClipboardIconWiggleAngle(float size96, double elapsedMs, size_t seed = 0) {
     // Two existing UI intervals per cycle.
-    constexpr double periodMs = 2. * kUiTransitionDurationMs;
+    const double periodMs = 2. * double(ULONGLONG(kUiTransitionDurationMs));
     // Identity supplies a stable pseudorandom 0..120 ms start delay. Preserve
     // that phase through reordering, scrolling and icon resolution changes.
-    const double delayMs = static_cast<double>(seed % 121) * kAnimationDurationScale;
+    if (AnimationDurationScale() <= 0.) return 0.f; // Animations off: no wiggle.
+    const double delayMs = static_cast<double>(seed % 121) * AnimationDurationScale();
     if (elapsedMs <= delayMs) return 0.f;
     const float amplitude = ClipboardIconWiggleAmplitude(size96);
     return amplitude * static_cast<float>(sin(fmod(elapsedMs-delayMs,periodMs) *
@@ -28434,6 +28503,7 @@ ComPtr<IDCompositionAnimation> UiCompositionCurve(ViewState& state, float from, 
                                                  float seconds = kUiTransitionDurationMs / 1000.f) {
     ComPtr<IDCompositionAnimation> curve;
     const float delta = to-from;
+    seconds = std::max(seconds, .001f); // Animations off: ends on the next composition frame.
     if (!state.composition || FAILED(state.composition->CreateAnimation(&curve)) ||
         FAILED(curve->AddCubic(0.,from,3.f*delta/seconds,
             -3.f*delta/(seconds*seconds),delta/(seconds*seconds*seconds))) ||
@@ -29640,8 +29710,8 @@ bool RenderDragPreview(ViewState& state,const std::shared_ptr<const DragPreview>
     // never restart scale animation or make pointer movement appear delayed.
     if(entering && preview->animate) {
         LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
-        layer.curve=UiCompositionCurve(state,.65f,1.f,now,float(.080 * kAnimationDurationScale));
-        layer.opacityCurve=UiCompositionCurve(state,0.f,1.f,now,float(.080 * kAnimationDurationScale));
+        layer.curve=UiCompositionCurve(state,.65f,1.f,now,float(.080 * AnimationDurationScale()));
+        layer.opacityCurve=UiCompositionCurve(state,0.f,1.f,now,float(.080 * AnimationDurationScale()));
         if(layer.opacityCurve) {
             if(FAILED(state.composition->CreateEffectGroup(&layer.opacity)) ||
                 FAILED(layer.opacity->SetOpacity(layer.opacityCurve.Get())) ||
@@ -29725,7 +29795,9 @@ bool PresentationFrameReady(ViewState& state);
 // revision and parameter mapping are documented in docs/swipe-panel-0.9.277.md.
 SwipeSpring SampleSwipeSpring(SwipeSpring spring,double seconds) {
     // Keep spring trajectories and retarget velocity in their original time domain.
-    seconds /= kAnimationDurationScale;
+    // Animations off: the spring is already at rest at its target.
+    if (AnimationDurationScale() <= 0.) {spring.value=spring.target; spring.velocity=0.; return spring;}
+    seconds /= AnimationDurationScale();
     const double omega=std::sqrt(spring.stiffness), gamma=omega*spring.damping;
     const double offset=spring.value-spring.target, decay=std::exp(-gamma*seconds);
     if(spring.damping<1.f) {
@@ -29753,7 +29825,7 @@ float SwipeCurve(float progress,float x1,float y1,float x2,float y2) {
     return bezier((low+high)*.5f,y1,y2);
 }
 
-constexpr double kSwipeCommitFadeSeconds=.080 * kAnimationDurationScale;
+inline double SwipeCommitFadeSeconds() {return std::max(.001, .080 * AnimationDurationScale());}
 
 double SwipeSeconds(const ViewState& state,const SwipeIndicator& motion,LARGE_INTEGER now) {
     return state.qpcFrequency>0. ? std::max(0.,(now.QuadPart-motion.origin.QuadPart)/state.qpcFrequency):0.;
@@ -29767,7 +29839,7 @@ std::array<float,SwipeIndicator::Count> SwipePose(const ViewState& state,const S
         pose[i]=float(motion.moving ? SampleSwipeSpring(spring,seconds).value:spring.target);
     }
     if(motion.committed) pose[SwipeIndicator::Alpha]=float(motion.springs[SwipeIndicator::Alpha].value*
-        std::max(0.,1.-seconds/kSwipeCommitFadeSeconds));
+        std::max(0.,1.-seconds/SwipeCommitFadeSeconds()));
     return pose;
 }
 
@@ -29845,7 +29917,7 @@ bool AdvanceSwipeIndicator(ViewState& state,SwipeIndicator& motion,LARGE_INTEGER
                 return false; // An input-side deadline cannot erase an unpublished foreground intent.
             seconds=std::max(0.,(now.QuadPart-layer.fadeStarted.QuadPart)/layer.frequency);
         }
-        if(seconds<kSwipeCommitFadeSeconds) return false;
+        if(seconds<SwipeCommitFadeSeconds()) return false;
         motion={}; return true;
     }
     for(unsigned i=0;i<SwipeIndicator::Count;++i) {
@@ -29950,7 +30022,7 @@ void DrawSwipeIndicator(ViewState& state,const SwipeIndicator& motion,LARGE_INTE
 
 float SwipeCompositionOpacity(const ViewState& state,const ViewState::SwipeComposition& layer,LARGE_INTEGER now) {
     if(!layer.visible) return 0.f;
-    return layer.fade && layer.frequency>0. ? float(std::clamp(1.-(now.QuadPart-layer.fadeStarted.QuadPart)/layer.frequency/kSwipeCommitFadeSeconds,0.,1.)):1.f;
+    return layer.fade && layer.frequency>0. ? float(std::clamp(1.-(now.QuadPart-layer.fadeStarted.QuadPart)/layer.frequency/SwipeCommitFadeSeconds(),0.,1.)):1.f;
 }
 
 bool RenderSwipeFeedback(ViewState& state) {
@@ -30048,8 +30120,8 @@ bool RenderSwipeFeedback(ViewState& state) {
             layer.fade.Reset();
             if(motion.committed) {
                 if(!checked(state.composition->CreateAnimation(&layer.fade),L"swipe.failure.animation",i) ||
-                    !checked(layer.fade->AddCubic(0.,1.f,float(-1./kSwipeCommitFadeSeconds),0.f,0.f),L"swipe.failure.curve",i) ||
-                    !checked(layer.fade->End(kSwipeCommitFadeSeconds,0.f),L"swipe.failure.end",i) ||
+                    !checked(layer.fade->AddCubic(0.,1.f,float(-1./SwipeCommitFadeSeconds()),0.f,0.f),L"swipe.failure.curve",i) ||
+                    !checked(layer.fade->End(SwipeCommitFadeSeconds(),0.f),L"swipe.failure.end",i) ||
                     !checked(layer.opacity->SetOpacity(layer.fade.Get()),L"swipe.failure.fade",i) ||
                     !checked(layer.visual->SetEffect(layer.opacity.Get()),L"swipe.failure.setEffect",i)) return false;
                 layer.fadeStarted=now;
@@ -44222,8 +44294,10 @@ void BeginPromotedTouchDrag(ViewState& state) {
 }
 
 double TouchElapsedMs(const ViewState& state, LARGE_INTEGER from, LARGE_INTEGER to) {
-    return from.QuadPart && state.qpcFrequency>0. ?
-        std::max(0.,1000.*(to.QuadPart-from.QuadPart)/(state.qpcFrequency*kAnimationDurationScale)) : 0.;
+    if (!from.QuadPart || state.qpcFrequency<=0.) return 0.;
+    // Animations off: all motion time has already passed.
+    if (AnimationDurationScale() <= 0.) return std::numeric_limits<double>::infinity();
+    return std::max(0.,1000.*(to.QuadPart-from.QuadPart)/(state.qpcFrequency*AnimationDurationScale()));
 }
 
 D2D1_POINT_2F TouchVelocityAfter(D2D1_POINT_2F velocity,float deceleration,double milliseconds) {

@@ -697,6 +697,23 @@ Background and border transparency combine with the existing animation opacity.
 Theme and appearance changes update a visible indicator without restarting its
 fade. The normal appearance returns in Windows high-contrast mode.
 
+## Variables
+
+A `<variables>` tag changes some of the mod's internal values. Variables are not themable elements: write them as attributes of one `<variables>` tag directly inside `<theme>`. They have no light or dark forms. If a theme has more than one `<variables>` tag, the last value of each variable is used. A variable that is set always overrides the matching mod option. A variable that is not set keeps the mod's option or built-in value. A value outside its range is limited to the nearest allowed value. An invalid value or an unknown variable is ignored (and logged when logging is on). A change applies at once, as an option change does.
+
+| Variable | Value | Default |
+|---|---|---|
+| `view-edge-margin-start` | Space before the items, in px (0 to 400). This is the left side, or the right side in right-to-left languages. | The **Side margins** option |
+| `view-edge-margin-end` | Space after the items, in px (0 to 400). | The **Side margins** option |
+| `global-animation-duration-scale` | Multiplies the length of every animation, like the animation scale in Android's developer options (0 to 10, fractions allowed). `10` makes animations 10 times slower, `2` twice as slow, `0.5` twice as fast. `0` turns animations off: each change shows at once. | `1` |
+
+```xml
+<theme>
+  <variables view-edge-margin-start="24px" view-edge-margin-end="4px"
+             global-animation-duration-scale="0.75" />
+</theme>
+```
+
 ## Writing XML
 
 - Put every property value in quotes, including numbers such as `border-width="1"`.
@@ -707,7 +724,7 @@ fade. The normal appearance returns in Windows high-contrast mode.
 - Add comments with `<!-- your comment -->`.
 
 Keep all properties in attributes on `<element>` or its `<light>`/`<dark>`
-blocks. A theme can contain up to 65,536 characters and 2,048 tags and
+blocks, and all variables in attributes on `<variables>`. A theme can contain up to 65,536 characters and 2,048 tags and
 attributes, with names up to 256 characters long.
 
 ## Fix a theme error
