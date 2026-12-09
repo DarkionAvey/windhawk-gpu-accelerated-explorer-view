@@ -50095,7 +50095,10 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
             });
     const bool sameRows=state.loaded==complete && SameShellGroup(state.displayedGrouping,state.grouping) &&
         fresh.size()==roots.size() && std::equal(fresh.begin(),fresh.end(),roots.begin(),
-            [](const Entry& a,const Entry* b) { return SameEntryIdentity(a,*b); });
+            [](const Entry& a,const Entry* b) {
+                return SameEntryIdentity(a,*b) && a.groupKey == b->groupKey &&
+                    a.groupTitle == b->groupTitle;
+            });
     if (!unchanged && sameRows) {
         // Enrichment at stable ranks changes values only. Keep an in-flight
         // reorder, hover, viewport and group geometry alive between volumes.
