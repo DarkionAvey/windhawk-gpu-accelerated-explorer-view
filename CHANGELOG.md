@@ -1,5 +1,8 @@
  # Changelog
 
+## 1.1.39
+- **FIXED** In This PC, grouping by Type now puts mapped network drives under Network locations, alongside other network shares.
+
 ## 1.1.38
 - **ADDED** Themes can now have a `<variables>` tag to change some internal values without a new option: a separate left and right margin (`view-edge-margin-start`, `view-edge-margin-end`) and the speed of all animations (`global-animation-duration-scale`: 10 is ten times slower, 0 turns animations off). Variables always override the matching option. See the theming guide.
 
