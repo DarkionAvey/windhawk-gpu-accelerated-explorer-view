@@ -6221,6 +6221,12 @@ struct ViewState : FolderModel {
     // A Miller column's row whose folder is open as the next column: it shows
     // selected (the open path), without being part of the selection.
     int millerPathRow = -1;
+    // While another item in the column is selected, the open folder's
+    // highlight shrinks to its chevron cell (both are selected, for different
+    // purposes): the target, the shown amount it started from, and when.
+    bool millerPathCollapsed = false;
+    float millerPathCollapseFrom = 0.f;
+    LARGE_INTEGER millerPathCollapseStarted{};
     // The native host stays hidden throughout GPU mode, including resize and
     // loading. Its COM model remains alive; no region repair or draw race.
     struct NativeViewportOwnership {
@@ -6525,7 +6531,7 @@ struct ViewState : FolderModel {
     X(zebraSnapshotEmpty) X(zebraExtentAnimating) X(zebraExtentFrom) X(zebraExtentTo) \
     X(zebraExtentPresented) X(zebraExtentStartedQpc) \
     X(verticalScrollbarHot) X(draggingScrollbar) X(scrollbarGrabY) X(scrollbarMotion) \
-    X(folderPath) X(millerPathRow) X(groupingLayoutTransition) X(zoomLayoutTransition) \
+    X(folderPath) X(millerPathRow) X(millerPathCollapsed) X(millerPathCollapseFrom) X(millerPathCollapseStarted) X(groupingLayoutTransition) X(zoomLayoutTransition) \
     X(reflowLayoutTransition) X(rowSceneRevision) X(lastIconFirst) \
     X(measuredNameIndex) X(measuredNameAvailable) X(measuredNameWidth) \
     X(checkboxHot) X(checkboxPress) X(touchHotRow) X(touchHotItem) X(shellDropHotRow) \
@@ -6625,7 +6631,7 @@ struct SwipeFeedbackSnapshot {
     X(inlineGuideSelectedLast) \
 
 #define PRESENTATION_LIST_FIELDS(X) \
-    X(checkboxHot) X(checkboxPress) X(touchHotRow) X(touchHotItem) X(millerPathRow) X(grouping) X(groupAnimating) \
+    X(checkboxHot) X(checkboxPress) X(touchHotRow) X(touchHotItem) X(millerPathRow) X(millerPathCollapsed) X(millerPathCollapseFrom) X(millerPathCollapseStarted) X(grouping) X(groupAnimating) \
     X(hotSection) X(keyboardSectionKey) X(sort) X(rowTransitionActive) X(groupingLayoutTransition) \
     X(zoomLayoutTransition) X(reflowLayoutTransition) X(rowTransitionStartedQpc) \
     X(rowTransitionPresentedProgress) X(rowSceneRevision) X(rowMotion) X(rowMotionFirst) X(disappearingRows) \
@@ -7973,7 +7979,13 @@ float MillerBarRoom(const ViewState& s) {
         UiTransitionProgress(s, s.millerBarRoomStarted, kUiTransitionDurationMs, {}, false) : 1.f;
     return s.millerBarRoomFrom + (s.millerBarRoomTo - s.millerBarRoomFrom) * EaseOutCubic(p);
 }
+// A list's open-folder highlight still moving to or from its chevron cell.
+template <class List> bool MillerPathCollapseMoving(const ViewState& state, const List& list) {
+    return list.millerPathCollapseStarted.QuadPart &&
+        UiTransitionProgress(state, list.millerPathCollapseStarted, kUiTransitionDurationMs, {}, false) < 1.f;
+}
 bool MillerListsAnimating(const ViewState& state) {
+    if (MillerPathCollapseMoving(state, state)) return true; // The unbound list (column 0).
     if (state.millerBarRoomStarted.QuadPart &&
         UiTransitionProgress(state, state.millerBarRoomStarted, kUiTransitionDurationMs, {}, false) < 1.f) return true;
     for (const auto& gone : state.miller.leaving)
@@ -7984,7 +7996,7 @@ bool MillerListsAnimating(const ViewState& state) {
         if (pane && (pane->animationActive || pane->rowTransitionActive || pane->groupAnimating ||
             pane->keyboardSelectionAnimating || pane->selectionFadeActive || pane->hoverAnimationActive ||
             pane->marqueeFading || pane->marqueeFrameActive || pane->marqueePossible || pane->draggingScrollbar ||
-            pane->zebraExtentAnimating || pane->touchScrollbarStarted[0].QuadPart ||
+            pane->zebraExtentAnimating || pane->touchScrollbarStarted[0].QuadPart || MillerPathCollapseMoving(state, *pane) ||
             pane->scrollbarMotion[0].started.QuadPart ||
             (pane->millerBarRoomStarted.QuadPart &&
              UiTransitionProgress(state, pane->millerBarRoomStarted, kUiTransitionDurationMs, {}, false) < 1.f))) return true;
@@ -19393,6 +19405,7 @@ bool MillerColumnEmpty(ViewState& state, size_t column) {
 // columns: a file, several items or none (Ctrl+A, a marquee, a pasted item)
 // leave the strip as it is; another folder opened in a column replaces the
 // columns after it.
+void UpdateMillerPathCollapse(ViewState& state);
 void MillerSelectionChanged(ViewState& state, size_t column) {
     if (!MillerLayout(state) || state.presentationOnly || column >= state.miller.columns.size()) return;
     int only = -1;
@@ -19592,6 +19605,7 @@ void RebuildMillerPanes(ViewState& state, bool present) {
             if (auto* node = FindInlineTreeScope(state, m.path[d - 1]))
                 FillMillerPane(state, *pane, *node, d);
         state.millerPathRow = d < m.path.size() ? MillerListRow(state, MillerScopeLeaf(m.path[d])) : -1;
+        UpdateMillerPathCollapse(state);
         ClampScroll(state);
     }
     m.focus = std::clamp(m.focus, 0, int(m.columns.size()) - 1);
@@ -22095,6 +22109,31 @@ float SelectionStrengthOwn(const ViewState& state, int index) {
     const float eased = EaseOutCubic(UiTransitionProgress(state,
         state.selectionFadeStartedQpc));
     return it->from + (it->to - it->from) * eased;
+}
+
+// How far the bound list's open-folder highlight has shrunk to its square
+// at the chevron: 0 = the whole row, 1 = the square only.
+float MillerPathCollapse(const ViewState& state) {
+    const float to = state.millerPathCollapsed ? 1.f : 0.f;
+    if (!state.millerPathCollapseStarted.QuadPart) return to;
+    const float eased = SharedAxis::Ease(UiTransitionProgress(state, state.millerPathCollapseStarted)); // Emphasized.
+    return state.millerPathCollapseFrom + (to - state.millerPathCollapseFrom) * eased;
+}
+// The bound list's open folder shrinks to its chevron while it is not itself
+// selected and another item of the list is; it widens back otherwise. It moves
+// from wherever it shows, as a selection fade does.
+void UpdateMillerPathCollapse(ViewState& state) {
+    const int path = state.millerPathRow;
+    const size_t end = std::min(state.selectedFlags.size(), state.entries.size());
+    const bool collapsed = MillerLayout(state) && path >= 0 && !ModelSelected(state, path) &&
+        state.selectedFlags.Count(0, end) > 0;
+    if (collapsed == state.millerPathCollapsed) return;
+    state.millerPathCollapseFrom = MillerPathCollapse(state);
+    state.millerPathCollapsed = collapsed;
+    state.millerPathCollapseStarted = {};
+    if (!g_smooth.load(std::memory_order_relaxed) || !state.visible) return;
+    QueryPerformanceCounter(&state.millerPathCollapseStarted);
+    RegisterViewAnimation(state);
 }
 
 struct VisibleSelectionSnapshot {
@@ -31621,8 +31660,18 @@ void Paint(ViewState& state) {
         const float strength = SelectionStrength(state, i) * focusScale;
         if (strength <= 0.f) continue;
         SelectionShape shape;
-        const auto selection = v.morph<1.f && v.selectionCaptured ? MorphSelectionRect(state,i,v,&shape) :
+        auto selection = v.morph<1.f && v.selectionCaptured ? MorphSelectionRect(state,i,v,&shape) :
             SelectionRect(state, i, v.top, v.height, xName, nameRight, listEnd, v.left, v.width,&shape);
+        // A Miller column's open folder, beside the real selection: its
+        // highlight shrinks to a square at the row's end, as wide as it is tall,
+        // and never narrower than the chevron with its inset on both sides.
+        if (i == state.millerPathRow && MillerLayout(state) && !ModelSelected(state, i))
+            if (const float collapse = MillerPathCollapse(state); collapse > 0.f) {
+                const float cell = std::max(selection.bottom - selection.top,
+                    MillerChevronGlyph(state) + 2.f * MillerChevronInset(state));
+                const float left = std::max(selection.left, selection.right - cell);
+                selection.left += (left - selection.left) * collapse;
+            }
         const float alpha = strength * SelectionBaseOpacity(state, hover,
             DocumentRowTop(state, i) / std::max(1.f, state.rowPx), selection.left, selection.right);
         // The opaque native editor covers the filename; retain the item's
@@ -46580,6 +46629,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         // The selection itself, not the caret: a chevron or Ctrl+arrow moves
         // only the caret and must not close columns.
         selectionChanged = State(hwnd) == s && MillerSelectionMark(*s) != mark;
+        if (State(hwnd) == s) UpdateMillerPathCollapse(*s);
     }
     if (State(hwnd) != s) return result;
     if ((release && !(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) ||

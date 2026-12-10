@@ -2,6 +2,7 @@
 
 ## 1.1.40
 - **ADDED** In Miller columns, you can drag the divider between two columns to resize the column before it, and double-click it to fit that column to its names, with the same animation as in Details. The width lasts while the column stays open and is not saved.
+- **ADDED** In Miller columns, when you select an item in a column that also has a folder open in the next column, the open folder's highlight shrinks to a small square around its arrow. This makes the real selection clear. The highlight grows back when you select that folder again.
 
 - **IMPROVED** In Details, double-clicking a column divider now fits only the column to its left, as in Explorer. The other columns keep their widths. The fit also counts long names and values that are not on screen, and the indentation of expanded folders.
 

@@ -260,3 +260,47 @@ static void TestMillerDividerDoubleClickFits(const std::wstring& fixture) {
     }
     std::cout<<"PASS: a Miller divider double-click fits the column before it\n";
 }
+
+// With a folder open as the next column, clicking a file in the same column
+// selects the file and keeps the folder open: the folder's highlight shrinks
+// to its chevron square on the emphasized curve, and grows back when the
+// folder is selected again. Real mouse messages through OverlayProc.
+static void TestMillerOpenFolderShrinksBesideSelection(const std::wstring& fixture) {
+    const auto root=MillerStripFixture::Tree(fixture,L"miller-open-folder");
+    {
+        const bool previous=g_millerColumns.exchange(true);
+        struct Restore { bool value; ~Restore() { g_millerColumns=value; } } restore{previous};
+        AnimationClockFixture::Freeze clock;
+        InlineLive::Live live(root,2);
+        auto& s=live.state;
+        MillerDividerFixture::Open(live);
+        const int alpha=MillerStripFixture::RowIn(s,0,L"alpha"), zeta=MillerStripFixture::RowIn(s,0,L"zeta.txt");
+        Check(alpha>=0 && zeta>=0 && s.millerPathRow==alpha,"PRECONDITION: alpha is not column 0's open folder");
+        Check(!s.millerPathCollapsed && MillerPathCollapse(s)==0.f,"PRECONDITION: the open folder is already shrunk");
+        const auto click=[&](int row) {
+            POINT at{};
+            {
+                ColumnBinding bound(s,0,true);
+                const auto item=LayoutItem(s,LayoutRowVisual(s,row,1.f));
+                const float x=(item.text.left+item.text.right)*.5f;
+                at=ListToClient(s,POINT{LONG(s.rtlLayout ? s.paintWidth-x : x),LONG((item.cell.top+item.cell.bottom)*.5f)});
+            }
+            Check(MillerColumnAt(s,float(at.x))==0 && MillerDividerAt(s,float(at.x))<0,"PRECONDITION: the point is not in column 0's row");
+            OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(at.x,at.y));
+            OverlayProc(s.hwnd,WM_LBUTTONUP,0,MAKELPARAM(at.x,at.y));
+            live.Settle("the click's work did not settle");
+        };
+        click(zeta);
+        Check(s.miller.columns.size()>=2 && s.millerPathRow==alpha,"PRECONDITION: selecting a file closed the open folder's column");
+        Check(ModelSelected(s,zeta) && !ModelSelected(s,alpha),"PRECONDITION: the click did not select only zeta.txt");
+        Check(s.millerPathCollapsed && s.millerPathCollapseStarted.QuadPart,"the open folder's highlight did not start shrinking beside the selection");
+        Check(MillerPathCollapse(s)<.01f,"the open folder's highlight jumped instead of animating");
+        MillerStripFixture::Advance(s,.5);
+        Check(std::fabs(MillerPathCollapse(s)-SharedAxis::Ease(.5f))<.01f,"the shrink does not follow the emphasized curve");
+        MillerStripFixture::Advance(s,1.);
+        Check(MillerPathCollapse(s)==1.f,"the open folder's highlight did not end at its chevron square");
+        click(alpha);
+        Check(ModelSelected(s,alpha) && !s.millerPathCollapsed,"the open folder's highlight did not grow back when it was selected");
+    }
+    std::cout<<"PASS: a Miller column's open folder shrinks to its chevron beside the selection\n";
+}
