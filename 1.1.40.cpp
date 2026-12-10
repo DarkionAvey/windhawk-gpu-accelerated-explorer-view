@@ -3322,6 +3322,7 @@ struct DriveCapacity {
     int usedPercent = -1; // For devices exposing only a usage percentage.
     bool hasFreeBytes = false;
     bool valid = false;
+    bool mappedNetworkDrive = false; // Grouped by Type under Network locations.
 };
 
 // The Shell clipboard supplies Copy/Cut identities through CF_HDROP. Compare
@@ -4659,7 +4660,8 @@ class SelectionFlags {
         }
     }
 public:
-    static constexpr size_t PageLength=pageSize;
+    // Read by the regression suite (selection-smoke.h, selection-trace.h).
+    [[maybe_unused]] static constexpr size_t PageLength=pageSize;
     static constexpr size_t StoreSizeOffset() {return offsetof(Store,size);}
     static constexpr size_t StorePagesOffset() {return offsetof(Store,pages);}
     struct Reference {
@@ -7116,13 +7118,15 @@ float DocumentHeight(const ViewState& state) {
 }
 float DocumentRowTop(const ViewState& state, int index) {
     if (index < 0 || index >= state.total) return 0.f;
-    if (state.sections.empty())
-        return static_cast<float>(index / std::max(1, state.itemsPerRow)) * state.rowPx;
+    // Whole rows: the item's row number (integer division on purpose).
+    const int perRow = std::max(1, state.itemsPerRow);
+    const int row = index / perRow;
+    if (state.sections.empty()) return static_cast<float>(row) * state.rowPx;
     const int group = ModelGroup(state,index);
-    if (group < 0) return static_cast<float>(index / std::max(1, state.itemsPerRow)) * state.rowPx;
+    if (group < 0) return static_cast<float>(row) * state.rowPx;
     const auto& g = state.sections[static_cast<size_t>(group)];
-    return g.documentTop + GroupHeadingHeight(state) + state.rowPx *
-        ((index - g.first) / std::max(1, state.itemsPerRow)) * g.fraction;
+    const int groupRow = (index - g.first) / perRow;
+    return g.documentTop + GroupHeadingHeight(state) + state.rowPx * static_cast<float>(groupRow) * g.fraction;
 }
 float DocumentRowLeft(const ViewState& state, int index) {
     if (!state.gridView || index < 0) return 0.f;
@@ -10417,10 +10421,10 @@ IconPixels DecodeIconPixels(IWICImagingFactory* factory, IWICBitmapSource* sourc
         return fail(FAILED(hr) ? hr : E_FAIL);
     ComPtr<IWICBitmapSource> pixels = source;
     if (width > maxDimension || height > maxDimension ||
-        static_cast<double>(width)*height > maxBytes/4) {
+        static_cast<double>(width)*height > static_cast<double>(maxBytes) / 4.) {
         const double factor = std::min({static_cast<double>(maxDimension) / width,
             static_cast<double>(maxDimension) / height,
-            std::sqrt(static_cast<double>(maxBytes/4) / (static_cast<double>(width)*height))});
+            std::sqrt(static_cast<double>(maxBytes) / 4. / (static_cast<double>(width)*height))});
         const UINT w = std::max(1u, static_cast<UINT>(width * factor));
         const UINT h = std::max(1u, static_cast<UINT>(height * factor));
         ComPtr<IWICBitmapScaler> scaler;
@@ -13626,6 +13630,23 @@ DriveCapacity ProbeThisPcCapacity(const std::wstring& path) {
     // virtual/network devices retain their provider's storage properties.
     if (IsDriveRoot(path)) {
         const UINT type = GetDriveTypeW(path.c_str());
+        // A mapped network drive (Explorer groups it under Network locations).
+        // A disconnected one has no root; the Shell still describes it as a
+        // network drive (SHDID_COMPUTER_NETDRIVE).
+        drive.mappedNetworkDrive = type == DRIVE_REMOTE;
+        if (type == DRIVE_NO_ROOT_DIR) {
+            PIDLIST_ABSOLUTE raw = nullptr;
+            if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &raw, 0, nullptr)) && raw) {
+                ComPtr<IShellFolder> parent;
+                PCUITEMID_CHILD child = nullptr;
+                SHDESCRIPTIONID description{};
+                if (SUCCEEDED(SHBindToParent(raw, IID_PPV_ARGS(&parent), &child)) &&
+                    SUCCEEDED(SHGetDataFromIDListW(parent.Get(), child, SHGDFIL_DESCRIPTIONID,
+                        &description, sizeof(description))))
+                    drive.mappedNetworkDrive = description.dwDescriptionId == SHDID_COMPUTER_NETDRIVE;
+                CoTaskMemFree(raw);
+            }
+        }
         if (type != DRIVE_REMOTE && type != DRIVE_NO_ROOT_DIR &&
             type != DRIVE_UNKNOWN) {
             ULARGE_INTEGER available{}, capacity{}, remaining{};
@@ -17791,9 +17812,9 @@ void EnsureVisible(ViewState& state, int index);
 
 float RestoredViewportAnchorTarget(const ViewState& state, int index,
                                    float offset, float capturedScroll) {
-    // A cold view can capture its first item before Shell grouping is known.
-    // Keep the document origin when a heading is inserted above that item.
-    if (capturedScroll == 0.f && index == 0 && offset == 0.f) return 0.f;
+    // A view at its top stays there: a heading (grouping known late) or a new
+    // item that sorts above the first row shows, as in Explorer's own view.
+    if (capturedScroll <= .5f) return 0.f;
     return DocumentRowTop(state, index) + offset;
 }
 
@@ -19348,6 +19369,10 @@ void RebuildMillerPanes(ViewState& state, bool present) {
         for (size_t d = 0; d < m.columns.size(); ++d) {
             auto& column = m.columns[d];
             if (keptWidth[d] < 0.f || fabsf(keptWidth[d] - column.width) < .5f) continue;
+            // A column still sliding in (or along) keeps its slide:
+            // FitMillerColumns already moved its targets to the new width.
+            if (column.motionStarted.QuadPart && column.motion.Slides() &&
+                MillerColumnProgress(state, column) < 1.f) continue;
             const float shownEnd = column.motionStarted.QuadPart ? MillerColumnShownEnd(state, d) :
                 column.x + keptWidth[d];
             column.motion = {};
@@ -32778,9 +32803,10 @@ bool CollectSelectedPidls(ViewState& state, PidlSelection& pidls) {
             SUCCEEDED(state.folder->GetAttributesOf(1,validate,&exists));
         if (State(owner)!=&state || state.token!=token || state.directoryToken!=directory || state.folderView.Get()!=view.Get()) return false;
         if (valid) {
-            pidls.owned.push_back(child);
+            // Room first (a throw leaves the item with `owned`), then hand over.
+            pidls.owned.push_back(nullptr);
             pidls.children.push_back(child);
-            owned.release();
+            pidls.owned.back() = owned.release(); // pidls.owned frees it now.
             if (i == state.selected) pidls.focused = child;
         } else if (lagging) {
             pidls.lagging = true;
@@ -38786,7 +38812,6 @@ void RetargetMillerSwitchCells(ViewState& state, std::vector<CapturedRow>& cells
     for (const auto& cell : cells) if (cell.newIndex>=0) placed.emplace(cell.newIndex,&cell);
     ClampScroll(state);
     std::vector<CapturedRow> added;
-    size_t moving=0, unfolding=0;
     std::optional<float> lastBottom;
     for (int row : VisibleItemRows(state,static_cast<float>(kRowTransitionOverscan))) {
         if (size_t(row)>=state.entries.size()) continue;
@@ -38798,10 +38823,10 @@ void RetargetMillerSwitchCells(ViewState& state, std::vector<CapturedRow>& cells
         cell.oldWidth=state.itemWidth;
         if (const auto old=origins.top.find(MillerSwitchKey(entry)); old!=origins.top.end()) {
             cell.oldTop=old->second; cell.oldHeight=origins.row; // Slides from its old place.
-            lastBottom=cell.oldTop+cell.oldHeight; ++moving;
+            lastBottom=cell.oldTop+cell.oldHeight;
         } else if (entry.treeDepth && lastBottom) {
             cell.oldTop=*lastBottom; // Grows out of the boundary above it.
-            cell.oldHeight=cell.oldOpacity=0.f; ++unfolding;
+            cell.oldHeight=cell.oldOpacity=0.f;
         } else continue; // Enters as an ordinary new row.
         added.push_back(std::move(cell));
     }
@@ -39534,7 +39559,7 @@ void StepViewMode(ViewState& state, int steps) {
     const UINT mode = observed.mode;
     const int iconSize = observed.iconSize;
     int index = -1;
-    for (int i = 0; i < 4; ++i) if (kViewStepModes[i] == mode) index = 4 + i;
+    for (int i = 0; i < 4; ++i) if (UINT(kViewStepModes[i]) == mode) index = 4 + i;
     const bool icons = index < 0 && IsIconViewMode(mode, state.thisPcGpu) && mode != FVM_TILE;
     if (index < 0 && !icons) return; // A mode outside Explorer's order.
     int target;
@@ -39550,7 +39575,7 @@ void StepViewMode(ViewState& state, int steps) {
     const auto view = state.folderView;
     HRESULT hr = S_OK;
     if (target < 4) hr = view->SetViewModeAndIconSize(target == 3 ? FVM_SMALLICON : FVM_ICON, kViewStepIconSizes[target]);
-    else if (kViewStepModes[target - 4] == mode) return;
+    else if (UINT(kViewStepModes[target - 4]) == mode) return;
     else hr = view->SetCurrentViewMode(kViewStepModes[target - 4]);
     if (FAILED(hr) && g_perf.load(std::memory_order_relaxed))
         Wh_Log(L"[GPU zoom] Explorer refused the view step to %d hr=0x%08X", target, unsigned(hr));
@@ -46076,6 +46101,21 @@ void MillerArrow(ViewState& state, bool forward) {
     auto& m = state.miller;
     const int from = std::clamp(m.focus, 0, int(m.columns.size()) - 1);
     if (forward) {
+        bool selectedFirst = false;
+        {
+            ColumnBinding bound(state, size_t(from), true);
+            if (!bound.Active()) return;
+            // A column entered before its listing arrived has no selection:
+            // Right selects its first row now, as entering it does; a folder
+            // then opens as the next column (MillerSelectionChanged).
+            if ((state.selected < 0 || state.selected >= state.total) && size_t(from) + 1 >= m.columns.size()) {
+                const auto mark = MillerSelectionMark(state);
+                for (int i = 0; i < state.total; ++i)
+                    if (DisplayedRow(state, i)) { Select(state, i, true); break; }
+                selectedFirst = MillerSelectionMark(state) != mark;
+            }
+        }
+        if (selectedFirst) { MillerSelectionChanged(state, size_t(from)); return; }
         {
             ColumnBinding bound(state, size_t(from), true);
             if (!bound.Active()) return;
@@ -50850,8 +50890,10 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
         entry.type = L"";
         entry.detailsReady = true;
         entry.columnEpoch = state.columnEpoch;
+        bool mappedNetworkDrive = false;
         for (const auto& capacity : state.thisPcCapacities) {
             if (_wcsicmp(capacity.root.c_str(), entry.path.c_str()) != 0) continue;
+            mappedNetworkDrive = capacity.mappedNetworkDrive;
             if (!capacity.type.empty()) entry.type = capacity.type;
             if (!capacity.name.empty()) entry.name = capacity.name;
             if (!capacity.valid) break;
@@ -50914,10 +50956,10 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
                 if (!iswalpha(letter)) letter = L'#';
                 entry.groupKey = entry.groupTitle = std::wstring(1, letter);
             } else if (groupKind == SortKind::Type) {
-                if (IsDriveRoot(entry.path)) {
+                if (IsDriveRoot(entry.path) && !mappedNetworkDrive) {
                     entry.groupKey = L"1";
                     entry.groupTitle = ShellGroupCaption(kShellGroupDrivesStringId);
-                } else if (entry.path.rfind(L"\\", 0) == 0 ||
+                } else if (mappedNetworkDrive || entry.path.rfind(L"\\", 0) == 0 ||
                            entry.path.rfind(L"::", 0) == 0) {
                     entry.groupKey = L"2";
                     entry.groupTitle = ShellGroupCaption(kShellGroupNetworkStringId);
@@ -51013,7 +51055,11 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
             });
     const bool sameRows=state.loaded==complete && SameShellGroup(state.displayedGrouping,state.grouping) &&
         fresh.size()==roots.size() && std::equal(fresh.begin(),fresh.end(),roots.begin(),
-            [](const Entry& a,const Entry* b) { return SameEntryIdentity(a,*b); });
+            // A row that moves to another group heading is not the same row
+            // layout: the headings are built again.
+            [](const Entry& a,const Entry* b) {
+                return SameEntryIdentity(a,*b) && a.groupKey==b->groupKey && a.groupTitle==b->groupTitle;
+            });
     if (!unchanged && sameRows) {
         // Enrichment at stable ranks changes values only. Keep an in-flight
         // reorder, hover, viewport and group geometry alive between volumes.

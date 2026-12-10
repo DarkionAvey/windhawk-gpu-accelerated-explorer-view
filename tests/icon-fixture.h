@@ -18,6 +18,8 @@ namespace CapacityFixture {
 inline std::atomic<bool> enabled{false};
 inline std::atomic<unsigned> calls{0}, uiCalls{0};
 inline std::atomic<ULONGLONG> freeBytes{600};
+// The synthetic volume's drive type (a mapped network drive is DRIVE_REMOTE).
+inline std::atomic<UINT> driveType{DRIVE_FIXED};
 inline DWORD owner = 0;
 inline HANDLE gate = nullptr;
 inline bool Matches(PCWSTR path) { return enabled && path && wcscmp(path,L"Z:\\")==0; }
@@ -35,7 +37,7 @@ inline HRESULT Store(REFIID iid,void** output) {
 }
 inline UINT WINAPI DriveType(PCWSTR path) {
     if (!Matches(path)) return ::GetDriveTypeW(path);
-    Observe(); return DRIVE_FIXED;
+    Observe(); return driveType.load();
 }
 inline BOOL WINAPI Space(PCWSTR path,PULARGE_INTEGER available,PULARGE_INTEGER total,PULARGE_INTEGER remaining) {
     if (!Matches(path)) return ::GetDiskFreeSpaceExW(path,available,total,remaining);
@@ -44,7 +46,7 @@ inline BOOL WINAPI Space(PCWSTR path,PULARGE_INTEGER available,PULARGE_INTEGER t
     available->QuadPart=remaining->QuadPart=freeBytes.load(); total->QuadPart=1000; return TRUE;
 }
 struct Session {
-    Session() { gate=CreateEventW(nullptr,TRUE,TRUE,nullptr); owner=GetCurrentThreadId(); calls=uiCalls=0; freeBytes=600; enabled=true; }
+    Session() { gate=CreateEventW(nullptr,TRUE,TRUE,nullptr); owner=GetCurrentThreadId(); calls=uiCalls=0; freeBytes=600; driveType=DRIVE_FIXED; enabled=true; }
     ~Session() { enabled=false; if(gate) { SetEvent(gate); CloseHandle(gate); gate=nullptr; } }
 };
 }

@@ -1,7 +1,11 @@
  # Changelog
 
 ## 1.1.40
+- **FIXED** In This PC grouped by Type, mapped network drives now show under "Network locations", as in Explorer, and not under "Devices and drives". (thanks @KirillShchetinnikov, #69)
 - **FIXED** Folders whose full path is longer than 260 characters now open as expanded folders and as Miller columns, and their files show their type. Files made, renamed or deleted in such folders now show the change, and live updates work in them.
+- **FIXED** At the top of a folder, a new item that sorts first now shows. Before, the view scrolled down by one row and hid it. (thanks @MistaMark, #67)
+- **FIXED** In Miller columns, a column that is still sliding in now keeps its slide when you open a folder in it. Before, it jumped to its place while the column before it was still moving.
+- **FIXED** In Miller columns, the Right arrow now works in a column that you entered before its files showed: it selects the first item and opens it if it is a folder. Before, Right did nothing there.
 
 ## 1.1.39
 - **ADDED** With "Zoom smoothly", pinching further in when the view is already at its smallest size now gives the same small bounce as pinching past Content. Pinching further out at the largest list size gives the same bounce outward. A pinch that only reaches a limit stops there, as at Content.

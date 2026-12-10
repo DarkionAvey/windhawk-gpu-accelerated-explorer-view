@@ -391,3 +391,40 @@ static void TestDriveSpaceRefresh(const std::wstring& fixture) {
     SetWindowLongPtrW(state.hwnd,GWLP_USERDATA,0); DestroyWindow(state.hwnd);
     std::cout<<"PASS: coalesced disk changes, nonblocking queue retry, independent capacity generations, stale Shell/late results, This PC F5 and zero UI volume/provider calls\n";
 }
+
+// This PC grouped by Type: a mapped network drive goes under Network
+// locations, as in Explorer's own view, and moves there when its drive type
+// changes; a local or missing drive stays under Devices and drives (PR #69).
+static void TestThisPcMappedDriveGroup(const std::wstring& fixture) {
+    CapacityFixture::Session volume;
+    PresentationFixture::Tab tab(L"mapped drive group",1,false,false,false,800,480);
+    auto& s=tab.state;
+    s.token=g_nextToken.fetch_add(1); s.thisPcGpu=true; s.folderPath=kThisPcLocation;
+    s.nativeRowsComplete=true; s.nativeRowsNeedCapture=false; s.nativeRowsViewToken=s.token;
+    s.grouping.enabled=true; s.grouping.key=PKEY_ItemTypeText; s.displayedGrouping=s.grouping;
+    Entry drive; drive.path=L"Z:\\"; drive.name=L"Synthetic volume"; drive.folder=true;
+    drive.shellIdentity=PrivateVolumeIdentity(fixture);
+    s.entries=s.nativeRows={drive};
+    // shell32's own captions (the strings Explorer's view shows).
+    const auto caption=[](UINT id) {
+        const wchar_t* text=nullptr;
+        const int length=LoadStringW(GetModuleHandleW(L"shell32.dll"),id,reinterpret_cast<LPWSTR>(&text),0);
+        Check(length>0,"PRECONDITION: shell32 group caption");
+        return std::wstring(text,size_t(length));
+    };
+    const auto network=caption(9340), drives=caption(9339);
+    const auto group=[&](UINT type) {
+        CapacityFixture::driveType=type;
+        QueueDirectoryRefresh(s);
+        Check(Eventually([&]{ReceiveDirectoryResults(s); return !s.directoryPending;}),"drive capacity did not arrive");
+        RefreshThisPcRows(s,false);
+        Check(s.entries.size()==1,"PRECONDITION: This PC rows");
+        return s.entries[0].groupTitle;
+    };
+    Check(group(DRIVE_FIXED)==drives,"a local drive is not under Devices and drives");
+    Check(group(DRIVE_REMOTE)==network,"a mapped network drive is not under Network locations");
+    Check(group(DRIVE_FIXED)==drives,"a drive that is no longer mapped stayed under Network locations");
+    // No root and no network drive the Shell knows: not a mapped drive.
+    Check(group(DRIVE_NO_ROOT_DIR)==drives,"a drive with no root went under Network locations");
+    std::cout<<"PASS: This PC groups mapped network drives under Network locations\n";
+}
