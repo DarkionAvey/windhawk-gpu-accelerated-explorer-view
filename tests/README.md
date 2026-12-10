@@ -116,3 +116,8 @@ Tests never install the mod or inject into Explorer. They are component checks
 in private offscreen windows. They do not measure live Explorer latency,
 hardware input behavior or displayed frame rates; CPU submission timings are
 not monitor frames. Confirm those in Explorer, with logs or ETW/WPA.
+
+Sharded builds compile each shard with only its tests' headers
+(`regression-shards.ps1`). A header that uses another header's helpers needs
+nothing extra: names it uses are found. A test that starts another entry
+writes its name literally (`--test name`), or runs only itself.

@@ -96,6 +96,8 @@ inline std::wstring path;
 inline std::atomic<unsigned> icons{0},thumbnails{0};
 // The provider answers with a bitmap that has no visible pixel.
 inline std::atomic<bool> transparent{false};
+// The provider has a thumbnail of its own: solid red, unlike its icon.
+inline std::atomic<bool> redThumbnail{false};
 class Factory final : public IShellItemImageFactory {
     std::atomic<ULONG> refs{1};
 public:
@@ -108,14 +110,17 @@ public:
     ULONG STDMETHODCALLTYPE Release() override {const auto n=--refs; if(!n) delete this; return n;}
     HRESULT STDMETHODCALLTYPE GetImage(SIZE size,SIIGBF flags,HBITMAP* output) override {
         if(!output) return E_POINTER; *output=nullptr;
-        if(flags&SIIGBF_THUMBNAILONLY) {++thumbnails; if(!transparent) return E_FAIL;}
-        ++icons; if(size.cx<=0 || size.cy<=0) return E_INVALIDARG;
+        const bool thumbnail=(flags&SIIGBF_THUMBNAILONLY)!=0;
+        if(thumbnail) {++thumbnails; if(!transparent && !redThumbnail) return E_FAIL;}
+        if(!thumbnail || !redThumbnail) ++icons; // As before: a transparent thumbnail counts as an icon too.
+        if(size.cx<=0 || size.cy<=0) return E_INVALIDARG;
         BITMAPINFO info{}; info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
         info.bmiHeader.biWidth=size.cx; info.bmiHeader.biHeight=-size.cy;
         info.bmiHeader.biPlanes=1; info.bmiHeader.biBitCount=32;
         void* bits=nullptr; *output=CreateDIBSection(nullptr,&info,DIB_RGB_COLORS,&bits,nullptr,0);
         if(!*output || !bits) return E_OUTOFMEMORY;
         auto* pixels=static_cast<DWORD*>(bits); std::fill_n(pixels,size_t(size.cx)*size.cy,0);
+        if(thumbnail && redThumbnail) { std::fill_n(pixels,size_t(size.cx)*size.cy,0xFFE02020u); return S_OK; }
         if(transparent) return S_OK;
         for(int y=0;y<size.cy;++y) for(int x=0;x<size.cx;++x)
             if(x==0 || y==0 || x==size.cx-1 || y==size.cy-1 ||

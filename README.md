@@ -34,7 +34,7 @@ See the [theming guide](https://github.com/DarkionAvey/windhawk-gpu-accelerated-
 
 ## Report bugs
 Report bugs in the mod's main repository [Here](https://github.com/DarkionAvey/windhawk-gpu-accelerated-explorer-view/issues). 
-Enable **Enable logging** when reproducing a bug and include Windhawk's log in the report. Note: logs include file names and paths; scramble the file names before submitting the logs if you wish.
+Set **Log verbosity** to 1 (or 2, which leaves out the long pipeline trace) when reproducing a bug and include Windhawk's log in the report. Note: logs include file names and paths; scramble the file names before submitting the logs if you wish.
 
 
 

@@ -122,10 +122,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $compilerDirectory 'x86_64-w64-mingw32\bin\libunwind.dll') -Destination (Join-Path $outputDirectory 'libunwind.whl')
     }
     # The test executable is built as shards compiled in parallel, each
-    # holding its share of the manifest (REGRESSION_SHARDS): the optimizer,
-    # most of its time, then only handles that share's tests. The mod itself is
-    # in every shard, so a few shards already reach that floor. -TestArguments
-    # (aliases, probes) need every test in one executable.
+    # holding its share of the manifest and parsing only that share's test
+    # headers (regression-shards.ps1): one compile with every header reaches
+    # the 32-bit compiler's 2 GB address space. The mod itself is in every
+    # shard. -TestArguments (aliases, probes) need every test in one executable.
     $shardCount = if ($TestArguments.Count) { 1 } else { [Math]::Max(1, [Math]::Min(4, [int][Math]::Floor($Jobs / 2))) }
     $executables = @(for ($shard = 0; $shard -lt $shardCount; ++$shard) {
         # Same file name in its own folder: MacType/Windhawk exclusions match it.
@@ -136,12 +136,17 @@ try {
         }
     })
     if ($compilePipeline) {
+        $shardSources = if ($shardCount -eq 1) { @((Join-Path $testDirectory 'background-regression.cpp')) } else {
+            . (Join-Path $testDirectory 'regression-shards.ps1')
+            @(New-RegressionShardSources -TestDirectory $testDirectory -OutputDirectory $outputDirectory `
+                -ShardCount $shardCount -ModSource $sourcePath | ForEach-Object Source)
+        }
         for ($shard = 0; $shard -lt $shardCount; ++$shard) {
-            # Tests of the other shards are deliberately unused here.
-            $shardFlags = if ($shardCount -eq 1) { @() } else { @("-DREGRESSION_SHARDS=$shardCount", "-DREGRESSION_SHARD=$shard", '-Wno-unused-function') }
+            # Helpers of the other shards' tests are deliberately unused here.
+            $shardFlags = if ($shardCount -eq 1) { @() } else { @("-I$testDirectory", '-Wno-unused-function') }
             $compileTasks += [pscustomobject]@{Name=$(if ($shardCount -eq 1) { 'compile-pipeline' } else { "compile-pipeline-$shard" })
                 FilePath=$compiler; Serial=$false
-                Arguments=@($testFlags)+$shardFlags+@((Join-Path $testDirectory 'background-regression.cpp'),'-o',$executables[$shard])+$libraries}
+                Arguments=@($testFlags)+$shardFlags+@($shardSources[$shard],'-o',$executables[$shard])+$libraries}
         }
     }
     # Preflight checks and probes use the first executable (every shard has them).

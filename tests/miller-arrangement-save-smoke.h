@@ -338,3 +338,33 @@ static void TestMillerColumnStartsLayoutLane(const std::wstring& fixture) {
     Check(files > 1, "PRECONDITION: the column has too few files to order");
     std::cout << "PASS: a column that sorts by Size in a This PC tab starts the layout lane and lists in that order\n";
 }
+
+// Two tabs choose an arrangement for the same folder: A first, then B. Each
+// tab's lane saves its own choice, so B's can be written before A's. The
+// folder keeps B, the newer choice, with B's own grouping: A's older choice
+// written last never replaces it, in whole or in part.
+static void TestMillerArrangementNewestChoiceWins(const std::wstring& fixture) {
+    using namespace MillerArrangementSave;
+    ViewStateFixture::Session bags;
+    const auto root = MakeParityTree(fixture, L"miller-arrangement-newest");
+    const auto folder = Identity(JoinPath(root, L"alpha"));
+    ShellGroupSpec byType; byType.enabled = true; byType.key = PKEY_ItemTypeText; byType.ascending = true;
+    const std::vector<SORTCOLUMN> a{{PKEY_Size, SORT_ASCENDING}, {PKEY_ItemNameDisplay, SORT_ASCENDING}};
+    const std::vector<SORTCOLUMN> b{{PKEY_DateModified, SORT_DESCENDING}, {PKEY_ItemNameDisplay, SORT_DESCENDING}};
+    SortSpec sortA, sortB;
+    Check(SortFromColumns(a, sortA) && SortFromColumns(b, sortB), "PRECONDITION: the sort choices");
+    // The choices take their order as they are made (ApplyMillerArrangement).
+    const auto first = g_arrangementSequence.fetch_add(1) + 1, second = g_arrangementSequence.fetch_add(1) + 1;
+    Check(SortForecast::WriteSaved(folder.get(), sortB, ShellGroupSpec{}, second), "tab B's choice was not saved");
+    CheckSaved(bags, folder.get(), b, nullptr, true);
+    {
+        Regression::Scope scope("tab A's older choice saved last");
+        SortForecast::WriteSaved(folder.get(), sortA, byType, first);
+        CheckSaved(bags, folder.get(), b, nullptr, true);
+    }
+    // A newer choice is still saved after it.
+    const auto third = g_arrangementSequence.fetch_add(1) + 1;
+    Check(SortForecast::WriteSaved(folder.get(), sortA, byType, third), "a newer choice was not saved");
+    CheckSaved(bags, folder.get(), a, &PKEY_ItemTypeText, true);
+    std::cout << "PASS: the newest arrangement choice for a folder is kept, whichever tab saves last\n";
+}

@@ -11,10 +11,12 @@
 #pragma once
 #define PARALLEL 0u
 #define SERIAL(resources) (static_cast<unsigned>(resources))
-// A build can be split into REGRESSION_SHARDS executables compiled in
-// parallel (run-regressions.ps1 does). Each entry belongs to one shard by its
-// position; in the others its body is a discarded statement, so its test
-// functions are never generated there. One build (the default) has them all.
+// run-regressions.ps1 builds shards in parallel (regression-shards.ps1): each
+// compiles its share of these entries and only their headers; the others are
+// listed there as REGRESSION_ELSEWHERE (name only, not built). A build can
+// also be split by REGRESSION_SHARDS: each entry then belongs to one shard by
+// its position, and in the others its body is a discarded statement. One
+// build (the default) has them all.
 #ifndef REGRESSION_SHARDS
 #define REGRESSION_SHARDS 1
 #define REGRESSION_SHARD 0
@@ -27,6 +29,8 @@ namespace Regression { constexpr bool InShard(unsigned index) { return index % R
 // Focused entries are in every shard: release tests launch some of them as
 // child processes of their own executable (private-desktop cores).
 #define FOCUSED(name, concurrency, ...) REGRESSION_ENTRY(REGRESSION_SHARD, Regression::Gate::Focused, name, concurrency, __VA_ARGS__)
+#define REGRESSION_ELSEWHERE(name, concurrency, gate) {L"" name, concurrency, Regression::Gate::gate, \
+    [](const std::wstring&) {}, nullptr, false}
 
 namespace RegressionManifest {
 // Private offscreen frame for probes that draw into a caller-owned window.
@@ -96,6 +100,10 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("theme-parser-settings", PARALLEL, TestThemeParserSettings()),
     REGRESSION("theme-parser-recovery", PARALLEL, TestThemeParserRecovery()),
     REGRESSION("theme-variables", PARALLEL, TestThemeVariables()),
+    REGRESSION("view-step-edge-band-target", PARALLEL, RegressionManifest::WithFrame(L"private edge band frame",640,480,
+        [](HWND frame) { TestViewStepEdgeBandTarget(frame); })),
+    REGRESSION("view-step-edge-pulse-target", PARALLEL, RegressionManifest::WithFrame(L"private edge pulse frame",640,480,
+        [](HWND frame) { TestViewStepEdgePulseTarget(frame); })),
     REGRESSION("theme-column-header", PARALLEL, TestThemedColumnHeader()),
     REGRESSION("theme-group-heading", PARALLEL, TestThemedGroupHeading()),
     REGRESSION("theme-thumbnail", PARALLEL, TestThemedThumbnail()),
@@ -203,14 +211,22 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("miller-columns-reflow", PARALLEL, TestMillerColumnsReflow(fixture)),
     REGRESSION("miller-menu-request", PARALLEL, TestMillerColumnMenuRequest(fixture)),
     REGRESSION("miller-menu-selection-objects", PARALLEL, TestMillerColumnSelectionObjects(fixture)),
+    REGRESSION("miller-show-more-options-items", PARALLEL, TestMillerShowMoreOptionsItems(fixture)),
+    REGRESSION("folder-new-menu-classic-popups", PARALLEL, TestFolderNewMenuClassicPopups(fixture)),
+    REGRESSION("miller-refresh-key-repaints", PARALLEL, TestMillerRefreshKeyRepaints(fixture)),
     REGRESSION("miller-menu-view-owner", PARALLEL, TestMillerColumnMenuViewOwner(fixture)),
     REGRESSION("miller-first-column-motion", PARALLEL, TestMillerFirstColumnMotionKeepsColumns(fixture)),
     REGRESSION("miller-column-shell-removal", PARALLEL, TestMillerColumnShellRemoval(fixture)),
+    REGRESSION("miller-deleted-folder-column-closes", PARALLEL, TestMillerDeletedFolderColumnCloses(fixture)),
+    REGRESSION("miller-deleted-top-folder-column-closes", PARALLEL, TestMillerDeletedTopFolderColumnCloses(fixture)),
+    REGRESSION("inline-deleted-expanded-folder-forgotten", PARALLEL, TestInlineDeletedExpandedFolderForgotten(fixture)),
     REGRESSION("miller-parity-order", PARALLEL, TestMillerParityOrder(fixture)),
     REGRESSION("miller-parity-arrangement", PARALLEL, TestMillerParityArrangement(fixture)),
     REGRESSION("miller-parity-keyboard", PARALLEL, TestMillerParityKeyboard(fixture)),
     REGRESSION("miller-parity-status-count", PARALLEL, TestMillerParityStatusCount(fixture)),
     REGRESSION("miller-parity-load-time", SERIAL(Regression::QuietCpu), TestMillerParityLoadTime(fixture)),
+    REGRESSION("miller-column-rows-from-lane", PARALLEL, TestMillerColumnRowsFromLane(fixture)),
+    REGRESSION("miller-stale-result-freed-off-thread", PARALLEL, TestMillerStaleResultFreedOffThread(fixture)),
     REGRESSION("miller-cross-column-drop", PARALLEL, TestMillerCrossColumnDrop(fixture)),
     REGRESSION("miller-zip-column-drop", PARALLEL, TestMillerZipColumnDrop(fixture)),
     REGRESSION("miller-chevron-ink", PARALLEL, TestMillerChevronInk(fixture)),
@@ -233,6 +249,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("miller-grouped-relist-keeps-motion", PARALLEL, TestMillerGroupedRelistKeepsMotion(fixture)),
     REGRESSION("miller-arrangement-saved", PARALLEL, TestMillerArrangementSaved(fixture)),
     REGRESSION("miller-arrangement-save-order", PARALLEL, TestMillerArrangementSaveOrder(fixture)),
+    REGRESSION("miller-arrangement-newest-choice-wins", PARALLEL, TestMillerArrangementNewestChoiceWins(fixture)),
     REGRESSION("miller-column-starts-layout-lane", PARALLEL, TestMillerColumnStartsLayoutLane(fixture)),
     REGRESSION("miller-saved-grouping-without-sort", PARALLEL, TestMillerSavedGroupingWithoutSort(fixture)),
     REGRESSION("miller-column-hover-after-regroup", PARALLEL, TestMillerColumnHoverAfterRegroup(fixture)),
@@ -243,9 +260,16 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("miller-repeated-report-keeps-motion", PARALLEL, TestMillerRepeatedReportKeepsMotion(fixture)),
     REGRESSION("miller-menu-namespace-root-part", PARALLEL, TestMillerMenuNamespaceRootPart(fixture)),
     REGRESSION("miller-click-rename-column", PARALLEL, TestMillerClickRenameColumn(fixture)),
+    REGRESSION("miller-click-rename-latest-column", PARALLEL, TestMillerClickRenameLatestColumn(fixture)),
     REGRESSION("case-inline-expand-sibling", PARALLEL, TestCaseInlineExpandSibling(fixture)),
     REGRESSION("case-inline-rename-back", PARALLEL, TestCaseInlineRenameBack(fixture)),
     REGRESSION("case-open-exact-folder", PARALLEL, TestCaseOpenExactFolder(fixture)),
+    REGRESSION("case-exact-parse-unlistable", PARALLEL, TestCaseExactParseUnlistable(fixture)),
+    REGRESSION("case-miller-selection-leaves-with-item", PARALLEL, TestCaseMillerSelectionLeavesWithItem(fixture)),
+    REGRESSION("case-rename-report-keeps-sibling", PARALLEL, TestCaseRenameReportKeepsSibling(fixture, false)),
+    REGRESSION("case-rename-report-keeps-new-old-name", PARALLEL, TestCaseRenameReportKeepsSibling(fixture, true)),
+    REGRESSION("case-native-selection-keeps-both", PARALLEL, TestCaseNativeSelectionKeepsBothSiblings(fixture)),
+    REGRESSION("native-selection-exact-check-only-siblings", PARALLEL, TestNativeSelectionExactCheckOnlyForSiblings(fixture)),
     REGRESSION("case-miller-sibling-column", PARALLEL, TestCaseMillerSiblingColumn(fixture)),
     REGRESSION("inline-bridge-refuses-partial", PARALLEL, TestInlineBridgeRefusesPartialSelection(fixture)),
     REGRESSION("inline-rename-across-navigation", PARALLEL, TestInlineRenameQueuedAcrossNavigation(fixture)),
@@ -274,6 +298,8 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("inline-dirs-live-rename-sets", PARALLEL, TestInlineDirsLiveRenameSets(fixture)),
     REGRESSION("inline-dirs-live-rename-failure", PARALLEL, TestInlineDirsLiveRenameFailure(fixture)),
     REGRESSION("inline-dirs-live-rename-edited-removed", PARALLEL, TestInlineDirsLiveRenameEditedItemRemoved(fixture)),
+    REGRESSION("inline-dirs-live-worker-start-failure", PARALLEL, TestInlineDirsLiveWorkerStartFailure(fixture)),
+    REGRESSION("inline-dirs-live-unshown-rename", PARALLEL, TestInlineDirsLiveUnshownRename(fixture)),
     REGRESSION("inline-dirs-live-selection-objects", PARALLEL, TestInlineDirsLiveSelectionObjects(fixture)),
     REGRESSION("inline-dirs-live-menu-view-owner", PARALLEL, TestInlineDirsLiveMenuViewOwner(fixture)),
     REGRESSION("inline-dirs-live-selection-notice", PARALLEL, TestInlineDirsLiveSelectionNotice(fixture)),
@@ -359,6 +385,13 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("folder-preview-artwork", PARALLEL, TestFolderPreviewArtwork(fixture)),
     REGRESSION("icons-only-option", PARALLEL, TestIconsOnlyOption(fixture)),
     REGRESSION("folder-preview-refresh", PARALLEL, TestFolderPreviewRefresh(fixture)),
+    REGRESSION("folder-preview-item-overflow", PARALLEL, TestFolderPreviewItemOverflow(fixture)),
+    REGRESSION("shell-hint-stream-flushes", PARALLEL, TestShellHintStreamFlushes(fixture)),
+    REGRESSION("view-steps-from-explorer-view", PARALLEL, TestViewStepsFromExplorerView(fixture)),
+    REGRESSION("zoom-minimum-edge-band", PARALLEL, TestZoomMinimumEdgeBand(fixture)),
+    REGRESSION("zoom-maximum-edge-band", PARALLEL, TestZoomMaximumEdgeBand(fixture)),
+    REGRESSION("zoom-wheel-edge-pulse", PARALLEL, TestZoomWheelEdgePulse(fixture)),
+    REGRESSION("view-step-wheel-content-pulse", PARALLEL, TestViewStepWheelContentPulse(fixture)),
     REGRESSION("adaptive-image-demand", PARALLEL, TestAdaptiveImageDemand()),
     REGRESSION("adaptive-image-pipeline", PARALLEL, TestAdaptiveImagePipeline()),
     REGRESSION("frame-budgets", PARALLEL, TestFrameBudgets()),
@@ -367,6 +400,8 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("dense-grid-drawing", PARALLEL, TestDenseGridDrawing()),
     REGRESSION("icon-alpha-quality", PARALLEL, TestIconAlphaQuality(fixture)),
     REGRESSION("native-icon-sizing", PARALLEL, TestNativeIconSizing(fixture)),
+    REGRESSION("icons-only-keeps-thumbnail-apart", PARALLEL, TestIconsOnlyKeepsThumbnailApart(fixture)),
+    REGRESSION("icons-only-setting-requests-icon", PARALLEL, TestIconsOnlySettingRequestsIcon(fixture)),
     REGRESSION("small-icon-artwork", PARALLEL, TestSmallIconArtwork(fixture)),
     REGRESSION("image-tiers-per-dpi", PARALLEL, TestImageTiersPerDpi()),
     REGRESSION("shell-overlays", PARALLEL, TestShellOverlays(fixture)),
@@ -419,6 +454,16 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("new-item-invoke-target", PARALLEL, TestNewItemInvokeTarget(fixture)),
     REGRESSION("new-item-edit-request", PARALLEL, TestNewItemEditRequest(fixture, false)),
     REGRESSION("new-item-edit-request-nested", PARALLEL, TestNewItemEditRequest(fixture, true)),
+    REGRESSION("miller-new-target", PARALLEL, TestMillerNewTarget(fixture)),
+    REGRESSION("miller-new-column-menu", PARALLEL, TestMillerNewColumnMenu(fixture)),
+    REGRESSION("miller-column-menu-window", PARALLEL, TestMillerColumnMenuWindow(fixture)),
+    REGRESSION("miller-new-command-bar", PARALLEL, TestMillerNewCommandBar(fixture)),
+    REGRESSION("miller-new-rename-first-column-listing", PARALLEL, TestMillerNewRenameKeepsOnFirstColumnListing(fixture)),
+    REGRESSION("miller-new-item-takes-column", PARALLEL, TestMillerNewItemTakesColumn(fixture)),
+    REGRESSION("miller-file-command-selections-disagree", PARALLEL, TestMillerFileCommandSelectionsDisagree(fixture)),
+    REGRESSION("inline-file-command-same-count-other-items", PARALLEL, TestInlineFileCommandSameCountOtherItems(fixture)),
+    REGRESSION("miller-column-menu-keeps-first-arrangement", PARALLEL, TestMillerColumnMenuKeepsFirstColumnArrangement(fixture)),
+    REGRESSION("miller-copy-as-path", SERIAL(Regression::Clipboard), TestMillerCopyAsPath(fixture)),
     REGRESSION("inline-dirs-live-rename-expanded", PARALLEL, TestInlineDirsLiveRenameExpanded(fixture)),
     REGRESSION("inline-dirs-live-rebuild-keeps-place", PARALLEL, TestInlineDirsLiveRebuildKeepsPlace(fixture)),
     REGRESSION("inline-dirs-live-expand-motion", PARALLEL, TestInlineDirsLiveExpandMotion(fixture, false)),

@@ -59,7 +59,7 @@ inline const Coverage kCoverage[]={
     {L"Columns.autoRefitColumns",L"resize-auto-refit"},
     {L"Columns.expandableFolders",L"inline-dirs-expand-collapse"},
     {L"Columns.millerColumns",L"miller-first-column-motion"},
-    {L"enableLogging",L"option-live-sweep-details"},
+    {L"logVerbosity",L"user-options"},
 };
 
 // Settings host for the production LoadSettings path. Records which options

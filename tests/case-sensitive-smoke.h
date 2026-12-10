@@ -88,7 +88,7 @@ struct Columns {
         ~MillerOption() { g_millerColumns=previous; }
     } miller;
     AnimationClockFixture::Freeze clock;
-    explicit Columns(const std::wstring& root) : live(root,3) {
+    explicit Columns(const std::wstring& root,int items=3) : live(root,items) {
         ApplyViewLayout(s,{FVM_LIST,16},false,true);
         FinishColumnTransition(s); StopRowTransition(s);
         Check(MillerLayout(s),"PRECONDITION: List did not present Miller columns");
@@ -335,4 +335,335 @@ static void TestMillerClickRenameColumn(const std::wstring& fixture) {
     Check(s.rename.path==strip.Path(L"alpha\\a.txt"),"the slow second click renamed another item");
     CancelRename(s);
     std::cout<<"PASS: a slow second click renames an item in a later Miller column\n";
+}
+
+// Slow second clicks in two Miller columns, the second before the first's
+// double-click time has passed: the view has one rename timer, and only the
+// second click (the last one made) starts renaming, in its own column.
+static void TestMillerClickRenameLatestColumn(const std::wstring& fixture) {
+    MillerMenu::Strip strip(fixture,L"miller-click-rename-two",true);
+    auto& s=strip.s;
+    ModifierFixture::Session modifiers;
+    FocusFixture::Session focus(strip.live.host.frame,s.hwnd);
+    // A slow second click on the name of an item selected in its column.
+    const auto click=[&](size_t column,const wchar_t* name) {
+        strip.Select(column,{name});
+        const int row=strip.Row(column,name);
+        POINT point{};
+        {
+            ColumnBinding bound(s,column,true);
+            Check(bound.Active(),"PRECONDITION: the column did not bind");
+            const auto at=LayoutItem(s,LayoutRowVisual(s,row,1.f));
+            const POINT list{LogicalX(s,LONG(at.text.left+4.f)),LONG((at.text.top+at.text.bottom)*.5f)};
+            Check(PointOnFilenameText(s,row,list),"PRECONDITION: the click point is not on the name");
+            point=ListToClient(s,list);
+        }
+        FocusFixture::foreground=strip.live.host.frame; FocusFixture::focus=s.hwnd;
+        OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(point.x,point.y));
+        OverlayProc(s.hwnd,WM_LBUTTONUP,0,MAKELPARAM(point.x,point.y));
+        ColumnBinding bound(s,column,true);
+        Check(bound.Active() && s.clickRename.armed,"PRECONDITION: the slow second click was not armed");
+    };
+    click(1,L"a.txt");
+    click(2,L"deep.txt");
+    // Both double-click times have passed (the wake is due now), without
+    // waiting them out; set through each column, as each holds its click.
+    for (size_t column : {size_t(1),size_t(2)}) {
+        ColumnBinding bound(s,column,true);
+        if (s.clickRename.armed) s.clickRename.due=GetTickCount64();
+    }
+    Check(!s.rename.editor,"PRECONDITION: the rename started before the timer");
+    // Windows' timer wake, as the overlay window receives it.
+    OverlayProc(s.hwnd,WM_TIMER,kClickRenameTimerId,0);
+    Check(s.rename.editor!=nullptr,"the later slow second click did not start renaming");
+    Check(s.rename.path==strip.Path(L"alpha\\sub\\deep.txt"),"the earlier click's item was renamed");
+    CancelRename(s);
+    std::cout<<"PASS: of two slow second clicks in different columns, the later one renames its item\n";
+}
+
+namespace CaseSensitive {
+// The real folder, seen through a provider that matches names without case
+// (its parse answers with the first item of that name in any case), and
+// whose listing can fail (a provider that cannot list its items now).
+// Items, names and binding are the real folder's own.
+struct UnlistableFolder final : IShellFolder {
+    ComPtr<IShellFolder> real; LONG refs = 1; bool listable;
+    UnlistableFolder(IShellFolder* folder, bool canList) : real(folder), listable(canList) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void** out) override {
+        if (riid == IID_IUnknown || riid == IID_IShellFolder) { *out = static_cast<IShellFolder*>(this); AddRef(); return S_OK; }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ULONG(InterlockedIncrement(&refs)); }
+    STDMETHODIMP_(ULONG) Release() override { const LONG left = InterlockedDecrement(&refs); if (!left) delete this; return ULONG(left); }
+    STDMETHODIMP ParseDisplayName(HWND h, IBindCtx*, LPWSTR n, ULONG* e, PIDLIST_RELATIVE* p, ULONG* a) override {
+        *p = nullptr; if (e) *e = 0;
+        ComPtr<IEnumIDList> items;
+        if (real->EnumObjects(h, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &items) != S_OK || !items) return E_FAIL;
+        for (PITEMID_CHILD child = nullptr; items->Next(1, &child, nullptr) == S_OK; child = nullptr) {
+            if (!_wcsicmp(ChildParsingName(real.Get(), child).c_str(), n)) {
+                *p = reinterpret_cast<PIDLIST_RELATIVE>(child);
+                if (a) { PCUITEMID_CHILD one = child; if (FAILED(real->GetAttributesOf(1, &one, a))) *a = 0; }
+                return S_OK;
+            }
+            CoTaskMemFree(child);
+        }
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+    STDMETHODIMP EnumObjects(HWND h, SHCONTF f, IEnumIDList** out) override {
+        if (listable) return real->EnumObjects(h, f, out);
+        *out = nullptr; return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+    }
+    STDMETHODIMP BindToObject(PCUIDLIST_RELATIVE p, IBindCtx* c, REFIID r, void** o) override { return real->BindToObject(p, c, r, o); }
+    STDMETHODIMP BindToStorage(PCUIDLIST_RELATIVE p, IBindCtx* c, REFIID r, void** o) override { return real->BindToStorage(p, c, r, o); }
+    STDMETHODIMP CompareIDs(LPARAM l, PCUIDLIST_RELATIVE a, PCUIDLIST_RELATIVE b) override { return real->CompareIDs(l, a, b); }
+    STDMETHODIMP CreateViewObject(HWND h, REFIID r, void** o) override { return real->CreateViewObject(h, r, o); }
+    STDMETHODIMP GetAttributesOf(UINT n, PCUITEMID_CHILD_ARRAY a, SFGAOF* f) override { return real->GetAttributesOf(n, a, f); }
+    STDMETHODIMP GetUIObjectOf(HWND h, UINT n, PCUITEMID_CHILD_ARRAY a, REFIID r, UINT* x, void** o) override
+        { return real->GetUIObjectOf(h, n, a, r, x, o); }
+    STDMETHODIMP GetDisplayNameOf(PCUITEMID_CHILD c, SHGDNF f, STRRET* s) override { return real->GetDisplayNameOf(c, f, s); }
+    STDMETHODIMP SetNameOf(HWND h, PCUITEMID_CHILD c, LPCWSTR n, SHGDNF f, PITEMID_CHILD* o) override
+        { return real->SetNameOf(h, c, n, f, o); }
+};
+} // namespace CaseSensitive
+
+// A name parsed to its case sibling is kept to the item spelled exactly so.
+// When the folder cannot list its items, which item the name is stays
+// unknown: the parse fails and names no item, never the sibling (a rename
+// would otherwise act on the other item).
+static void TestCaseExactParseUnlistable(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto root = MakeRoot(fixture, L"case-parse-unlistable");
+    PIDLIST_ABSOLUTE rootRaw = nullptr;
+    Check(SUCCEEDED(SHParseDisplayName(root.c_str(), nullptr, &rootRaw, 0, nullptr)) && rootRaw, "PRECONDITION: the fixture's ID");
+    const std::unique_ptr<std::remove_pointer_t<PIDLIST_ABSOLUTE>, decltype(&CoTaskMemFree)> rootId(rootRaw, &CoTaskMemFree);
+    ComPtr<IShellFolder> folder;
+    Check(SUCCEEDED(SHBindToObject(nullptr, rootId.get(), nullptr, IID_PPV_ARGS(&folder))), "PRECONDITION: the fixture's folder");
+    const auto parse = [](IShellFolder* in, const wchar_t* text, HRESULT& hr, ULONG& attributes) {
+        std::wstring name = text; PIDLIST_RELATIVE out = nullptr; attributes = SFGAO_FOLDER;
+        hr = ParseDisplayNameExact(in, nullptr, nullptr, name.data(), nullptr, &out, &attributes);
+        std::wstring parsed;
+        if (out) { parsed = ChildParsingName(in, reinterpret_cast<PCUITEMID_CHILD>(out)); CoTaskMemFree(out); }
+        return parsed;
+    };
+    ComPtr<IShellFolder> listing, failing;
+    listing.Attach(new UnlistableFolder(folder.Get(), true));
+    failing.Attach(new UnlistableFolder(folder.Get(), false));
+    // The provider answers both spellings with the same (first) item: the
+    // other spelling is the name it parses to its case sibling.
+    std::wstring first, wanted;
+    {
+        std::wstring name = L"report"; PIDLIST_RELATIVE out = nullptr;
+        Check(SUCCEEDED(listing->ParseDisplayName(nullptr, nullptr, name.data(), nullptr, &out, nullptr)) && out,
+            "PRECONDITION: the provider did not parse report");
+        first = ChildParsingName(folder.Get(), reinterpret_cast<PCUITEMID_CHILD>(out)); CoTaskMemFree(out);
+        Check(first == L"REPORT" || first == L"report", "PRECONDITION: the provider did not answer report with an item of that name");
+        wanted = first == L"REPORT" ? L"report" : L"REPORT";
+    }
+    HRESULT hr = E_FAIL; ULONG attributes = 0;
+    Check(parse(listing.Get(), wanted.c_str(), hr, attributes) == wanted && SUCCEEDED(hr) && (attributes & SFGAO_FOLDER),
+        "a listable folder did not give the item spelled exactly so");
+    // The same provider while it cannot list its items: it still parses (the
+    // test's own provider lists through the real folder), the exact step cannot.
+    const auto parsed = parse(failing.Get(), wanted.c_str(), hr, attributes);
+    Check(parsed != first, "a folder that could not list its items answered with the case sibling");
+    Check(FAILED(hr) && parsed.empty() && !attributes, "an unknown item was not reported as a failure with no item");
+    std::cout << "PASS: an exact parse that cannot list the folder fails instead of naming the case sibling\n";
+}
+
+// A later Miller column lists a case-sensitive folder's "report" and "REPORT".
+// When the selected "report" is deleted, its selection, caret and anchor
+// leave with it: the relisted column never gives them to "REPORT" (a command
+// on the selection would then act on an item the user never selected).
+static void TestCaseMillerSelectionLeavesWithItem(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto outer = JoinPath(fixture, L"case-miller-delete");
+    InlineDirs::MakeFolder(outer);
+    const auto root = MakeRoot(outer, L"pair");
+    Columns columns(outer, 1);
+    auto& s = columns.s;
+    columns.Open(L"pair");
+    const auto lower = JoinPath(root, L"report"), upper = JoinPath(root, L"REPORT");
+    {
+        ActivateMillerColumn(s, 1);
+        ColumnBinding bound(s, 1, true);
+        const int row = columns.Row(1, lower);
+        Check(row >= 0 && columns.Row(1, upper) >= 0, "PRECONDITION: the column does not list both case siblings");
+        SelectWithModifiers(s, row, false, false);
+        Check(s.selected == row && s.selectedFlags[size_t(row)], "PRECONDITION: report was not selected");
+    }
+    Check(DeleteFileW(JoinPath(lower, L"lower.txt").c_str()) && RemoveDirectoryW(lower.c_str()),
+        "PRECONDITION: delete report");
+    columns.live.Flush({L"pair"});
+    columns.live.Settle("the column did not list the deletion");
+    ColumnBinding bound(s, 1, true);
+    Check(columns.Row(1, lower) < 0, "PRECONDITION: the column still lists the deleted report");
+    const int survivor = MillerListRow(s, upper, true);
+    Check(survivor >= 0, "PRECONDITION: the column lost REPORT");
+    Check(!s.selectedFlags[size_t(survivor)], "the deleted report's selection passed to its case sibling REPORT");
+    Check(s.selected != survivor && s.anchor != survivor, "the deleted report's caret or anchor passed to REPORT");
+    std::cout << "PASS: a deleted item's selection leaves with it, not to its case sibling\n";
+}
+
+// The rename box renames "report" to "other" beside its case sibling
+// "REPORT" (with an expanded folder, so the Shell's rename report reaches the
+// expanded-folder handler). The view shows "other" at once; the Shell's own
+// report of the same rename then arrives. At no point does "REPORT" lose its
+// row or take the name "other". newAtOldName: a new folder named "report" is
+// made before the report arrives; the late report does not rename it either.
+static void TestCaseRenameReportKeepsSibling(const std::wstring& fixture, bool newAtOldName) {
+    using namespace CaseSensitive;
+    const auto root = MakeRoot(fixture, newAtOldName ? L"case-rename-report-new" : L"case-rename-report");
+    Live live(root, 3);
+    auto& s = live.state;
+    Toggle(live, L"REPORT", "expanding REPORT did not settle");
+    const auto exactRows = [&](const wchar_t* relative) {
+        const auto path = live.Path(relative);
+        return std::count_if(s.entries.begin(), s.entries.end(), [&](const Entry& e) { return e.path == path; });
+    };
+    // Checked after every message, not only once it settles: the open
+    // folder's own re-list replaces a wrong row, often in the same drain.
+    std::string broken;
+    const auto observe = [&](const char* when) {
+        if (!broken.empty()) return;
+        if (exactRows(L"REPORT") != 1 || exactRows(L"other") > 1 || (newAtOldName && exactRows(L"report") > 1)) {
+            broken = when; std::cout << "CASE rows broke at: " << when << std::endl;
+            PrintRows(live);
+        }
+    };
+    const int row = Row(live, L"report");
+    Check(row >= 0, "PRECONDITION: report is not listed");
+    SelectWithModifiers(s, row, false, false);
+    BeginRename(s, row);
+    Check(s.rename.editor != nullptr, "PRECONDITION: no rename editor");
+    Check(SetWindowTextW(s.rename.editor, L"other"), "PRECONDITION: rename text");
+    const unsigned hints = live.host.shellHints;
+    FinishRename(s, true);
+    Check(GetFileAttributesW(live.Path(L"other").c_str()) != INVALID_FILE_ATTRIBUTES, "PRECONDITION: report was not renamed on disk");
+    Check(exactRows(L"other") == 1 && exactRows(L"REPORT") == 1, "PRECONDITION: the rename was not shown at once");
+    if (newAtOldName) InlineDirs::MakeFolder(live.Path(L"report"));
+    // The rename's own report, delivered (SHCNF_FLUSH) and received here.
+    SHChangeNotify(0, SHCNF_FLUSH, nullptr, nullptr);
+    Check(Eventually([&] { live.Pump(true, [&] { observe("a message of the Shell or the mod"); }); return live.host.shellHints > hints; }, 30000),
+        "the Shell's rename report never arrived");
+    Check(Eventually([&] {
+        live.Pump(true, [&] { observe("a message of the Shell or the mod"); });
+        ReceiveDirectoryResults(s); observe("the folder's re-list");
+        ReceiveInlineTreeResults(s); observe("the expanded folder's re-list");
+        return live.Idle();
+    }, 30000), "the folder did not settle after the rename");
+    Check(broken.empty(), newAtOldName ?
+        "a late rename report renamed REPORT or the new report (rows above)" :
+        "the Shell's report of the rename renamed the case sibling REPORT (rows above)");
+    Check(exactRows(L"other") == 1 && exactRows(L"REPORT") == 1 && exactRows(L"report") == (newAtOldName ? 1 : 0),
+        "the settled folder does not list other, REPORT and the new report each once");
+    Check(std::any_of(s.inlineTree.begin(), s.inlineTree.end(), [&](const auto& node) { return node.path == live.Path(L"REPORT"); }),
+        "REPORT lost its expansion");
+    std::cout << "PASS: the Shell's report of a rename changes only the renamed item, never its case sibling\n";
+}
+
+// "report" and "REPORT" both selected, with the caret on either one: the
+// selection that Explorer's own view holds is both of them, and its caret is
+// the item spelled exactly so. The caret's focus call never deselects the
+// other sibling as a wrong item.
+static void TestCaseNativeSelectionKeepsBothSiblings(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto root = MakeRoot(fixture, L"case-native-both");
+    Live live(root, 3);
+    auto& s = live.state;
+    FocusFixture::Session focus(live.host.frame, s.hwnd);
+    // Explorer's view, read through the Shell's items (their own names).
+    const auto selectedNames = [&] {
+        std::vector<std::wstring> names;
+        ComPtr<IShellItemArray> items; DWORD count = 0;
+        if (SUCCEEDED(s.folderView->Items(SVGIO_SELECTION, IID_PPV_ARGS(&items))) && items && SUCCEEDED(items->GetCount(&count)))
+            for (DWORD i = 0; i < count; ++i) {
+                ComPtr<IShellItem> item; PWSTR name = nullptr;
+                if (SUCCEEDED(items->GetItemAt(i, &item)) && SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &name)) && name)
+                    names.emplace_back(name);
+                CoTaskMemFree(name);
+            }
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    const auto focusedName = [&] {
+        int index = -1; ComPtr<IShellItem> item; PWSTR name = nullptr; std::wstring result;
+        if (SUCCEEDED(s.folderView->GetFocusedItem(&index)) && index >= 0 &&
+            SUCCEEDED(s.folderView->GetItem(index, IID_PPV_ARGS(&item))) && item &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &name)) && name) result = name;
+        CoTaskMemFree(name);
+        return result;
+    };
+    for (const auto& [first, caret] : {std::pair{L"REPORT", L"report"}, std::pair{L"report", L"REPORT"}}) {
+        Regression::Scope scope(Regression::Narrow(std::wstring(L"caret on ") + caret));
+        const int one = Row(live, first), two = Row(live, caret);
+        Check(one >= 0 && two >= 0, "PRECONDITION: both case siblings are not listed");
+        SelectWithModifiers(s, one, false, false);
+        SelectWithModifiers(s, two, true, false);
+        Check(s.selectedFlags[size_t(one)] && s.selectedFlags[size_t(two)] && s.selected == two,
+            "PRECONDITION: the view did not select both siblings with the caret on the second");
+        const bool synced = SyncNativeSelection(s) && !s.pendingNativeSelection;
+        const auto names = selectedNames();
+        const auto focused = focusedName();
+        if (names != std::vector<std::wstring>{L"REPORT", L"report"} || focused != caret) {
+            std::cout << "CASE native selection:";
+            for (const auto& name : names) std::cout << " " << Regression::Narrow(name);
+            std::cout << " focused=" << Regression::Narrow(focused) << " synced=" << synced << std::endl;
+        }
+        Check(names == std::vector<std::wstring>{L"REPORT", L"report"},
+            "Explorer's view did not keep both case siblings selected");
+        Check(focused == caret, "Explorer's caret is not on the item spelled exactly so");
+        Check(synced, "the selection was not confirmed in Explorer's view");
+    }
+    std::cout << "PASS: both case siblings stay selected in Explorer's view, with the caret on either one\n";
+}
+
+// The exact-name check (it reads the view's selection and compares names)
+// runs only where an item has a case sibling. A many-item selection in a
+// folder with none reaches Explorer's view whole, with no check; the caret
+// on one of two case siblings (a case-sensitive folder) is checked.
+static void TestNativeSelectionExactCheckOnlyForSiblings(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    std::vector<std::wstring> checks;
+    SelectionLogFixture::Session logSession(checks);
+    const wchar_t* previousPrefix = std::exchange(SelectionLogFixture::prefix, L"[GPU selection] exact check");
+    const bool previousPerf = g_perf.exchange(true);
+    struct RestoreLog { const wchar_t* prefix; bool perf; ~RestoreLog() { SelectionLogFixture::prefix = prefix; g_perf = perf; } }
+        restoreLog{previousPrefix, previousPerf};
+    {
+        Regression::Scope scope("no case siblings");
+        const auto root = JoinPath(fixture, L"plain-selection");
+        InlineDirs::MakeFolder(root);
+        constexpr int kItems = 40; // Within the direct (unprepared) selection limit.
+        for (int i = 0; i < kItems; ++i) {
+            wchar_t name[16]; swprintf_s(name, L"item%02d.txt", i);
+            InlineDirs::MakeFile(JoinPath(root, name));
+        }
+        Live live(root, kItems);
+        auto& s = live.state;
+        FocusFixture::Session focus(live.host.frame, s.hwnd);
+        SelectWithModifiers(s, 0, false, false);
+        SelectWithModifiers(s, kItems - 1, false, true);
+        Check(std::count(s.selectedFlags.begin(), s.selectedFlags.end(), 1) == kItems, "PRECONDITION: the view did not select every item");
+        checks.clear();
+        const bool synced = SyncNativeSelection(s) && !s.pendingNativeSelection;
+        int count = -1;
+        Check(synced && SUCCEEDED(s.folderView->ItemCount(SVGIO_SELECTION, &count)) && count == kItems,
+            "Explorer's view did not take the whole selection");
+        for (const auto& line : checks) std::cout << "  " << Regression::Narrow(line) << std::endl;
+        Check(checks.empty(), "a selection with no case siblings ran the exact-name check");
+    }
+    {
+        Regression::Scope scope("case siblings");
+        const auto root = MakeRoot(fixture, L"case-exact-check");
+        Live live(root, 3);
+        auto& s = live.state;
+        FocusFixture::Session focus(live.host.frame, s.hwnd);
+        const int row = Row(live, L"report");
+        Check(row >= 0, "PRECONDITION: report is not listed");
+        SelectWithModifiers(s, row, false, false);
+        checks.clear();
+        Check(SyncNativeSelection(s) && !s.pendingNativeSelection, "the selection was not confirmed in Explorer's view");
+        Check(!checks.empty(), "an item with a case sibling was given to Explorer's view without the exact-name check");
+    }
+    std::cout << "PASS: the exact-name check runs only for items with a case sibling\n";
 }

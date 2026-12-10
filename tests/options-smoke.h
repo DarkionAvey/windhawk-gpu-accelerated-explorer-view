@@ -119,6 +119,7 @@ struct Integer {
 };
 inline const Integer integers[]={
     {L"Appearance.rowHeight",32,24,96,&g_row96},
+    {L"logVerbosity",0,0,INT_MAX,&g_logVerbosity}, // Levels past the known ones act as 1.
     {L"Appearance.fontSizePercent",44,20,80,&g_fontPercent},
     {L"Appearance.nativeGridTextPercent",100,25,300,&g_gridFontPercent},
     {L"Appearance.secondaryTextOpacity",45,0,100,&g_secondaryOpacity},
@@ -151,7 +152,6 @@ inline const Boolean booleans[]={
     {L"Columns.autoRefitColumns",true,&g_autoRefitColumns},
     {L"Columns.expandableFolders",true,&g_expandableFolders},
     {L"Columns.millerColumns",true,&g_millerColumns},
-    {L"enableLogging",false,&g_perf},
 };
 // Free-form and choice options with their defaults.
 inline const std::pair<const wchar_t*,const wchar_t*> strings[]={
@@ -211,7 +211,7 @@ static void TestUserOptions() {
     for(const auto& option:integers) {auto before=option.setting->load(); restore.push_back([=] {*option.setting=before;});}
     for(const auto& option:booleans) {auto before=option.setting->load(); restore.push_back([=] {*option.setting=before;});}
     std::atomic<bool>* diagnostics[]={&g_selectionLogging,&g_frameTimeLogging,
-        &g_pipelineTracing,&g_uiTransitionLogging,&g_gpuMemoryLogging};
+        &g_pipelineTracing,&g_uiTransitionLogging,&g_gpuMemoryLogging,&g_auditLogging};
     for(auto* setting:diagnostics) {const bool before=setting->load(); restore.push_back([=] {*setting=before;});}
     const auto family=ConfiguredFontFamily(); const auto placement=g_folderPlacement.load();
     const auto middle=g_middleEllipsis.load(),filename=g_filenameOnly.load();
@@ -252,12 +252,24 @@ static void TestUserOptions() {
         }
         values[option.key]=schema.at(option.key);
     }
+    // Log verbosity: 0 turns every diagnostic off, 1 (and any later unknown
+    // level) every one on, 2 all but the pipeline trace (and its UI
+    // transitions), 3 also without the audit timings.
+    for(int level:{1,2,3,4,0,-3,2}) {
+        set(L"logVerbosity",std::to_wstring(level));
+        const bool on=level>0;
+        Check(g_perf==on,"log verbosity did not set the general log");
+        for(auto* setting:diagnostics)
+            Check(setting->load()==(setting==&g_pipelineTracing || setting==&g_uiTransitionLogging ?
+                on && level!=2 && level!=3 : setting==&g_auditLogging ? on && level!=3 : on),
+                "log verbosity set a diagnostic other than its level names");
+        Check(DiagnosticsEnabled()==on,"log verbosity left the file-naming diagnostics in another state");
+    }
+    values[L"logVerbosity"]=schema.at(L"logVerbosity"); LoadSettings();
     for(const auto& option:booleans) {
         for(int value:{0,1,0,-3}) {
             set(option.key,std::to_wstring(value));
             Check(option.setting->load()==(value!=0),"boolean setting cannot be toggled in both directions");
-            if(std::wstring_view(option.key)==L"enableLogging")
-                for(auto* setting:diagnostics) Check(setting->load()==(value!=0),"unified logging did not toggle every diagnostic");
         }
         values[option.key]=schema.at(option.key);
     }

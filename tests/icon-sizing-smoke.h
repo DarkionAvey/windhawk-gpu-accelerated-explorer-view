@@ -257,3 +257,128 @@ static void TestImageTiersPerDpi() {
     Check(fractional>0,"no fractional-scaling list sizes were exercised");
     std::cout<<"PASS: image tiers include Windows' small/large/extra-large list sizes at 100..400% ("<<fractional<<" non-16-multiple sizes)\n";
 }
+
+// An item with its own icon and its own thumbnail (a provider like a
+// program's or an icon file's): Explorer's "Always show icons, never
+// thumbnails" shows its icon, never the thumbnail decoded before; turning the
+// option off shows the thumbnail again, never the icon.
+static void TestIconsOnlyKeepsThumbnailApart(const std::wstring& fixture) {
+    using namespace IconAlphaFixture;
+    const auto itemPath=std::filesystem::path(fixture)/L"artwork.ico";
+    {
+        const HANDLE file=CreateFileW(itemPath.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(file!=INVALID_HANDLE_VALUE,"private item creation"); CloseHandle(file);
+    }
+    struct Fixture {
+        Fixture(const std::wstring& path) {
+            FramedIconFixture::path=path; FramedIconFixture::icons=FramedIconFixture::thumbnails=0;
+            FramedIconFixture::redThumbnail=true;
+        }
+        ~Fixture() {FramedIconFixture::path.clear(); FramedIconFixture::redThumbnail=false;}
+    } provider(itemPath.wstring());
+    const auto fonts=g_writeFactory;
+    if(!g_writeFactory) Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g_writeFactory.GetAddressOf()))),"icons-only fonts");
+    {
+        PresentationFixture::Tab tab(L"icons-only artwork",1,false,true,false,1400,700);
+        auto& state=tab.state; FocusFixture::Session focus(tab.frame,state.hwnd);
+        state.cachedNativeMode=state.layoutNativeMode=FVM_ICON; state.gridView=true;
+        state.iconPx=96; state.rowPx=140; state.itemsPerRow=1;
+        state.background->imageMemoryProbeAfter=ULLONG_MAX;
+        state.clickPolicy.iconsOnly=false;
+        auto& item=state.entries[0]; item.name=itemPath.filename().wstring(); item.path=itemPath.wstring(); item.folder=false;
+        const auto shown=[&](const char* what) {
+            std::wstring lookup; bool attributes=false; const auto key=IconKey(state,item,lookup,attributes);
+            Check(RequestEntryIcon(state,item,false,{{key,0}}),"artwork demand");
+            Check(Eventually([&] {ReceiveIcons(state,false); auto* record=FindIconRecord(state,key);
+                return record && record->resolved && record->pixels.Ready() && !record->pending;}),what);
+            const auto& pixels=FindIconRecord(state,key)->pixels;
+            // Visible pixels: the item's icon comes from Windows' own icon path.
+            size_t visible=0;
+            for(UINT y=0;y<pixels.height;++y) for(UINT x=0;x<pixels.width;++x) {
+                const BYTE* p=pixels.data.data()+size_t(y)*pixels.stride+x*4;
+                if(p[3]>200) ++visible;
+            }
+            return std::pair{FolderPreviewFixture::RedPixels(pixels),visible};
+        };
+        Check(MakeIconKeyContext(state).thumbnails,"PRECONDITION: the grid view does not show thumbnails");
+        Check(shown("the thumbnail was not delivered").first>0,"PRECONDITION: the provider's thumbnail was not shown");
+        state.clickPolicy.iconsOnly=true;
+        {
+            Regression::Scope scope("icons only");
+            const auto [red,visible]=shown("the icon was not delivered");
+            Check(!red,"icons only still shows the item's thumbnail");
+            Check(visible>0,"icons only shows no artwork for the item");
+        }
+        state.clickPolicy.iconsOnly=false;
+        {
+            Regression::Scope scope("thumbnails again");
+            Check(shown("the thumbnail was not delivered again").first>0,"thumbnails on again still show the item's icon");
+        }
+    }
+    g_writeFactory=fonts;
+    std::cout<<"PASS: icons only shows an item's icon and thumbnails show its thumbnail, never the other\n";
+}
+
+// The same item while it is shown, when the user turns "Always show icons,
+// never thumbnails" on in Explorer's settings: the setting change alone (the
+// Shell's own setting, read by the view's style update) asks for the item's
+// icon; nothing else requests it.
+static void TestIconsOnlySettingRequestsIcon(const std::wstring& fixture) {
+    using namespace IconAlphaFixture;
+    const auto itemPath=std::filesystem::path(fixture)/L"setting-artwork.ico";
+    {
+        const HANDLE file=CreateFileW(itemPath.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(file!=INVALID_HANDLE_VALUE,"private item creation"); CloseHandle(file);
+    }
+    struct Fixture {
+        Fixture(const std::wstring& path) {
+            FramedIconFixture::path=path; FramedIconFixture::icons=FramedIconFixture::thumbnails=0;
+            FramedIconFixture::redThumbnail=true;
+        }
+        ~Fixture() {FramedIconFixture::path.clear(); FramedIconFixture::redThumbnail=false;}
+    } provider(itemPath.wstring());
+    const auto fonts=g_writeFactory;
+    if(!g_writeFactory) Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g_writeFactory.GetAddressOf()))),"icons-only fonts");
+    {
+        StyleFixture::Session settings;
+        StyleFixture::iconsOnly=false;
+        PresentationFixture::Tab tab(L"icons-only setting",1,false,true,false,1400,700);
+        // The view's own window procedure finds its state through the window.
+        SetWindowLongPtrW(tab.state.hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&tab.state));
+        auto& state=tab.state; FocusFixture::Session focus(tab.frame,state.hwnd);
+        state.cachedNativeMode=state.layoutNativeMode=FVM_ICON; state.gridView=true;
+        state.iconPx=96; state.rowPx=140; state.itemsPerRow=1;
+        state.background->imageMemoryProbeAfter=ULLONG_MAX;
+        state.clickPolicy=ReadShellClickPolicy();
+        auto& item=state.entries[0]; item.name=itemPath.filename().wstring(); item.path=itemPath.wstring(); item.folder=false;
+        const auto key=[&] { std::wstring lookup; bool attributes=false; return IconKey(state,item,lookup,attributes); };
+        Check(!state.clickPolicy.iconsOnly && MakeIconKeyContext(state).thumbnails,"PRECONDITION: the grid view does not show thumbnails");
+        Check(state.visible && state.inScope && PresentationVisible(state),"PRECONDITION: the item is not shown");
+        const auto thumbnail=key();
+        Check(RequestEntryIcon(state,item,false,{{thumbnail,0}}),"PRECONDITION: thumbnail demand");
+        Check(Eventually([&] {ReceiveIcons(state,false); auto* record=FindIconRecord(state,thumbnail);
+            return record && record->resolved && !record->pending;}),"PRECONDITION: the thumbnail was not delivered");
+        // The user's change in Explorer's settings, as Windows reports it.
+        StyleFixture::iconsOnly=true;
+        Check((SystemStyleChangeMask(WM_SETTINGCHANGE,0,reinterpret_cast<LPARAM>(L"ShellState")) & kStyleInput)!=0,
+            "PRECONDITION: Explorer's settings change is not an input change");
+        QueueStyleChange(state,kStyleInput);
+        MSG update{};
+        Check(PeekMessageW(&update,state.hwnd,kMsgStyleChanged,kMsgStyleChanged,PM_REMOVE),"the settings change was not queued");
+        OverlayProc(update.hwnd,update.message,update.wParam,update.lParam);
+        Check(state.clickPolicy.iconsOnly,"PRECONDITION: the view did not read the setting");
+        // The item keys both kinds by its path; its record serves one kind. No
+        // request here: only the settings change may replace the thumbnail. If
+        // it asked for nothing, the delivered thumbnail is judged at once.
+        Check(key()==thumbnail,"PRECONDITION: the item's artwork key changed");
+        Check(Eventually([&] {ReceiveIcons(state,false); auto* record=FindIconRecord(state,thumbnail);
+            return record && record->resolved && record->pixels.Ready() && !record->pending;}),"the item's artwork was not delivered");
+        const auto& pixels=FindIconRecord(state,thumbnail)->pixels;
+        std::cout<<"ICONS red="<<FolderPreviewFixture::RedPixels(pixels)<<std::endl;
+        Check(!FolderPreviewFixture::RedPixels(pixels),"the settings change did not ask for the shown item's icon");
+    }
+    g_writeFactory=fonts;
+    std::cout<<"PASS: turning icons only on asks for the shown items' icons by itself\n";
+}

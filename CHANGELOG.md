@@ -1,5 +1,42 @@
  # Changelog
 
+## 1.1.39
+- **ADDED** With "Zoom smoothly", pinching further in when the view is already at its smallest size now gives the same small bounce as pinching past Content. Pinching further out at the largest list size gives the same bounce outward. A pinch that only reaches a limit stops there, as at Content.
+- **ADDED** Ctrl+wheel past Content, the smallest size or the largest list size now gives the same bounce, which plays by itself. The wheel step that reaches the limit stops there.
+
+- **IMPROVED** The "Enable logging" option is now "Log verbosity": 0 is off and 1 logs everything, as before. With 0, the mod now writes no log lines at all. Set it again if you used logging.
+- **IMPROVED** F5 and Ctrl+R now also draw every column again, as switching back to the window does. A refresh now repairs a view that only Alt+Tab repaired before.
+- **IMPROVED** Selecting many items is faster: the extra check for names that differ only in upper and lower case now runs only in folders that have such names.
+- **IMPROVED** With expanded folders, renaming files inside folders that are not expanded no longer makes the mod check the disk on its main thread. This helps on slow network folders.
+- **IMPROVED** Opening a large folder as a Miller column is smoother: the mod no longer copies all of its items on the main thread. For a folder with about 39,000 items, this removes a pause of about 17 ms, and about 7 ms more when a newer listing replaces an older one.
+
+- **FIXED** In Miller columns, Delete could remove an item selected earlier in a later column instead of the new item you just made in an earlier column. The column of a new item now becomes the column you work in. Delete, Copy and Cut now act on the same items the status bar shows.
+- **FIXED** In Miller columns, the column of a folder you deleted (also to the Recycle Bin, or outside Explorer) could stay open. It now closes with the columns after it. A folder that only became hidden keeps its column.
+- **FIXED** With expanded folders in Details, a deleted expanded folder stayed remembered as expanded: a new folder made later with the same name could open expanded.
+- **FIXED** In Miller columns, the status bar could keep showing the item count of the column you left.
+- **FIXED** If Explorer and the mod ever hold different selections, Delete, Copy, Cut and the other item commands now do nothing and Windows plays its default beep. Before, a command could act on the wrong items.
+- **FIXED** In Miller columns, "New" in the command bar and in the right-click menu followed the first column's folder: it could be greyed out (This PC) or show only "Folder" (Users). It now follows the column you work in.
+- **FIXED** In Miller columns, an item made with "New" from the menu of a column after the first was made in the first column's folder. It is now made in the column you right-clicked.
+- **FIXED** In Miller columns, after you closed a column's menu with Escape, a dialog or menu opened next (such as Folder Options or the "..." menu) could still act on that column's folder.
+- **FIXED** In Miller columns, "Show more options" in the menu of a column after the first showed the menu of the first column's folder (for example This PC). It now shows the menu of the column you right-clicked.
+- **FIXED** In Miller columns, "Show more options" on a file or folder in a column after the first opened nothing. It now opens the classic menu of that item.
+- **FIXED** "Show more options" on a folder (in Miller columns and expanded folders too) showed a mixed-up menu: the items of "New" appeared in the main menu, and they did nothing. "New" now stays in its own submenu.
+- **FIXED** In Miller columns, the rename box of a new item could close at once when the first column was This PC, a drive or Users.
+- **FIXED** In Miller columns, using a later column's right-click menu could make This PC lose its "Devices and drives" group until the menu closed.
+- **FIXED** Ctrl+Shift+C (Copy as path) worked only sometimes in the mod's view. It now copies the paths of the items you selected.
+- **FIXED** In case-sensitive folders with an expanded folder, renaming "report" could briefly rename its case sibling "REPORT" too, when Windows reported the rename.
+- **FIXED** In Miller columns, a slow second click to rename an item could do nothing when you had just made one in another column.
+- **FIXED** After turning on "Always show icons, never thumbnails", programs, shortcuts and icon files could keep showing their thumbnail, and turning it off could keep their icon.
+- **FIXED** Folder previews could keep showing old contents after many folders changed at once, in views that also show folder sizes (for example Tiles).
+- **FIXED** While a file kept changing (for example during a download), icon, preview and file type changes in the same window could wait until the changes stopped. They now show within a moment.
+- **FIXED** With "Change the view" for Ctrl+wheel and pinch-to-zoom, fast wheel turns or pinches could skip a view step (for example Details went to Tiles twice instead of to Content). A step while a folder is still opening is now ignored instead of being applied to the wrong view.
+- **FIXED** When two tabs changed Sort by or Group by of the same folder at about the same time, the folder could open later with a mix of both choices or with the older one. The last choice is now kept.
+- **FIXED** In case-sensitive folders, selecting both "report" and "REPORT" kept only one of them selected in Explorer, so commands acted on one item only.
+- **FIXED** In case-sensitive folders, deleting a selected item in a later Miller column could move the selection to its case sibling (for example from "report" to "REPORT").
+- **FIXED** In case-sensitive folders, when a folder could not list its items, a command could act on the case sibling of the item you chose. It now fails instead.
+- **FIXED** If the mod could not start its background work when you expanded a folder, the folder kept waiting forever. The folder now stays closed and you can click it again; the mod stays on.
+- **FIXED** A very large theme margin value could become 0 instead of the largest allowed margin.
+
 ## 1.1.38
 - **ADDED** Themes can now have a `<variables>` tag to change some internal values without a new option: a separate left and right margin (`view-edge-margin-start`, `view-edge-margin-end`) and the speed of all animations (`global-animation-duration-scale`: 10 is ten times slower, 0 turns animations off). Variables always override the matching option. See the theming guide.
 

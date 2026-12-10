@@ -27,7 +27,9 @@ struct Live {
     // as they would on the overlay window; everything else is dispatched.
     // trees=false leaves expanded-folder results to the caller
     // (ReceiveInlineTreeResults), which then observes each one in order.
-    void Pump(bool trees=true) {
+    // each: called after every message, for outcomes that a later message in
+    // the same drain would replace (a re-list publishing over a wrong row).
+    void Pump(bool trees=true,const std::function<void()>& each={}) {
         MSG message{};
         while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) {
             if(!trees && message.hwnd==state.hwnd && message.message==kMsgInlineTreeReady) continue;
@@ -45,10 +47,10 @@ struct Live {
                 message.message==kMsgInlineTreeReady || message.message==kMsgAdoptNativeSelectAll ||
                 message.message==kMsgInlineTreeReopen || message.message==kMsgInlineSelectionNotice ||
                 message.message==kMsgReleaseShellNotify || message.message==kMsgDirectoryReady ||
-                message.message==kMsgInlineSelectionRename || message.message==kMsgPaletteReady ||
-                (message.message==WM_TIMER && message.wParam==kInlineTreeBusyTimerId));
+                message.message==kMsgInlineSelectionRename || message.message==kMsgPaletteReady ||                (message.message==WM_TIMER && message.wParam==kInlineTreeBusyTimerId));
             if(owned) OverlayProc(message.hwnd,message.message,message.wParam,message.lParam);
             else { TranslateMessage(&message); DispatchMessageW(&message); }
+            if(each) each();
         }
     }
     // The mod's own completion state: the open folder and every expanded
@@ -682,3 +684,83 @@ static void TestInlineDirsLiveStress(const std::wstring& fixture) {
         "cancelled listings leave a consistent tree\n";
 }
 
+// A folder expanded after the tab's background stopped (a worker failed:
+// TabBackground::Stop, before its failure notice reaches the view): no lane
+// can start, so no listing completes the request. The folder does not wait
+// forever and the view stays on: the folder stays closed with no busy
+// indicator and no turned chevron, so the next click tries again.
+static void TestInlineDirsLiveWorkerStartFailure(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=JoinPath(fixture,L"worker-start-failure");
+    InlineDirs::MakeFolder(root);
+    InlineDirs::MakeFolder(JoinPath(root,L"inner"));
+    InlineDirs::MakeFile(JoinPath(JoinPath(root,L"inner"),L"a.txt"));
+    Live live(root,1);
+    auto& s=live.state;
+    live.Settle("the folder did not settle");
+    Check(s.visible && !s.suppressedNativeHosts.empty(),"PRECONDITION: the GPU view does not replace the native list");
+    s.background->Stop(); // The tab's own failure path (a worker threw).
+    live.Toggle(L"inner");
+    const auto* node=FindInlineTreeNode(s,live.Path(L"inner"));
+    const bool waiting=node && !node->loaded && (node->requestedQpc.QuadPart || node->spinnerQpc.QuadPart);
+    const bool chevron=std::any_of(s.inlineTreeChevrons.begin(),s.inlineTreeChevrons.end(),
+        [](const ViewState::InlineTreeChevron& c) { return c.expanded; });
+    if(node || chevron || !s.visible)
+        std::cout<<"CASE node="<<(node!=nullptr)<<" waiting="<<waiting<<" chevron="<<chevron
+            <<" gpuVisible="<<s.visible<<" spinners="<<s.inlineTreeSpinners.size()<<std::endl;
+    Check(!waiting,"an expanded folder waits for a listing that no lane can complete");
+    Check(!node && !chevron && s.inlineTreeSpinners.empty(),"a folder that could not list stayed expanded");
+    Check(s.visible && !s.suppressedNativeHosts.empty() && s.total==1,"a folder that could not list turned the view off");
+    std::cout<<"PASS: a folder expanded when no lane can start stays closed, with the view on and no busy indicator\n";
+}
+
+// A rename inside a folder that is not expanded, while another folder is:
+// the view shows neither name, so the Shell's report changes no row or
+// expansion. The UI thread does no rename work for it (no disk check of the
+// names, no row-rename record); the report is still received and handled.
+static void TestInlineDirsLiveUnshownRename(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=JoinPath(fixture,L"unshown-rename");
+    InlineDirs::MakeFolder(root);
+    InlineDirs::MakeFolder(JoinPath(root,L"open"));
+    InlineDirs::MakeFile(JoinPath(JoinPath(root,L"open"),L"a.txt"));
+    const auto deep=JoinPath(JoinPath(root,L"closed"),L"deep");
+    InlineDirs::MakeFolder(JoinPath(root,L"closed"));
+    InlineDirs::MakeFolder(deep);
+    const auto before=JoinPath(deep,L"x.txt"), after=JoinPath(deep,L"y.txt");
+    InlineDirs::MakeFile(before);
+    Live live(root,2);
+    auto& s=live.state;
+    live.Open(L"open");
+    std::vector<std::wstring> treeLog;
+    SelectionLogFixture::Session logSession(treeLog);
+    const wchar_t* previousPrefix=std::exchange(SelectionLogFixture::prefix,L"[GPU tree]");
+    const bool previousPerf=g_perf.exchange(true);
+    struct RestoreLog { const wchar_t* prefix; bool perf; ~RestoreLog() { SelectionLogFixture::prefix=prefix; g_perf=perf; } }
+        restoreLog{previousPrefix,previousPerf};
+    // Checked after every message: a rebuild clears the record.
+    bool recorded=false;
+    const auto observe=[&] {
+        recorded=recorded || std::any_of(s.inlineRowRenames.begin(),s.inlineRowRenames.end(),
+            [&](const auto& rename) { return !_wcsicmp(rename.from.c_str(),before.c_str()); });
+    };
+    Check(MoveFileW(before.c_str(),after.c_str()),"PRECONDITION: the file was not renamed on disk");
+    SHChangeNotify(SHCNE_RENAMEITEM,SHCNF_PATHW|SHCNF_FLUSH,before.c_str(),after.c_str());
+    // The mod's own record that it handled this report.
+    const auto handled=[&] {
+        return std::any_of(treeLog.begin(),treeLog.end(),[&](const std::wstring& line) {
+            return line.find(L"Shell change gone=")!=std::wstring::npos && line.find(before)!=std::wstring::npos; });
+    };
+    Check(Eventually([&] { live.Pump(true,observe); return handled(); },30000),
+        "PRECONDITION: the view never handled the Shell's rename report");
+    live.Settle("the folder did not settle after the rename");
+    const bool gone=std::any_of(treeLog.begin(),treeLog.end(),[&](const std::wstring& line) {
+        return line.find(L"Shell change gone=1")!=std::wstring::npos && line.find(before)!=std::wstring::npos; });
+    if(recorded || gone) {
+        std::cout<<"CASE recorded="<<recorded<<" gone="<<gone<<std::endl;
+        for(const auto& line:treeLog) std::wcout<<L"  "<<line<<std::endl;
+    }
+    Check(!recorded && !gone,"a rename the view does not show was handled as a rename of a shown item");
+    Check(live.Row(L"open")>=0 && FindInlineTreeNode(s,live.Path(L"open")),"the expanded folder changed");
+    std::cout<<"PASS: a rename the view does not show does no rename work on the UI thread\n";
+}

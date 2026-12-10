@@ -218,12 +218,15 @@ struct Browser {
         if (browser) { browser->Unadvise(cookie); browser->Destroy(); }
         if (sink) { sink->view.Reset(); sink->Release(); }
         browser.Reset(); Stop(state.background);
-        // As the overlay's WM_NCDESTROY does: releases posted to it are
-        // released before its queue goes with the window.
-        for (MSG pending{}; PeekMessageW(&pending,state.hwnd,kMsgReleaseShellNotify,kMsgReleaseShellNotify,PM_REMOVE);)
-            OverlayProc(state.hwnd,pending.message,pending.wParam,pending.lParam);
+        // As the overlay's WM_NCDESTROY does: the state is detached first, then
+        // releases posted to it are released before its queue goes with the
+        // window. A release can deliver pending Shell reports to the window;
+        // they must not reach this state, whose lane has stopped.
+        SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, 0);
         if (registered) UnregisterTabOverlay(frame,frame,state.hwnd);
-        SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, 0); DestroyWindow(frame);
+        for (MSG pending{}; PeekMessageW(&pending,state.hwnd,kMsgReleaseShellNotify,kMsgReleaseShellNotify,PM_REMOVE);)
+            SHChangeNotifyDeregister(static_cast<ULONG>(pending.wParam));
+        DestroyWindow(frame);
     }
 };
 }

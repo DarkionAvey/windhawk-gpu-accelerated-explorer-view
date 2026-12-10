@@ -237,6 +237,115 @@ static void TestMillerColumnMenuViewOwner(const std::wstring& fixture) {
     std::cout<<"PASS: the item source answers a later column's selection and leaves the first column's to Explorer\n";
 }
 
+// "Show more options" in a later column: Windows 11's menu asks the view's
+// item source (CDefView::_GetItems) after the column's own request has ended,
+// so nothing is bound. The answer is still the column in use's selection, and
+// a folder's New goes to that folder. It was column 0's (none): the request
+// was refused and no menu opened.
+static void TestMillerShowMoreOptionsItems(const std::wstring& fixture) {
+    MillerMenu::Strip strip(fixture,L"miller-more-options",true);
+    auto& s=strip.s;
+    alignas(16) static char view;
+    t_inlineMenuViews.clear();
+    strip.Select(2,{L"deep.txt"});
+    {
+        const InlineMenuRequest previous=t_inlineMenuRequest;
+        t_inlineMenuRequest=InlineMenuRequest{s.hwnd,s.lifetimeToken};
+        Check(InlineMenuOwner(&view)==&s,"PRECONDITION: the view was not recorded by the column's request");
+        t_inlineMenuRequest=previous;
+    }
+    Check(!s.boundPane,"PRECONDITION: a column is still bound after its request");
+    ComPtr<IShellItemArray> items;
+    const HRESULT hr=DefViewGetItemsHook(&view,SVGIO_SELECTION,0,IID_IShellItemArray,reinterpret_cast<void**>(items.GetAddressOf()));
+    std::cout<<"ITEMS hr=0x"<<std::hex<<unsigned(hr)<<std::dec<<std::endl;
+    Check(SUCCEEDED(hr) && items,"the item source refused the later column's selection after its request");
+    Check(MillerMenu::SamePaths(MillerMenu::ItemPaths(items.Get()),{strip.Path(L"alpha\\sub\\deep.txt")}),
+        "the item source answered another column's selection");
+    ComPtr<IContextMenu> menu;
+    Check(SUCCEEDED(DefViewGetItemsHook(&view,SVGIO_SELECTION,1,IID_IContextMenu,reinterpret_cast<void**>(menu.GetAddressOf()))) && menu,
+        "no item menu for the later column's selection after its request");
+    // A folder selected in a later column: New in its menu is for that folder.
+    strip.Select(1,{L"sub"});
+    Check(!s.boundPane,"PRECONDITION: a column is still bound after selecting");
+    const OwnedPidl folder=ItemMenuFolder(&view,menu.Get());
+    PWSTR path=nullptr;
+    const bool named=folder && SUCCEEDED(SHGetNameFromIDList(folder.get(),SIGDN_FILESYSPATH,&path)) && path;
+    const std::wstring target=named ? path : L"";
+    CoTaskMemFree(path);
+    Check(!_wcsicmp(target.c_str(),strip.Path(L"alpha\\sub").c_str()),"New in a later column's folder menu was not for that folder");
+    t_inlineMenuViews.clear();
+    std::cout<<"PASS: Show more options in a later column gets that column's selection and folder\n";
+}
+
+// F5 and Ctrl+R through the view's own key route: the folder and every
+// column's folder are listed again, and the whole view is drawn again (as the
+// window's activation does), so a refresh repairs what Alt+Tab repairs.
+static void TestMillerRefreshKeyRepaints(const std::wstring& fixture) {
+    MillerMenu::Strip strip(fixture,L"miller-refresh-key",true);
+    auto& s=strip.s;
+    FocusFixture::Session focus(strip.live.host.frame,s.hwnd);
+    Check(s.miller.columns.size()>=3 && s.inlineTree.size()>=2,"PRECONDITION: the strip did not open two later columns");
+    strip.live.Pump();
+    for(const bool ctrl:{false,true}) {
+        Regression::Scope scope(ctrl ? "Ctrl+R" : "F5");
+        ModifierFixture::Session modifiers;
+        if(ctrl) modifiers.keys[VK_CONTROL]=0x80;
+        Check(!s.optimisticStartedAt,"PRECONDITION: a quick-open is pending");
+        std::vector<unsigned long long> requests;
+        for(const auto& node:s.inlineTree) requests.push_back(node.request);
+        ValidateRect(s.hwnd,nullptr);
+        RECT dirty{};
+        Check(!GetUpdateRect(s.hwnd,&dirty,FALSE),"PRECONDITION: the view still had a region to draw");
+        OverlayProc(s.hwnd,WM_KEYDOWN,ctrl ? 'R' : VK_F5,1);
+        for(size_t i=0;i<s.inlineTree.size() && i<requests.size();++i)
+            Check(s.inlineTree[i].request!=requests[i],"a column's folder was not listed again");
+        const bool redraw=GetUpdateRect(s.hwnd,&dirty,FALSE)!=FALSE;
+        RECT client{}; GetClientRect(s.hwnd,&client);
+        std::cout<<"REFRESH redraw="<<redraw<<" dirty="<<dirty.left<<","<<dirty.top<<","<<dirty.right<<","<<dirty.bottom<<std::endl;
+        Check(redraw && EqualRect(&dirty,&client),"the refresh key did not draw the whole view again");
+        strip.live.Pump();
+    }
+    std::cout<<"PASS: F5 and Ctrl+R list every column again and draw the whole view again\n";
+}
+
+// A folder's item menu with New (FolderNewMenu), shown as the classic menu
+// ("Show more options" fills a menu from the same object): opening the main
+// menu must not fill it with New's entries; New's own popup gets them. Real
+// menus (the folder item's own and the Shell's New menu) and the
+// IContextMenu3 calls a menu host makes.
+static void TestFolderNewMenuClassicPopups(const std::wstring& fixture) {
+    const auto root=JoinPath(fixture,L"folder-new-classic");
+    const auto child=JoinPath(root,L"inner");
+    InlineDirs::MakeFolder(root); InlineDirs::MakeFolder(child);
+    PIDLIST_ABSOLUTE raw=nullptr;
+    Check(SUCCEEDED(SHParseDisplayName(child.c_str(),nullptr,&raw,0,nullptr)),"PRECONDITION: parse the folder");
+    OwnedPidl id(raw);
+    ComPtr<IShellFolder> parent; PCUITEMID_CHILD leaf=nullptr;
+    Check(SUCCEEDED(SHBindToParent(id.get(),IID_PPV_ARGS(&parent),&leaf)),"PRECONDITION: the folder's parent");
+    ComPtr<IContextMenu> inner,added; ComPtr<IShellExtInit> init;
+    Check(SUCCEEDED(parent->GetUIObjectOf(nullptr,1,&leaf,IID_IContextMenu,nullptr,reinterpret_cast<void**>(inner.GetAddressOf()))) &&
+        SUCCEEDED(CoCreateInstance(CLSID_NewMenu,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&added))) &&
+        SUCCEEDED(added.As(&init)) && SUCCEEDED(init->Initialize(id.get(),nullptr,nullptr)),"PRECONDITION: the folder's menus");
+    ComPtr<IContextMenu3> menu;
+    menu.Attach(new FolderNewMenu(inner,added));
+    const HMENU popup=CreatePopupMenu();
+    Check(SUCCEEDED(menu->QueryContextMenu(popup,0,1,0x7FFF,CMF_NORMAL)),"PRECONDITION: the combined menu was not filled");
+    HMENU newPopup=nullptr;
+    const int items=GetMenuItemCount(popup);
+    for(int i=items-1;i>=0 && !newPopup;--i) newPopup=GetSubMenu(popup,i);
+    Check(newPopup,"PRECONDITION: the combined menu has no New popup");
+    LRESULT result=0;
+    menu->HandleMenuMsg2(WM_INITMENUPOPUP,reinterpret_cast<WPARAM>(popup),MAKELPARAM(0,FALSE),&result);
+    std::cout<<"MAIN items before="<<items<<" after="<<GetMenuItemCount(popup)<<std::endl;
+    Check(GetMenuItemCount(popup)==items,"opening the main menu filled it with New's entries");
+    const int placeholder=GetMenuItemCount(newPopup);
+    menu->HandleMenuMsg2(WM_INITMENUPOPUP,reinterpret_cast<WPARAM>(newPopup),MAKELPARAM(items-1,FALSE),&result);
+    std::cout<<"NEW items before="<<placeholder<<" after="<<GetMenuItemCount(newPopup)<<std::endl;
+    Check(GetMenuItemCount(newPopup)>placeholder || placeholder>1,"New's own popup was not filled");
+    DestroyMenu(popup);
+    std::cout<<"PASS: a folder's classic menu keeps New's entries in New's own popup\n";
+}
+
 
 // A change in the first column (an item deleted through the Shell) animates
 // its rows by painting, never with the compositor's row scene: that scene is
@@ -330,4 +439,79 @@ static void TestMillerColumnShellRemoval(const std::wstring& fixture) {
     Check(!listed(L"b.txt"),"a file moved out of a later column stayed listed");
     Check(s.miller.columns.size()==2,"the later column closed");
     std::cout<<"PASS: a later Miller column drops items the Shell reports deleted or moved away\n";
+}
+
+// A column's folder that leaves its parent's listing without a removal
+// report (deleted outside Explorer, or the Recycle Bin's report that names
+// no removal): the parent column's next listing closes that column and every
+// column after it. A folder that only became hidden keeps its column.
+static void TestMillerDeletedFolderColumnCloses(const std::wstring& fixture) {
+    MillerMenu::Strip strip(fixture,L"miller-deleted-column",true);
+    auto& s=strip.s;
+    Check(s.miller.columns.size()==3,"PRECONDITION: the strip did not show alpha and sub");
+    // Hidden, still on disk: the listing leaves it out, the column stays.
+    const auto sub=strip.Path(L"alpha\\sub");
+    const DWORD attributes=GetFileAttributesW(sub.c_str());
+    Check(attributes!=INVALID_FILE_ATTRIBUTES &&
+        SetFileAttributesW(sub.c_str(),attributes|FILE_ATTRIBUTE_HIDDEN),"PRECONDITION: sub was not hidden");
+    ForceRefresh(s);
+    strip.live.Settle("the strip did not settle after the hidden folder's refresh");
+    Check(s.miller.columns.size()==3,"the column of a folder that only became hidden closed");
+    Check(SetFileAttributesW(sub.c_str(),attributes),"PRECONDITION: sub was not shown again");
+    // Deleted with no Shell report: the next listing of alpha leaves it out.
+    std::error_code error;
+    std::filesystem::remove_all(sub,error);
+    Check(!error && !std::filesystem::exists(sub),"PRECONDITION: sub was not deleted");
+    ForceRefresh(s);
+    strip.live.Settle("the strip did not settle after the deleted folder's refresh");
+    std::cout<<"KEPT columns="<<s.miller.columns.size()<<" path="<<s.miller.path.size()<<std::endl;
+    Check(s.miller.columns.size()==2,"the column of a deleted folder stayed open");
+    Check(strip.Row(1,L"sub")<0,"the deleted folder stayed listed in its parent column");
+    std::cout<<"PASS: a Miller column whose folder was deleted closes; a hidden one stays\n";
+}
+
+// The same for a folder of the open folder itself (its listing is the
+// view's own, not an expanded folder's): deleted with no Shell report, the
+// next listing closes its column and every column after it.
+static void TestMillerDeletedTopFolderColumnCloses(const std::wstring& fixture) {
+    MillerMenu::Strip strip(fixture,L"miller-deleted-top",true);
+    auto& s=strip.s;
+    Check(s.miller.columns.size()==3,"PRECONDITION: the strip did not show alpha and sub");
+    std::error_code error;
+    std::filesystem::remove_all(strip.Path(L"alpha"),error);
+    Check(!error && !std::filesystem::exists(strip.Path(L"alpha")),"PRECONDITION: alpha was not deleted");
+    ForceRefresh(s);
+    strip.live.Settle("the strip did not settle after the deleted folder's refresh");
+    std::cout<<"KEPT columns="<<s.miller.columns.size()<<" nodes="<<s.inlineTree.size()<<std::endl;
+    Check(strip.Row(0,L"alpha")<0,"PRECONDITION: the deleted folder stayed listed in the first column");
+    Check(s.miller.columns.size()==1,"the columns of a deleted folder of the open folder stayed open");
+    std::cout<<"PASS: the columns of a deleted folder of the open folder close\n";
+}
+
+// Details with expanded folders: an expanded folder of the open folder that
+// is deleted with no Shell report is forgotten with its expanded folders. A
+// new folder made later with the same name shows closed, not the old
+// folder's expansion and rows.
+static void TestInlineDeletedExpandedFolderForgotten(const std::wstring& fixture) {
+    InlineLive::Live live(InlineLive::MakeTree(fixture,L"inline-deleted-expanded"),4);
+    auto& s=live.state;
+    live.Open(L"gamma"); live.Open(L"gamma\\inner");
+    Check(FindInlineTreeNode(s,live.Path(L"gamma")) && FindInlineTreeNode(s,live.Path(L"gamma\\inner")),
+        "PRECONDITION: gamma and inner are not expanded");
+    std::error_code error;
+    std::filesystem::remove_all(live.Path(L"gamma"),error);
+    Check(!error && !std::filesystem::exists(live.Path(L"gamma")),"PRECONDITION: gamma was not deleted");
+    ForceRefresh(s);
+    live.Settle("the view did not settle after the deleted folder's refresh");
+    Check(live.Row(L"gamma")<0,"PRECONDITION: the deleted folder stayed listed");
+    const bool kept=FindInlineTreeNode(s,live.Path(L"gamma"))!=nullptr || FindInlineTreeNode(s,live.Path(L"gamma\\inner"))!=nullptr;
+    std::cout<<"KEPT expanded="<<kept<<" nodes="<<s.inlineTree.size()<<std::endl;
+    Check(!kept,"a deleted expanded folder stayed expanded");
+    // A new, empty folder with the same name.
+    Check(CreateDirectoryW(live.Path(L"gamma").c_str(),nullptr),"PRECONDITION: gamma was not made again");
+    ForceRefresh(s);
+    live.Settle("the view did not settle after the new folder's refresh");
+    Check(live.Row(L"gamma")>=0,"PRECONDITION: the new folder is not listed");
+    Check(live.Row(L"gamma\\c.txt")<0 && live.Row(L"gamma\\inner")<0,"a new folder showed the deleted folder's rows");
+    std::cout<<"PASS: a deleted expanded folder is forgotten; a new one with its name shows closed\n";
 }

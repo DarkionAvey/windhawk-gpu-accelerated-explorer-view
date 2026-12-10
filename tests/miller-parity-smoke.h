@@ -376,3 +376,111 @@ static void TestMissingSymbolsDialog(const std::wstring&) {
     Check(!g_missingSymbolsDialog && !IsWindow(dialog),"unloading left the dialog open");
     std::cout<<"PASS: missing hook symbols are listed in a dialog with Windows' own caption, only with logging, closed on unload\n";
 }
+
+namespace MillerPrepared {
+using namespace MillerParity;
+// A parent with one folder of files, presented as Miller columns; the folder
+// is opened as column 1 and its listing results are left in the tab's queue
+// (Pump(false)) until the caller receives them.
+struct Column {
+    MillerOn miller;
+    std::wstring root, folder;
+    std::unique_ptr<Live> live;
+    std::wstring scope;
+    explicit Column(const std::wstring& fixture, const wchar_t* name) {
+        root = JoinPath(fixture, name);
+        folder = JoinPath(root, L"files");
+        InlineDirs::MakeFolder(root);
+        InlineDirs::MakeFolder(folder);
+        for (int i = 0; i < 200; ++i) {
+            wchar_t leaf[32]; swprintf_s(leaf, L"file%03d.txt", i);
+            InlineDirs::MakeFile(JoinPath(folder, leaf));
+        }
+        live = std::make_unique<Live>(root, 1);
+        PresentList(*live);
+        auto& s = live->state;
+        const int row = Row(s, 0, L"files");
+        Check(row >= 0, "PRECONDITION: the folder is not listed in its parent's column");
+        OpenMillerFolder(s, 0, row);
+        Check(s.miller.path.size() == 1, "PRECONDITION: the folder did not open as a column");
+        scope = s.miller.path[0];
+    }
+    // The column's final listing (its rows as the column presents them),
+    // queued and not yet received.
+    bool Queued(const std::function<void(InlineTreeResult&)>& take = {}) {
+        auto& work = *live->state.background;
+        ExclusiveSrwLock lock(work.directoryLock);
+        for (auto& result : work.treeResults)
+            if (result.scope == scope && result.presented) { if (take) take(result); return true; }
+        return false;
+    }
+    void WaitQueued() {
+        // The lane's own completion: its result is in the tab's queue.
+        Check(Eventually([&] { live->Pump(false); return Queued(); }, 30000),
+            "PRECONDITION: the column's listing never arrived");
+    }
+};
+}
+
+// The column's mutable rows come from the tab's lane: the refill moves them
+// in, and the UI thread copies no row of the listing.
+static void TestMillerColumnRowsFromLane(const std::wstring& fixture) {
+    using namespace MillerPrepared;
+    Column column(fixture, L"miller-rows-from-lane");
+    auto& s = column.live->state;
+    column.WaitQueued();
+    // Every queued result of the column (a provisional order can come first):
+    // the rows the column shows must be one of theirs.
+    std::vector<std::pair<const Entry*, size_t>> lane;
+    {
+        ExclusiveSrwLock lock(s.background->directoryLock);
+        for (auto& result : s.background->treeResults)
+            if (result.scope == column.scope) {
+                lane.push_back({result.paneRows.data(), result.paneRows.size()});
+            }
+    }
+    ReceiveInlineTreeResults(s);
+    const auto* node = FindInlineTreeScope(s, column.scope);
+    Check(node && node->loaded && node->presented && node->presented->size() == 200,
+        "PRECONDITION: the column's listing was not taken");
+    ColumnBinding bound(s, 1, true);
+    const bool taken = std::any_of(lane.begin(), lane.end(), [&](const auto& rows) {
+        return rows.second == 200 && rows.first == s.entries.data(); });
+    if (!taken) std::cout << "CASE column rows=" << s.entries.size() << " are none of the " << lane.size() << " queued results' rows" << std::endl;
+    Check(taken,
+        "the column copied its listing's rows on the UI thread instead of taking the lane's");
+    Check(s.entries.size() == 200 && s.entries.front().treeDepth == 1 && !s.entries.front().treeExpanded,
+        "the column's rows are not presented at its depth");
+    std::cout << "PASS: a Miller column takes its rows from the tab's lane without a copy\n";
+}
+
+// A listing replaced before it is received (the folder listed again): its
+// rows are freed on the tab's properties lane, not on the UI thread.
+static void TestMillerStaleResultFreedOffThread(const std::wstring& fixture) {
+    using namespace MillerPrepared;
+    Column column(fixture, L"miller-stale-result");
+    auto& s = column.live->state;
+    column.WaitQueued();
+    // The folder lists again (as a Shell report makes it): the queued result
+    // now answers an older request.
+    auto* node = FindInlineTreeScope(s, column.scope);
+    Check(node != nullptr, "PRECONDITION: the column has no node");
+    RequestInlineTreeNode(s, *node);
+    // Probe: the stale result's prepared rows, released through a deleter
+    // that records the releasing thread (the rows are the same).
+    struct Release { std::atomic<DWORD> thread{0}; HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr); ~Release() { CloseHandle(done); } };
+    auto release = std::make_shared<Release>();
+    column.Queued([&](InlineTreeResult& result) {
+        auto rows = new std::vector<Entry>(*result.presented);
+        result.presented = std::shared_ptr<const std::vector<Entry>>(rows, [release](const std::vector<Entry>* p) {
+            delete p; release->thread = GetCurrentThreadId(); SetEvent(release->done); });
+    });
+    const DWORD ui = GetCurrentThreadId();
+    ReceiveInlineTreeResults(s);
+    // Released on some thread: its own completion (the event), then judged once.
+    Check(WaitForSingleObject(release->done, 30000) == WAIT_OBJECT_0, "the stale result's rows were never released");
+    if (release->thread == ui) std::cout << "CASE the stale rows were released on the UI thread" << std::endl;
+    Check(release->thread != ui, "a stale column listing's rows were freed on the UI thread");
+    column.live->Settle("the column did not settle after its re-list");
+    std::cout << "PASS: a stale column listing's rows are freed off the UI thread\n";
+}

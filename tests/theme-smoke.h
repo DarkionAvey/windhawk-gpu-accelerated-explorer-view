@@ -586,6 +586,12 @@ static void TestThemeVariables() {
         global-animation-duration-scale="50" />)");
     Check(clamped.viewEdgeMarginStart96==400 && clamped.viewEdgeMarginEnd96==0 && clamped.globalAnimationDurationScale==10.,
         "variables were not limited to their ranges");
+    // Numbers past a long's range are limited before they are rounded.
+    const auto huge=variables(LR"(<variables view-edge-margin-start="1e20px" view-edge-margin-end="-1e20px" />)");
+    Check(huge.viewEdgeMarginStart96==400 && huge.viewEdgeMarginEnd96==0,
+        "a margin past a long's range was not limited to 0 to 400");
+    Check(variables(LR"(<variables view-edge-margin-start="0.5px" />)").viewEdgeMarginStart96==1,
+        "a fractional margin was not rounded");
     Check(variables(LR"(<variables global-animation-duration-scale="0" />)").globalAnimationDurationScale==0. &&
         variables(LR"(<variables global-animation-duration-scale="-2" />)").globalAnimationDurationScale==0. &&
         variables(LR"(<variables global-animation-duration-scale="0.25" />)").globalAnimationDurationScale==.25,
