@@ -1,5 +1,8 @@
  # Changelog
 
+## 1.1.40
+- **FIXED** Folders whose full path is longer than 260 characters now open as expanded folders and as Miller columns, and their files show their type. Files made, renamed or deleted in such folders now show the change, and live updates work in them.
+
 ## 1.1.39
 - **ADDED** With "Zoom smoothly", pinching further in when the view is already at its smallest size now gives the same small bounce as pinching past Content. Pinching further out at the largest list size gives the same bounce outward. A pinch that only reaches a limit stops there, as at Content.
 - **ADDED** Ctrl+wheel past Content, the smallest size or the largest list size now gives the same bounce, which plays by itself. The wheel step that reaches the limit stops there.

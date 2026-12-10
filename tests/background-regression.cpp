@@ -2100,6 +2100,7 @@ static void TestPreviewInput() {
 #include "native-return-smoke.h"
 #include "view-transition-regression-smoke.h"
 #include "case-sensitive-smoke.h"
+#include "long-path-smoke.h"
 #include "regression-manifest.h"
 #include <set>
 

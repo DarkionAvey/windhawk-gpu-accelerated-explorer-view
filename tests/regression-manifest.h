@@ -402,6 +402,8 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("native-icon-sizing", PARALLEL, TestNativeIconSizing(fixture)),
     REGRESSION("icons-only-keeps-thumbnail-apart", PARALLEL, TestIconsOnlyKeepsThumbnailApart(fixture)),
     REGRESSION("icons-only-setting-requests-icon", PARALLEL, TestIconsOnlySettingRequestsIcon(fixture)),
+    REGRESSION("long-path-listing", PARALLEL, TestLongPathListing(fixture)),
+    REGRESSION("long-path-changes", PARALLEL, TestLongPathChanges(fixture)),
     REGRESSION("small-icon-artwork", PARALLEL, TestSmallIconArtwork(fixture)),
     REGRESSION("image-tiers-per-dpi", PARALLEL, TestImageTiersPerDpi()),
     REGRESSION("shell-overlays", PARALLEL, TestShellOverlays(fixture)),
