@@ -126,7 +126,20 @@ try {
     # headers (regression-shards.ps1): one compile with every header reaches
     # the 32-bit compiler's 2 GB address space. The mod itself is in every
     # shard. -TestArguments (aliases, probes) need every test in one executable.
-    $shardCount = if ($TestArguments.Count) { 1 } else { [Math]::Max(1, [Math]::Min(4, [int][Math]::Floor($Jobs / 2))) }
+    # A focused run (-Tests) builds one executable with only the selected
+    # entries and their headers, and reuses a cached one when the sources,
+    # compiler and arguments are unchanged (regression-cache.ps1).
+    $pipelineTests = @($Tests | Where-Object { $_ -ne 'unload' })
+    $selectBuild = $compilePipeline -and $pipelineTests.Count -and !$TestArguments.Count
+    $cacheKey = $null; $cachedExecutable = $null
+    $shardCount = if ($TestArguments.Count -or $selectBuild) { 1 } else { [Math]::Max(1, [Math]::Min(4, [int][Math]::Floor($Jobs / 2))) }
+    if ($selectBuild -and !$Coverage) {
+        . (Join-Path $testDirectory 'regression-cache.ps1')
+        $keyArguments = @($testFlags | ForEach-Object { if ($_ -eq $configuration) { $configurationText } else { $_ } }) +
+            @("-I$testDirectory", '-Wno-unused-function') + $libraries
+        $cacheKey = Get-RegressionCacheKey -ModSource $sourcePath -TestDirectory $testDirectory -Compiler $compiler -Arguments $keyArguments
+        $cachedExecutable = Find-RegressionCachedExecutable -Key $cacheKey -Tests $pipelineTests
+    }
     $executables = @(for ($shard = 0; $shard -lt $shardCount; ++$shard) {
         # Same file name in its own folder: MacType/Windhawk exclusions match it.
         if ($shardCount -eq 1) { $executable } else {
@@ -135,15 +148,20 @@ try {
             Join-Path $folder 'background-regression.exe'
         }
     })
-    if ($compilePipeline) {
-        $shardSources = if ($shardCount -eq 1) { @((Join-Path $testDirectory 'background-regression.cpp')) } else {
+    if ($cachedExecutable) {
+        Write-Output "Reusing the cached test executable: $cachedExecutable"
+        Copy-Item -LiteralPath $cachedExecutable -Destination $executable -Force
+    } elseif ($compilePipeline) {
+        $generated = $selectBuild -or $shardCount -gt 1
+        $shardSources = @(if (!$generated) { Join-Path $testDirectory 'background-regression.cpp' } else {
             . (Join-Path $testDirectory 'regression-shards.ps1')
+            $selection = if ($selectBuild) { $pipelineTests } else { @() }
             @(New-RegressionShardSources -TestDirectory $testDirectory -OutputDirectory $outputDirectory `
-                -ShardCount $shardCount -ModSource $sourcePath | ForEach-Object Source)
-        }
+                -ShardCount $shardCount -ModSource $sourcePath -Selection $selection | ForEach-Object Source)
+        })
         for ($shard = 0; $shard -lt $shardCount; ++$shard) {
             # Helpers of the other shards' tests are deliberately unused here.
-            $shardFlags = if ($shardCount -eq 1) { @() } else { @("-I$testDirectory", '-Wno-unused-function') }
+            $shardFlags = if (!$generated) { @() } else { @("-I$testDirectory", '-Wno-unused-function') }
             $compileTasks += [pscustomobject]@{Name=$(if ($shardCount -eq 1) { 'compile-pipeline' } else { "compile-pipeline-$shard" })
                 FilePath=$compiler; Serial=$false
                 Arguments=@($testFlags)+$shardFlags+@($shardSources[$shard],'-o',$executables[$shard])+$libraries}
@@ -162,8 +180,8 @@ try {
         @($compileTasks | Where-Object { $_.Name -notin @('compile-mod') })
     }
     $peakCache = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'gpu-overlay-regressions\compiler-peaks.json'
-    Invoke-RegressionTasks -Tasks $allCompiles -OutputDirectory $outputDirectory -Jobs $Jobs -Phase compile `
-        -MemoryReserveBytes 3GB -PeakCachePath $peakCache -ProgressAction $ProgressAction
+    if (@($allCompiles).Count) { Invoke-RegressionTasks -Tasks $allCompiles -OutputDirectory $outputDirectory -Jobs $Jobs -Phase compile `
+        -MemoryReserveBytes 3GB -PeakCachePath $peakCache -ProgressAction $ProgressAction }
     $stackReports = @(Get-ChildItem -LiteralPath $outputDirectory -Filter '*.su' -File)
     # The stack budget is a release gate on the mod DLL builds (focused runs skip them).
     if ($releaseCompile) {
@@ -231,6 +249,7 @@ try {
                 foreach ($shardExecutable in $executables) {
                     $manifest = @(& $shardExecutable --list-tests)
                     if ($LASTEXITCODE -ne 0 -or !$manifest.Count) { throw "Cannot read the regression manifest of $shardExecutable" }
+                    if ($cacheKey -and !$cachedExecutable) { Save-RegressionCachedExecutable -Key $cacheKey -Executable $shardExecutable -Manifest $manifest }
                     foreach ($line in $manifest) {
                         if ($line -notmatch '^([a-z0-9-]+)\t(parallel|serial)\t(release|focused)\t([a-z,-]*)$') {
                             throw "Invalid regression manifest line: $line"

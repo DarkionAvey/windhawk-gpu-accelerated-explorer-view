@@ -95,7 +95,8 @@ function Get-RegressionDefinitions([string]$text) {
 }
 
 function New-RegressionShardSources {
-    param([string]$TestDirectory, [string]$OutputDirectory, [int]$ShardCount, [string]$ModSource)
+    # Selection: manifest names for a focused build (one shard holding them).
+    param([string]$TestDirectory, [string]$OutputDirectory, [int]$ShardCount, [string]$ModSource, [string[]]$Selection = @())
     $cppPath = Join-Path $TestDirectory 'background-regression.cpp'
     $cppLines = [IO.File]::ReadAllLines($cppPath)
     $guard = [Array]::IndexOf($cppLines, '#include "regression-guards.h"')
@@ -194,6 +195,29 @@ function New-RegressionShardSources {
     # by another entry) is then built into every shard that has its headers,
     # or into the one that grows least.
     $size = @{}; foreach ($name in $headers.Keys) { $size[$name] = $headers[$name].Length }
+    if ($Selection) {
+        # A focused build: one shard with only the selected entries, the
+        # entries their headers start by name, and the headers all of them need.
+        $byName = @{}; foreach ($e in $entries) { $byName[$e.Name] = $e }
+        $unknown = @($Selection | Where-Object { !$byName.ContainsKey($_) })
+        if ($unknown.Count) { throw "Unknown regression(s): $($unknown -join ', ')" }
+        $shard = [pscustomobject]@{Headers = [Collections.Generic.HashSet[string]]::new($core, [StringComparer]::Ordinal)
+            Entries = [Collections.Generic.HashSet[object]]::new(); Release = 0; Bytes = 0L}
+        $pending = [Collections.Generic.Queue[object]]::new()
+        foreach ($name in $Selection) { $pending.Enqueue($byName[$name]) }
+        do {
+            while ($pending.Count) {
+                $e = $pending.Dequeue()
+                if ($shard.Entries.Add($e)) { foreach ($h in $e.Needs) { [void]$shard.Headers.Add($h) } }
+            }
+            foreach ($e in $entries) {
+                if ($shard.Entries.Contains($e)) { continue }
+                foreach ($h in $shard.Headers) { if ($headers[$h].Contains("--test $($e.Name)`"")) { $pending.Enqueue($e); break } }
+            }
+        } while ($pending.Count)
+        foreach ($h in $shard.Headers) { $shard.Bytes += $size[$h] }
+        $shards = @($shard); $ShardCount = 1
+    } else {
     $shards = @(for ($s = 0; $s -lt $ShardCount; ++$s) {
         [pscustomobject]@{Headers = [Collections.Generic.HashSet[string]]::new($core, [StringComparer]::Ordinal)
             Entries = [Collections.Generic.HashSet[object]]::new(); Release = 0; Bytes = 0L}
@@ -225,6 +249,7 @@ function New-RegressionShardSources {
             if (@($entry.Needs | Where-Object { !$s.Headers.Contains($_) }).Count -eq 0) { [void]$s.Entries.Add($entry); $built = $true }
         }
         if (!$built) { & $place $entry }
+    }
     }
 
     for ($s = 0; $s -lt $ShardCount; ++$s) {
