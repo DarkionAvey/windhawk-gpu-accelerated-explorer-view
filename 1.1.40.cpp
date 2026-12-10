@@ -5410,6 +5410,14 @@ struct ViewState : FolderModel {
         // them, so Details keeps only what the user expanded there.
         std::vector<std::wstring> owned;
         float stripWidth = 0.f;
+        // While a folder's column is held back (its listing pending), the
+        // strip keeps the extent it had: the columns past it fade out in
+        // place and their room stays blank, so the strip does not shrink and
+        // grow again. 0 = nothing held.
+        float heldEnd = 0.f;
+        // Right pressed on a folder whose column is held for its listing: the
+        // caret enters that column once it opens. 0 = none.
+        size_t enterOnListing = 0;
         // The view width the strip last settled at (not mid drag-resize): a
         // narrower view (a Preview/Details pane opening, the window narrowing)
         // brings the worked-in column to the view's end.
@@ -18945,7 +18953,7 @@ void FitMillerColumns(ViewState& state) {
         auto& column = m.columns[d];
         // A user width replaces the shared one; the last column still fills the view.
         const float own = column.userWidth > 0.f ? column.userWidth : fixed;
-        const float width = d + 1 < m.columns.size() ? own : std::max(own, viewport - x);
+        const float width = d + 1 < m.columns.size() || m.heldEnd > 0.f ? own : std::max(own, viewport - x);
         // A finished entrance rests on the column's place; one still running
         // keeps its motion aimed at where the column now rests.
         if (column.motionStarted.QuadPart && MillerColumnProgress(state, d) >= 1.f) column.motionStarted = {};
@@ -18958,7 +18966,7 @@ void FitMillerColumns(ViewState& state) {
         column.width = width;
         x += width;
     }
-    m.stripWidth = x;
+    m.stripWidth = std::max(x, m.heldEnd);
     UpdateMillerBarRooms(state); // Each column's room follows its new size (and rows).
     const float limit = std::max(0.f, x - viewport);
     // A narrower view (a Preview/Details pane opening, the window narrowing)
@@ -19003,9 +19011,11 @@ float MillerDividerX(const ViewState& state, size_t d) {
 // fills the view and has none.
 int MillerDividerAt(const ViewState& state, float x) {
     const auto& m = state.miller;
-    if (!MillerLayout(state) || state.listClient || m.columns.size() < 2) return -1;
+    // Every column with one after it, or the room a held column keeps.
+    const size_t dividers = m.columns.size() - (m.heldEnd > 0.f ? 0 : 1);
+    if (!MillerLayout(state) || state.listClient || m.columns.empty() || !dividers) return -1;
     const float tolerance = float(Scale96(4, ViewDpi(state)));
-    for (size_t d = 0; d + 1 < m.columns.size(); ++d)
+    for (size_t d = 0; d < dividers; ++d)
         if (std::fabs(x - MillerDividerX(state, d)) <= tolerance) return int(d);
     return -1;
 }
@@ -19363,6 +19373,7 @@ void OpenMillerFolder(ViewState& state, size_t column, int row) {
     if (DiagnosticsEnabled())
         Wh_Log(L"[GPU miller] path column=%zu row=%d depth %zu -> %zu focus=%d", column, row, m.path.size(), path.size(), m.focus);
     m.path = std::move(path);
+    m.enterOnListing = 0; // Another path: a pending Right is for a folder no longer opening.
     const auto onPath = [&](const std::wstring& s) {
         return std::find(m.path.begin(), m.path.end(), s) != m.path.end(); // Scopes: exact.
     };
@@ -19406,6 +19417,7 @@ bool MillerColumnEmpty(ViewState& state, size_t column) {
 // leave the strip as it is; another folder opened in a column replaces the
 // columns after it.
 void UpdateMillerPathCollapse(ViewState& state);
+void EnterMillerColumn(ViewState& state, int to);
 void MillerSelectionChanged(ViewState& state, size_t column) {
     if (!MillerLayout(state) || state.presentationOnly || column >= state.miller.columns.size()) return;
     int only = -1;
@@ -19491,7 +19503,7 @@ void RebuildMillerPanes(ViewState& state, bool present) {
             if (DiagnosticsEnabled())
                 Wh_Log(L"[GPU miller] strip dropped columns=%zu path=%zu mode=%d columnsView=%d grid=%d thisPc=%d caller=%p", m.columns.size(),
                     m.path.size(), int(state.layoutNativeMode), int(state.columnsView), int(state.gridView), int(state.thisPcGpu), __builtin_return_address(0));
-            m.columns.clear(); m.stripWidth = 0.f; m.focus = 0; m.leaving.clear();
+            m.columns.clear(); m.stripWidth = m.heldEnd = 0.f; m.focus = 0; m.leaving.clear();
             if (state.millerBindings) for (auto& pane : state.millerPanes) state.millerRetiredPanes.push_back(std::move(pane));
             state.millerPanes.clear();
             m.pressColumn = m.hoverColumn = -1;
@@ -19511,7 +19523,16 @@ void RebuildMillerPanes(ViewState& state, bool present) {
     previous.swap(m.columns);
     std::vector<std::shared_ptr<ListPane>> panes;
     panes.swap(state.millerPanes);
-    m.columns.resize(m.path.size() + 1);
+    // A folder still listing (its spinner on its row's chevron) holds its
+    // column back, so the column slides in with its rows instead of empty.
+    // The hold ends on the node's own completion: rows, empty, an error.
+    size_t ready = m.path.size();
+    for (size_t d = 0; d < m.path.size(); ++d)
+        if (const auto* node = FindInlineTreeScope(state, m.path[d]); node && !node->loaded) { ready = d; break; }
+    if (ready < m.path.size()) {
+        if (!previous.empty()) m.heldEnd = std::max(m.heldEnd, previous.back().x + previous.back().width);
+    } else m.heldEnd = 0.f;
+    m.columns.resize(ready + 1);
     std::vector<float> keptWidth(m.columns.size(), -1.f); // Widths before this rebuild.
     LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
     bool entered = false, replaced = false;
@@ -19635,10 +19656,12 @@ void RebuildMillerPanes(ViewState& state, bool present) {
             gone.column.motion.fromStart = left; gone.column.motion.fromEnd = end;
             // Closed past the new end: across. Replaced: along the column,
             // opposite to the column coming in.
-            const bool across = d >= m.columns.size();
+            // Past a held column: fades where it is (its room stays, blank).
+            const bool held = m.heldEnd > 0.f && d >= m.columns.size();
+            const bool across = d >= m.columns.size() && !held;
             gone.column.motion.toStart = left + (across ? slide : 0.f);
             gone.column.motion.toEnd = end + (across ? slide : 0.f);
-            gone.column.motion.toOffsetY = across ? 0.f : -direction * slide;
+            gone.column.motion.toOffsetY = across || held ? 0.f : -direction * slide;
             gone.column.motion.fromOpacity = opacity; gone.column.motion.toOpacity = 0.f;
             gone.column.motionStarted = now;
             m.leaving.push_back(std::move(gone));
@@ -19652,6 +19675,13 @@ void RebuildMillerPanes(ViewState& state, bool present) {
         Wh_Log(L"[GPU miller] rebuild entered=%d replaced=%d columns=%zu caller=%p", int(entered), int(replaced),
             m.columns.size(), __builtin_return_address(0));
     if (entered) RevealMillerColumn(state, m.columns.size() - 1);
+    // A Right that waited for this column's listing.
+    if (m.enterOnListing > m.path.size()) m.enterOnListing = 0;
+    else if (m.enterOnListing && m.enterOnListing < m.columns.size()) {
+        const int to = int(m.enterOnListing);
+        m.enterOnListing = 0;
+        EnterMillerColumn(state, to);
+    }
     if (present) Redraw(state);
 }
 // Entering or leaving Miller columns (List view, the option). Entering:
@@ -32398,7 +32428,8 @@ void Paint(ViewState& state) {
             }
             // Its trailing edge (as in Finder): a hairline the full height of the
             // view, short or tall listing alike, moving and fading with the column.
-            if (c + 1 < state.miller.columns.size())
+            // A column with a column (or a held one's room) after it.
+            if (c + 1 < state.miller.columns.size() || state.miller.heldEnd > 0.f)
                 DrawMillerColumnDivider(state, state.rtlLayout ? 0.f : width, state.headerPx - offsetY, float(full.bottom) - offsetY);
             if (layer) state.target->PopLayer();
             state.target->PopAxisAlignedClip();
@@ -46463,6 +46494,7 @@ void ActivateMillerColumn(ViewState& state, int column) {
 // open folder, else where it was, else its first row.
 void MillerArrow(ViewState& state, bool forward) {
     auto& m = state.miller;
+    m.enterOnListing = 0; // Another key replaces a Right still waiting.
     const int from = std::clamp(m.focus, 0, int(m.columns.size()) - 1);
     if (forward) {
         bool selectedFirst = false;
@@ -46488,6 +46520,8 @@ void MillerArrow(ViewState& state, bool forward) {
             if (MillerFolderRow(state, state.selected) && state.selected != state.millerPathRow)
                 OpenMillerFolder(state, size_t(from), state.selected);
         }
+        // Its folder still listing: the caret enters its column once it opens.
+        if (size_t(from) + 1 >= m.columns.size() && size_t(from) < m.path.size()) { m.enterOnListing = size_t(from) + 1; return; }
         if (size_t(from) + 1 >= m.columns.size() || MillerColumnEmpty(state, size_t(from) + 1)) return;
     } else if (from == 0) {
         // Left in the first column closes the columns after it: the strip
@@ -46495,7 +46529,11 @@ void MillerArrow(ViewState& state, bool forward) {
         if (m.columns.size() > 1) OpenMillerFolder(state, 0, -1);
         return;
     }
-    const int to = forward ? from + 1 : from - 1;
+    EnterMillerColumn(state, forward ? from + 1 : from - 1);
+}
+// The caret enters a column: its open folder's row, else its selection, else
+// its first row; a folder chosen so opens as the next column.
+void EnterMillerColumn(ViewState& state, int to) {
     ActivateMillerColumn(state, to);
     bool changed = false;
     {

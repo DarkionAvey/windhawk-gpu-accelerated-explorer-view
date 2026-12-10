@@ -68,9 +68,9 @@ static void TestMillerSlideKeptOnSecondOpen(const std::wstring& fixture) {
     std::cout<<"PASS: a column still sliding in keeps its slide when the next column opens\n";
 }
 
-// Right on a folder enters its column before the listing arrives (no row to
-// select yet). Once listed, Right again selects the column's first row and,
-// a folder, opens it as the next column (item 16).
+// Right on a folder whose listing has not arrived: its column is held back
+// (item 13), and the Right waits for it. Once listed, the caret enters the
+// column on its first row and, a folder, opens it as the next column.
 static void TestMillerRightAfterLateListing(const std::wstring& fixture) {
     const auto root=MillerStripFixture::Tree(fixture,L"miller-right-late");
     {
@@ -87,14 +87,9 @@ static void TestMillerRightAfterLateListing(const std::wstring& fixture) {
         }
         // Right, with alpha's listing not yet received (nothing pumped).
         MillerArrow(s,true);
-        Check(s.miller.columns.size()==2 && s.miller.focus==1,"PRECONDITION: Right did not enter alpha's column");
-        {
-            ColumnBinding bound(s,1,true);
-            Check(s.total==0 && s.selected<0,"PRECONDITION: alpha's column was listed before Right entered it");
-        }
+        Check(s.miller.columns.size()==1 && s.miller.focus==0,"Right entered a column whose folder had not listed");
         live.Settle("alpha did not list");
-        Check(MillerStripFixture::RowIn(s,1,L"beta")>=0,"PRECONDITION: alpha's column did not list");
-        MillerArrow(s,true);
+        Check(s.miller.columns.size()>=2 && s.miller.focus==1,"the waiting Right did not enter alpha's column once it listed");
         live.Settle("beta did not list");
         int selected=-1; std::wstring name;
         {
@@ -102,10 +97,9 @@ static void TestMillerRightAfterLateListing(const std::wstring& fixture) {
             selected=s.selected;
             if(selected>=0) name=s.entries[size_t(selected)].name;
         }
-        Check(selected>=0,"Right in a column entered before its listing selected nothing");
-        Check(name==L"beta" && s.miller.columns.size()==3,"Right did not open the first row's folder as the next column");
+        Check(name==L"beta" && s.miller.columns.size()==3,"the waiting Right did not select the first row and open its folder");
     }
-    std::cout<<"PASS: Right in a column entered before its listing selects its first row\n";
+    std::cout<<"PASS: Right on a folder still listing enters its column once it lists\n";
 }
 
 // A resting pointer on a file in a later Miller column shows its tooltip, as
@@ -303,4 +297,43 @@ static void TestMillerOpenFolderShrinksBesideSelection(const std::wstring& fixtu
         Check(ModelSelected(s,alpha) && !s.millerPathCollapsed,"the open folder's highlight did not grow back when it was selected");
     }
     std::cout<<"PASS: a Miller column's open folder shrinks to its chevron beside the selection\n";
+}
+
+// A Miller folder's column waits for its listing (item 13): choosing another
+// folder in column 1 of a three-column strip keeps the strip's room (the old
+// column 2 fades in place, column 1 keeps its divider) until the new folder
+// lists; then its column enters with its rows. The listing is a real one on
+// the tab's lane; its result is only applied when the view's queue runs.
+static void TestMillerColumnWaitsForListing(const std::wstring& fixture) {
+    const auto root=MillerStripFixture::Tree(fixture,L"miller-column-waits");
+    InlineLive::MakeFolder(JoinPath(root,L"alpha\\gamma"));
+    InlineLive::MakeFile(JoinPath(root,L"alpha\\gamma\\g.txt"));
+    {
+        const bool previous=g_millerColumns.exchange(true);
+        struct Restore { bool value; ~Restore() { g_millerColumns=value; } } restore{previous};
+        AnimationClockFixture::Freeze clock;
+        InlineLive::Live live(root,2);
+        auto& s=live.state;
+        MillerStripFixture::Strip(live);
+        OpenMillerFolder(s,0,MillerStripFixture::RowIn(s,0,L"alpha"));
+        live.Settle("alpha did not list");
+        OpenMillerFolder(s,1,MillerStripFixture::RowIn(s,1,L"beta"));
+        live.Settle("beta did not list");
+        MillerStripFixture::Advance(s,1.5);
+        FitMillerColumns(s);
+        Check(s.miller.columns.size()==3,"PRECONDITION: beta did not open as column 2");
+        const float strip=s.miller.stripWidth;
+        const int gamma=MillerStripFixture::RowIn(s,1,L"gamma");
+        Check(gamma>=0,"PRECONDITION: gamma is not in column 1");
+        OpenMillerFolder(s,1,gamma);
+        const auto* node=FindInlineTreeScope(s,s.miller.path.back());
+        Check(node && !node->loaded,"PRECONDITION: gamma listed before the view's queue ran");
+        Check(s.miller.columns.size()==2,"a folder still listing opened its column empty");
+        Check(s.miller.heldEnd>0.f && s.miller.stripWidth>=strip-.5f,"the strip shrank while the next column was held");
+        Check(MillerDividerAt(s,MillerDividerX(s,1))==1,"the column before the held one lost its divider");
+        live.Settle("gamma did not list");
+        Check(s.miller.columns.size()==3 && s.miller.heldEnd==0.f,"gamma's column did not open once it listed");
+        Check(MillerStripFixture::RowIn(s,2,L"g.txt")>=0,"gamma's column opened without its rows");
+    }
+    std::cout<<"PASS: a Miller column waits for its folder's listing, keeping the strip's room\n";
 }

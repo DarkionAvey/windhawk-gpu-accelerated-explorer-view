@@ -105,8 +105,9 @@ static void TestMillerUnreadableColumn(const std::wstring& fixture) {
     std::cout<<"PASS: an unreadable Miller column reports Windows' listing error, not an empty folder\n";
 }
 
-// A new column carries its folder from the moment it opens, before its
-// listing arrives: commands, drops and menus resolve to it at once.
+// A new column waits for its listing (item 13): until then the strip stays
+// as it was and the folder shows as column 0's open folder; once it lists,
+// its column carries the folder and its rows.
 static void TestMillerNewColumnFolder(const std::wstring& fixture) {
     using namespace MillerAudit;
     StyleFixture::Session style;
@@ -120,18 +121,18 @@ static void TestMillerNewColumnFolder(const std::wstring& fixture) {
     auto& s=tab.state;
     Present(tab);
     OpenNamed(tab,0,L"d1");
-    Check(s.miller.columns.size()==2,"PRECONDITION: the folder did not open a column");
+    Check(s.miller.columns.size()==1,"a column opened before its folder listed");
     {
-        ColumnBinding bound(s,1,true);
-        Check(bound.Active(),"the new column did not bind before its listing");
-        Check(!_wcsicmp(ListedFolderPath(s).c_str(),folder.c_str()),"a new column has no folder until its listing arrives");
+        ColumnBinding bound(s,0,true);
+        Check(s.millerPathRow>=0 && s.millerPathRow==tab.Row(L"d1"),"the folder waiting for its listing is not column 0's open folder");
     }
     tab.Settle();
+    Check(s.miller.columns.size()==2,"the folder's column did not open once it listed");
     {
         ColumnBinding bound(s,1,true);
         Check(!_wcsicmp(ListedFolderPath(s).c_str(),folder.c_str()) && tab.Row(L"f.txt")>=0,"the listed column lost its folder");
     }
-    std::cout<<"PASS: a new Miller column has its folder before its listing arrives\n";
+    std::cout<<"PASS: a new Miller column opens with its folder once it lists\n";
 }
 
 // Renaming an open column's folder, or a folder above it, in its column's
