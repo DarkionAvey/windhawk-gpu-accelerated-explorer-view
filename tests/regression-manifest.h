@@ -408,6 +408,8 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("miller-slide-kept-on-second-open", PARALLEL, TestMillerSlideKeptOnSecondOpen(fixture)),
     REGRESSION("miller-right-after-late-listing", PARALLEL, TestMillerRightAfterLateListing(fixture)),
     REGRESSION("this-pc-mapped-drive-group", PARALLEL, TestThisPcMappedDriveGroup(fixture)),
+    REGRESSION("divider-double-click-fits-one-column", PARALLEL, TestDividerDoubleClickFitsOneColumn(fixture)),
+    REGRESSION("divider-double-click-counts-hidden-names", PARALLEL, TestDividerDoubleClickCountsHiddenNames(fixture)),
     REGRESSION("small-icon-artwork", PARALLEL, TestSmallIconArtwork(fixture)),
     REGRESSION("image-tiers-per-dpi", PARALLEL, TestImageTiersPerDpi()),
     REGRESSION("shell-overlays", PARALLEL, TestShellOverlays(fixture)),

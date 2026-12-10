@@ -2828,6 +2828,7 @@ struct FolderChangeStamp {
 struct CachedFolderSnapshot {
     unsigned long long calendarStamp=0;
     std::shared_ptr<const std::vector<Entry>> presentationEntries;
+    unsigned longestNameChars=0; // ViewState::longestNameChars of this listing.
     SharedPidl folderIdentity;
     std::wstring path;
     SortSpec sort;
@@ -3586,6 +3587,7 @@ struct DirectoryResult {
     HWND hwnd = nullptr;
     unsigned long long token = 0;
     std::vector<Entry> entries;
+    unsigned longestName = 0; // Characters of the longest item name (LongestNameLength), counted on the worker.
     std::shared_ptr<const std::vector<Entry>> presentationEntries;
     EntryPathIndex pathIndex;
     std::vector<DetailValue> details;
@@ -3655,6 +3657,7 @@ struct InlineTreeResult {
     // each with its own requests.
     std::wstring scope;
     std::vector<Entry> entries;
+    unsigned longestName = 0; // As DirectoryResult::longestName, counted on the lane.
     // A Miller column's listing (InlineTreeJob::arranged), prepared on the
     // lane as the column presents it: its immutable rows (the presentation
     // snapshot), their sorted path index, and the column's own mutable copy of
@@ -3668,6 +3671,13 @@ struct InlineTreeResult {
     std::optional<ShellGroupSpec> ownGrouping; // The grouping it resolved with that order.
 };
 
+// The longest name or label of a listing, in characters (a quick width
+// estimate; the rows are not measured). Called on the worker that lists them.
+unsigned LongestNameLength(const std::vector<Entry>& entries) {
+    size_t longest = 0;
+    for (const auto& e : entries) longest = std::max({longest, e.name.size(), e.label.size()});
+    return static_cast<unsigned>(std::min<size_t>(longest, UINT_MAX));
+}
 struct PreparedNativeSelection {
     unsigned long long generation = 0, viewToken = 0;
     unsigned long long directoryToken = 0;
@@ -4982,6 +4992,14 @@ struct ViewState : FolderModel {
     std::unordered_map<std::wstring,int> presentationGroups;
     std::vector<int> presentationSectionIndices;
     std::list<const std::wstring*> presentationIconRecent; // icons' own keys; every erase unlinks first.
+    // Characters of the open folder's longest item name, counted on the
+    // worker with its listing: a divider double-click estimates the width of
+    // names not on screen from it (FitColumnToContent).
+    unsigned longestNameChars = 0;
+    // The longest value of every other column seen in this folder, counted as
+    // values reach their rows (NoteLongestCells); a value never loaded is not.
+    std::vector<std::pair<PROPERTYKEY, unsigned>> longestCells;
+    std::wstring longestCellsFolder;
     bool presentationCachePending=false;
     size_t presentationImageWorkingBytes=0;
     std::shared_ptr<const std::vector<Entry>> presentationEntries;
@@ -5323,6 +5341,7 @@ struct ViewState : FolderModel {
         std::wstring path; // Expanded folder (filesystem path), at any depth.
         unsigned short depth = 1; // Depth of its children.
         std::vector<Entry> children; // Sorted listing; empty until loaded.
+        unsigned longestNameChars = 0; // Longest name in children (its listing's count).
         // `children` as a column presents them, and their path index, both
         // built on the lane (InlineTreeResult::presented). Reset whenever the
         // owner edits `children` (a delete, a rename): a refill then builds them.
@@ -13531,6 +13550,7 @@ DirectoryResult PrepareItemSnapshot(DirectoryJob& directory,
     result.hwnd = directory.hwnd;
     result.token = directory.token;
     result.entries = std::move(names);
+    result.longestName = LongestNameLength(result.entries);
     result.error = error;
     result.nativeWitnessExists = directory.nativeWitnessExists;
     return result;
@@ -14489,6 +14509,7 @@ bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
             SortDirectoryEntries(shown, immediate, lane.typeNames, work, generation, false, FolderSizeSource::Recorded);
             if (!current()) return false;
             result.entries = std::move(shown);
+            result.longestName = LongestNameLength(result.entries);
             result.error = job.error;
             result.provisional = true;
             ExclusiveSrwLock lock(work.directoryLock);
@@ -14537,6 +14558,7 @@ bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
         return false;
     }
     result.entries = std::move(job.entries);
+    result.longestName = LongestNameLength(result.entries);
     result.error = job.error;
     return true;
 }
@@ -15717,6 +15739,30 @@ size_t EntryPayloadBytes(const Entry& entry) {
     return bytes;
 }
 
+// Counts a row's loaded column values for the divider double-click estimate
+// (FitColumnToContent): one comparison per value, no scan.
+void NoteLongestCells(ViewState& state, const Entry& entry) {
+    if (state.longestCellsFolder != state.folderPath) {
+        state.longestCells.clear();
+        state.longestCellsFolder = state.folderPath;
+    }
+    const auto note = [&](const PROPERTYKEY& key, size_t chars) {
+        if (!chars) return;
+        const unsigned count = static_cast<unsigned>(std::min<size_t>(chars, UINT_MAX));
+        for (auto& [known, longest] : state.longestCells)
+            if (SameKey(known, key)) { longest = std::max(longest, count); return; }
+        state.longestCells.emplace_back(key, count);
+    };
+    note(PKEY_DateModified, entry.date.size());
+    note(PKEY_ItemTypeText, entry.type.size());
+    note(PKEY_Size, entry.size.size());
+    for (const auto& cell : entry.cells) note(cell.key, cell.text.size());
+}
+unsigned LongestCellChars(const ViewState& state, const PROPERTYKEY& key) {
+    if (state.longestCellsFolder != state.folderPath) return 0;
+    for (const auto& [known, longest] : state.longestCells) if (SameKey(known, key)) return longest;
+    return 0;
+}
 void CacheRowDetails(ViewState& state, Entry& entry, bool remember) {
     // This PC's own rows keep their snapshot cells; items inside an expanded
     // drive cache like any folder's.
@@ -15738,6 +15784,7 @@ void CacheRowDetails(ViewState& state, Entry& entry, bool remember) {
         entry.detailsRefreshEpoch = saved.detailsRefreshEpoch;
         // QueueVisibleDetails decides completeness for the current columns.
         // A column generation invalidates jobs, never completed property keys.
+        NoteLongestCells(state, entry);
         cache.recent.splice(cache.recent.begin(), cache.recent, it->second.recent);
         return;
     }
@@ -15909,6 +15956,7 @@ void CacheDepartingFolder(ViewState& state) {
     snapshot.visibility = state.visibility;
     snapshot.viewMode = {state.layoutNativeMode,state.layoutIconSize};
     snapshot.entries = std::move(state.entries);
+    snapshot.longestNameChars = state.longestNameChars;
     snapshot.presentationEntries=std::move(state.presentationEntries);
     snapshot.pathIndex = std::move(state.entryPathIndex);
     snapshot.pathUpdates = std::move(state.entryPathUpdates);
@@ -16039,6 +16087,7 @@ bool RestoreCachedFolder(ViewState& state) {
     StopRowTransition(state);
     state.typeSearchCandidates.Reset();
     state.entries = std::move(snapshot.entries);
+    state.longestNameChars = snapshot.longestNameChars;
     RetireCachedEntries(state,state.presentationEntries);
     state.presentationEntries=std::move(snapshot.presentationEntries);
     state.presentationModelFolder=state.folderPath;
@@ -19862,6 +19911,7 @@ void ReceiveInlineTreeResults(ViewState& state) {
         node->orderPending = result.provisional;
         node->listingFresh = true;
         RetireCachedEntries(state, node->children);
+        node->longestNameChars = result.longestName;
         node->children = std::move(result.entries);
         RetireCachedEntries(state, node->presented);
         node->presented = std::move(result.presented);
@@ -20324,6 +20374,7 @@ bool CommitItemSnapshot(ViewState& state, DirectoryResult&& result,
         state.presentationModelFolder=state.folderPath;
         state.presentationOrderHash=result.orderHash;
     }
+    if (result.kind == DirectoryResult::Complete) state.longestNameChars = result.longestName;
     const bool changed = ApplyDirectoryNames(state, std::move(result.entries),
                         std::move(result.pathIndex),
                         result.kind == DirectoryResult::Complete,
@@ -20537,6 +20588,7 @@ bool ReceiveDirectoryResults(ViewState& state, DirectoryDelivery delivery = Dire
                 e.detailsReady = true;
                 PipelineEvent(*state.background,{.operation=L"metadata.apply[index,cells]",.a=state.directoryToken,.b=v.columnEpoch,
                     .v={static_cast<double>(v.index),static_cast<double>(e.cells.size())}});
+                NoteLongestCells(state, e);
                 if(!v.failed) CacheRowDetails(state, e, true);
                 if (v.columnEpoch == e.detailsPendingEpoch)
                     e.detailsPending = false;
@@ -23187,98 +23239,128 @@ float NameRowContentWidth(ViewState& state, const Entry& e, const std::wstring& 
     return width;
 }
 
-// Only the actual on-screen rows are sampled. A hard measurement budget keeps
-// pathological column sets bounded, with no enumeration or Shell STA queries.
-void FitColumnsToVisibleRows(ViewState& state) {
-    if (state.columns.empty()) return;
-    const int dpi = ViewDpi(state);
-    const float inset = static_cast<float>(Scale96(kColumnTextPadding96 + 6, dpi));
+// One column's fit widths, measured from the visible rows (shared by the
+// whole-view fit and a divider double-click).
+struct ColumnFitInputs {
+    int dpi = 96;
+    float inset = 0.f, nameInset = 0.f, arrowInset = 0.f, readableText = 0.f, level = 0.f, available = 1.f;
+    int fitDepth = 0;
+    ColumnVisibleSample sample;
+};
+struct ColumnFitMeasure {
+    int minimum = 0;        // Readable floor.
+    float desired = 0.f;    // Within the viewport share.
+    float whole = 0.f;      // Sampled content whole (no viewport cap).
+    float content = 0.f;    // Header and sampled values whole, no floor.
+};
+ColumnFitInputs ColumnFitInputsFor(ViewState& state) {
+    ColumnFitInputs in;
+    const int dpi = in.dpi = ViewDpi(state);
+    in.inset = static_cast<float>(Scale96(kColumnTextPadding96 + 6, dpi));
     // Name's real leading content (gap, checkbox, chevron slot, icon) as the
     // rows lay it out, so the readable text allowance below is all text.
-    const float nameInset = std::max(static_cast<float>(Scale96(kColumnFitNameInset96, dpi) +
+    in.nameInset = std::max(static_cast<float>(Scale96(kColumnFitNameInset96, dpi) +
         IconPixelSize(state)), NameTextOrigin(state) - NameColumnStart(state)) + NameTrailingGap(state);
-    const float arrowInset = static_cast<float>(Scale96(kColumnFitSortInset96, dpi));
+    in.arrowInset = static_cast<float>(Scale96(kColumnFitSortInset96, dpi));
     // CM_COLUMNINFO exposes default/ideal widths, not a readability minimum.
     // Reserve ten body-character advances (twelve for Name), using the same
     // cached font shaping as the cells. The DIP floor also protects short or
     // unresolved values. Name includes its actual icon and trailing padding.
-    const float readableText = ColumnTextWidth(state, L"0000000000", false);
+    in.readableText = ColumnTextWidth(state, L"0000000000", false);
     // Nested rows indent inside the Name column. The deepest presented level
     // joins its minimum, so deep trees overflow into the horizontal scrollbar
     // instead of squeezing every column; each sampled row adds its own level.
-    const float level = InlineTreeLayout(state) ? InlineTreeLevelWidth(state) : 0.f;
-    const int fitDepth = level > 0.f ? state.inlineTreeShownDepth : 0;
+    in.level = InlineTreeLayout(state) ? InlineTreeLevelWidth(state) : 0.f;
+    in.fitDepth = in.level > 0.f ? state.inlineTreeShownDepth : 0;
     // The real safe-zone/list boundary is the width target, regardless of how
     // many columns were previously visible or whether the last was stretched.
-    const float available = std::max(1.f, ListViewportWidth(state));
+    in.available = std::max(1.f, ListViewportWidth(state));
+    in.sample = SampleColumnRows(state);
+    return in;
+}
+ColumnFitMeasure MeasureColumnFit(ViewState& state, const ColumnFitInputs& in, size_t i) {
+    const int dpi = in.dpi;
+    const auto& sample = in.sample;
+    ExplorerColumn& column = state.columns[i];
+    const bool name = ClassifySort(column.key) == SortKind::Name;
+    const float contentInset = name ? in.nameInset : in.inset;
+    const float titleWidth = ColumnTextWidth(state, column.title, true,
+        state.sort.explicitOrder && SameKey(column.key, state.sort.key));
+    float textWidth = 0.f;
+    for (size_t j = 0; j < sample.count; ++j) {
+        const Entry& e = state.entries[static_cast<size_t>(sample.At(j))];
+        const auto* cell = ColumnCellText(e, column.key, state.columnEpoch, state.propertyEpoch);
+        if (const auto* icons = ColumnCellIcons(e, column.key))
+            textWidth = std::max(textWidth, StatusIconsWidth(*icons, std::max(1.f, state.rowPx), StatusIconSize(state)));
+        else if (cell && !cell->empty())
+            textWidth = std::max(textWidth, name ? NameRowContentWidth(state, e, *cell) :
+                ColumnTextWidth(state, *cell, false));
+    }
+    // Dates (and sizes) are auto-fitted whole: their widest sampled value
+    // is their minimum, so the horizontal scrollbar appears before they
+    // would be shortened. Manual divider drags remain unrestricted.
+    const SortKind kind = ClassifySort(column.key);
+    const bool wholeValues = kind == SortKind::Modified || kind == SortKind::Created ||
+        kind == SortKind::Accessed || kind == SortKind::Size;
+    const float captionInset = name ? NameTextOrigin(state)-NameColumnStart(state) :
+        static_cast<float>(Scale96(kColumnTextPadding96, dpi));
+    const float headerNeeded = titleWidth + captionInset +
+        (state.sort.explicitOrder && SameKey(column.key, state.sort.key)
+            ? in.arrowInset : Scale96(kColumnTextPadding96, dpi));
+    float bodyMinimum = std::max(static_cast<float>(Scale96(
+        name ? kColumnFitNameMinWidth96 : kColumnFitMinWidth96, dpi)),
+        in.readableText * (name ? 1.2f : 1.f) + contentInset);
+    if (name) bodyMinimum += in.level * in.fitDepth;
+    else if (wholeValues && textWidth > 0.f) bodyMinimum = std::max(bodyMinimum, textWidth + contentInset);
+    // Keep ordinary localized captions and sort arrows whole. A provider's
+    // unusually long label may ellipsize instead of imposing an unbounded
+    // minimum; its allowance grows with the actual body font as well.
+    ColumnFitMeasure m;
+    m.minimum = static_cast<int>(std::ceil(std::max(bodyMinimum,
+        std::min(headerNeeded, bodyMinimum * 2.f))));
+    const float bodyNeeded = contentInset + (state.thisPcGpu && name && sample.count ?
+        InlineDriveContentWidth(textWidth,dpi) : textWidth);
+    // Don't let one outlier take the entire viewport; show ellipsis there.
+    // An unresolved body adds no content estimate beyond its readable
+    // floor/header. Guessing a wider default can send an entering column
+    // too far inward, then reverse it when short values arrive.
+    const float cap = std::max(static_cast<float>(m.minimum),
+        in.available * (name ? kColumnFitNameMaxViewportFraction :
+            kColumnFitOtherMaxViewportFraction));
+    m.desired = std::clamp(std::max(headerNeeded, bodyNeeded),
+        static_cast<float>(m.minimum), cap);
+    if (!sample.count) {
+        // Empty folders have no body sample or metadata completion.
+        // Retain a useful default width for their initial layout.
+        const int fallback = column.defaultWidth > 0 ? column.defaultWidth :
+            Scale96(name ? 300 : 145, dpi);
+        m.desired = std::max(m.desired,
+            std::min(cap, static_cast<float>(fallback)));
+    }
+    m.whole = std::max(static_cast<float>(m.minimum), bodyNeeded);
+    m.content = std::max(headerNeeded, sample.count ? bodyNeeded : 0.f);
+    return m;
+}
+
+// Only the actual on-screen rows are sampled. A hard measurement budget keeps
+// pathological column sets bounded, with no enumeration or Shell STA queries.
+void FitColumnsToVisibleRows(ViewState& state) {
+    if (state.columns.empty()) return;
+    const ColumnFitInputs in = ColumnFitInputsFor(state);
+    const float available = in.available;
     const int availablePixels = static_cast<int>(std::lround(available));
     const size_t number = state.columns.size();
-    const ColumnVisibleSample sample = SampleColumnRows(state);
     std::vector<float> preferred(number), whole(number);
     std::vector<int> minimums(number);
     int minimumTotal = 0;
     float wanted = 0.f;
     for (size_t i = 0; i < number; ++i) {
-        ExplorerColumn& column = state.columns[i];
-        const bool name = ClassifySort(column.key) == SortKind::Name;
-        const float contentInset = name ? nameInset : inset;
-        const float titleWidth = ColumnTextWidth(state, column.title, true,
-            state.sort.explicitOrder && SameKey(column.key, state.sort.key));
-        float textWidth = 0.f;
-        for (size_t j = 0; j < sample.count; ++j) {
-            const Entry& e = state.entries[static_cast<size_t>(sample.At(j))];
-            const auto* cell = ColumnCellText(e, column.key, state.columnEpoch, state.propertyEpoch);
-            if (const auto* icons = ColumnCellIcons(e, column.key))
-                textWidth = std::max(textWidth, StatusIconsWidth(*icons, std::max(1.f, state.rowPx), StatusIconSize(state)));
-            else if (cell && !cell->empty())
-                textWidth = std::max(textWidth, name ? NameRowContentWidth(state, e, *cell) :
-                    ColumnTextWidth(state, *cell, false));
-        }
-        // Dates (and sizes) are auto-fitted whole: their widest sampled value
-        // is their minimum, so the horizontal scrollbar appears before they
-        // would be shortened. Manual divider drags remain unrestricted.
-        const SortKind kind = ClassifySort(column.key);
-        const bool wholeValues = kind == SortKind::Modified || kind == SortKind::Created ||
-            kind == SortKind::Accessed || kind == SortKind::Size;
-        const float captionInset = name ? NameTextOrigin(state)-NameColumnStart(state) :
-            static_cast<float>(Scale96(kColumnTextPadding96, dpi));
-        const float headerNeeded = titleWidth + captionInset +
-            (state.sort.explicitOrder && SameKey(column.key, state.sort.key)
-                ? arrowInset : Scale96(kColumnTextPadding96, dpi));
-        float bodyMinimum = std::max(static_cast<float>(Scale96(
-            name ? kColumnFitNameMinWidth96 : kColumnFitMinWidth96, dpi)),
-            readableText * (name ? 1.2f : 1.f) + contentInset);
-        if (name) bodyMinimum += level * fitDepth;
-        else if (wholeValues && textWidth > 0.f) bodyMinimum = std::max(bodyMinimum, textWidth + contentInset);
-        // Keep ordinary localized captions and sort arrows whole. A provider's
-        // unusually long label may ellipsize instead of imposing an unbounded
-        // minimum; its allowance grows with the actual body font as well.
-        const int minimum = static_cast<int>(std::ceil(std::max(bodyMinimum,
-            std::min(headerNeeded, bodyMinimum * 2.f))));
-        minimums[i] = minimum;
-        minimumTotal += minimum;
-        const float bodyNeeded = contentInset + (state.thisPcGpu && name && sample.count ?
-            InlineDriveContentWidth(textWidth,dpi) : textWidth);
-        // Don't let one outlier take the entire viewport; show ellipsis there.
-        // An unresolved body adds no content estimate beyond its readable
-        // floor/header. Guessing a wider default can send an entering column
-        // too far inward, then reverse it when short values arrive.
-        const float cap = std::max(static_cast<float>(minimum),
-            available * (name ? kColumnFitNameMaxViewportFraction :
-                kColumnFitOtherMaxViewportFraction));
-        float desired = std::clamp(std::max(headerNeeded, bodyNeeded),
-            static_cast<float>(minimum), cap);
-        if (!sample.count) {
-            // Empty folders have no body sample or metadata completion.
-            // Retain a useful default width for their initial layout.
-            const int fallback = column.defaultWidth > 0 ? column.defaultWidth :
-                Scale96(name ? 300 : 145, dpi);
-            desired = std::max(desired,
-                std::min(cap, static_cast<float>(fallback)));
-        }
-        preferred[i] = desired;
-        whole[i] = std::max(static_cast<float>(minimum), bodyNeeded);
-        wanted += desired;
+        const ColumnFitMeasure m = MeasureColumnFit(state, in, i);
+        minimums[i] = m.minimum;
+        minimumTotal += m.minimum;
+        preferred[i] = m.desired;
+        whole[i] = m.whole;
+        wanted += m.desired;
     }
     const bool fitViewport = minimumTotal <= availablePixels;
     if (!fitViewport) {
@@ -23636,8 +23718,8 @@ void RefitColumns(ViewState& state, const std::vector<ExplorerColumn>& previous)
     Redraw(state);
 }
 
-// User-invoked fits share this one entry point, regardless of whether the
-// trigger is a header wiggle or a divider double-click. No Shell calls or
+// User-invoked whole-view fits share this one entry point (a header wiggle,
+// Ctrl+numpad Plus; a divider double-click fits one column). No Shell calls or
 // text measurements happen during the ensuing compositor-paced animation.
 void RequestAnimatedColumnRefit(ViewState& state,
                                 std::vector<ExplorerColumn> previous) {
@@ -23860,8 +23942,11 @@ void DragDivider(ViewState& state, int x) {
     column.width = std::clamp(state.dragStartPos + delta, Scale96(55, dpi), Scale96(4000, dpi));
     UpdateColumns(state);
 }
-void CommitDivider(ViewState& state) {
-    const int index = state.dragDivider;
+// A width the user chose for one column (a divider drag, or a double-click
+// fit): kept for the tab and given to Explorer's own column.
+void CommitColumnWidth(ViewState& state, int index);
+void CommitDivider(ViewState& state) { CommitColumnWidth(state, state.dragDivider); }
+void CommitColumnWidth(ViewState& state, int index) {
     if (index < 0 || index >= static_cast<int>(state.columns.size())) return;
     state.columns[static_cast<size_t>(index)].userSized = true;
     RememberTabColumns(state);
@@ -23882,6 +23967,71 @@ void CommitDivider(ViewState& state) {
             state.pendingWidthNativeHwnd = nullptr;
     }
     state.lastColumnsProbe = 0;
+}
+// Explorer's divider double-click: the column left of the divider takes its
+// header and visible values whole; the other columns keep their widths. The
+// width is the user's choice for that column, as after a drag.
+void FitColumnToContent(ViewState& state, size_t index) {
+    if (index >= state.columns.size()) return;
+    TabTraceSlowScope trace(L"one column fit", state.hwnd);
+    CancelAutoRefit(state);
+    const auto previous = CaptureColumnLayout(state);
+    const float previousScroll = state.horizontalScroll;
+    StopColumnTransition(state);
+    const ColumnFitInputs in = ColumnFitInputsFor(state);
+    const ColumnFitMeasure m = MeasureColumnFit(state, in, index);
+    const int dpi = ViewDpi(state);
+    auto& column = state.columns[index];
+    const bool name = ClassifySort(column.key) == SortKind::Name;
+    // Name keeps the whole fit's floor: the deepest expanded level's
+    // indentation and a readable allowance (MeasureColumnFit).
+    float width = name ? std::max(m.content, static_cast<float>(m.minimum)) : m.content;
+    // Values not on screen: a quick estimate, never a measurement. The on-screen
+    // row with the longest value is the reference (its width per character and,
+    // for Name, its fixed parts: icon, checkbox, gaps). The longest value of
+    // each listing (names) or each loaded value (other columns) is counted as
+    // it arrives; what never loaded is left out.
+    int reference = -1;
+    size_t referenceChars = 0;
+    for (size_t j = 0; j < in.sample.count; ++j) {
+        const Entry& e = state.entries[static_cast<size_t>(in.sample.At(j))];
+        const auto* cell = ColumnCellText(e, column.key, state.columnEpoch, state.propertyEpoch);
+        if (cell && cell->size() > referenceChars) { referenceChars = cell->size(); reference = in.sample.At(j); }
+    }
+    if (reference >= 0) {
+        const Entry& e = state.entries[static_cast<size_t>(reference)];
+        const std::wstring& text = *ColumnCellText(e, column.key, state.columnEpoch, state.propertyEpoch);
+        const float textWidth = ColumnTextWidth(state, text, false);
+        const float perChar = textWidth / static_cast<float>(referenceChars);
+        const float contentInset = name ? in.nameInset : in.inset;
+        const float fixed = name ? std::max(0.f, NameRowContentWidth(state, e, text) - textWidth -
+            in.level * e.treeDepth) : 0.f;
+        const auto estimate = [&](unsigned chars, unsigned depth) {
+            return chars ? contentInset + fixed + in.level * depth + perChar * chars : 0.f;
+        };
+        if (name) {
+            width = std::max(width, estimate(state.longestNameChars, 0));
+            if (in.level > 0.f)
+                for (const auto& node : state.inlineTree)
+                    if (node.loaded) width = std::max(width, estimate(node.longestNameChars, node.depth));
+        } else {
+            width = std::max(width, estimate(LongestCellChars(state, column.key), 0));
+        }
+    }
+    // The divider drag's limits (DragDivider).
+    column.width = std::clamp(static_cast<int>(std::ceil(width)), Scale96(55, dpi), Scale96(4000, dpi));
+    column.fitMinimumWidth = 0;
+    UpdateColumns(state);
+    CommitColumnWidth(state, static_cast<int>(index));
+    auto from = previous;
+    for (auto& c : from) {
+        c.start += state.horizontalScroll - previousScroll;
+        c.end += state.horizontalScroll - previousScroll;
+    }
+    StartColumnTransition(state, from, false, false, true);
+    state.widthCache.clear();
+    state.measuredNameIndex = -1;
+    Redraw(state);
 }
 // Preserve the Shell's customized widths, but never during the toggle's
 // latency-sensitive UI transaction. A single SetColumnInfo is issued only
@@ -48717,8 +48867,8 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 PressGroupHeader(*s, pressedGroup, POINT{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)});
                 return 0;
             }
-            // A divider double-click is the same explicit animated refit as
-            // a successful wiggle. Require a completed first click on that
+            // A divider double-click fits the column left of it (Explorer):
+            // the others keep their widths. Require a completed first click on that
             // divider in this folder; CS_DBLCLKS alone is HWND-scoped.
             const int divider = DividerAt(*s, x, y);
             const bool validDividerDoubleClick = s->visible && s->inScope &&
@@ -48731,7 +48881,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 (s->touch.replaying || GetTickCount64() - s->dividerClickTick <= GetDoubleClickTime());
             if (validDividerDoubleClick) {
                 ResetMouseClickSequence(*s);
-                RequestAnimatedColumnRefit(*s, s->columns);
+                FitColumnToContent(*s, size_t(divider));
                 return 0;
             }
             const int row = y >= s->headerPx && InsideListX(*s, x) &&

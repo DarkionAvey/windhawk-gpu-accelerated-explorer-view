@@ -1,6 +1,8 @@
  # Changelog
 
 ## 1.1.40
+- **IMPROVED** In Details, double-clicking a column divider now fits only the column to its left, as in Explorer. The other columns keep their widths. The fit also counts long names and values that are not on screen, and the indentation of expanded folders.
+
 - **FIXED** In This PC grouped by Type, mapped network drives now show under "Network locations", as in Explorer, and not under "Devices and drives". (thanks @KirillShchetinnikov, #69)
 - **FIXED** Folders whose full path is longer than 260 characters now open as expanded folders and as Miller columns, and their files show their type. Files made, renamed or deleted in such folders now show the change, and live updates work in them.
 - **FIXED** At the top of a folder, a new item that sorts first now shows. Before, the view scrolled down by one row and hid it. (thanks @MistaMark, #67)
