@@ -1,6 +1,8 @@
  # Changelog
 
 ## 1.1.40
+- **ADDED** In Miller columns, you can drag the divider between two columns to resize the column before it, and double-click it to fit that column to its names, with the same animation as in Details. The width lasts while the column stays open and is not saved.
+
 - **IMPROVED** In Details, double-clicking a column divider now fits only the column to its left, as in Explorer. The other columns keep their widths. The fit also counts long names and values that are not on screen, and the indentation of expanded folders.
 
 - **FIXED** In This PC grouped by Type, mapped network drives now show under "Network locations", as in Explorer, and not under "Devices and drives". (thanks @KirillShchetinnikov, #69)
@@ -8,6 +10,7 @@
 - **FIXED** At the top of a folder, a new item that sorts first now shows. Before, the view scrolled down by one row and hid it. (thanks @MistaMark, #67)
 - **FIXED** In Miller columns, a column that is still sliding in now keeps its slide when you open a folder in it. Before, it jumped to its place while the column before it was still moving.
 - **FIXED** In Miller columns, the Right arrow now works in a column that you entered before its files showed: it selects the first item and opens it if it is a folder. Before, Right did nothing there.
+- **FIXED** In Miller columns, files in the second column and later now show their tooltip when you rest the pointer on them. Before, only files in the first column showed it.
 
 ## 1.1.39
 - **ADDED** With "Zoom smoothly", pinching further in when the view is already at its smallest size now gives the same small bounce as pinching past Content. Pinching further out at the largest list size gives the same bounce outward. A pinch that only reaches a limit stops there, as at Content.

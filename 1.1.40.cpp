@@ -4835,6 +4835,7 @@ struct ItemTip {
     std::wstring suppressed; // Dismissed by input until another item is hovered.
     unsigned long long token = 0; // Pending Columns-lane request; 0 when none.
     POINT anchor{};          // Screen point of the hover that requested it.
+    std::wstring column;     // Miller columns: the scope of the column it was hovered in.
     std::wstring name;
     std::vector<ItemTipRow> rows;
     COLORREF background = CLR_INVALID, foreground = CLR_INVALID, label = CLR_INVALID;
@@ -5396,6 +5397,9 @@ struct ViewState : FolderModel {
             std::wstring scope;     // Its node's scope (empty for column 0).
             float x = 0.f;          // Strip x of its leading edge, at rest.
             float width = 0.f;
+            // A width the user gave it (divider drag or fit), for its life in
+            // the strip only: never saved. 0 = the shared width.
+            float userWidth = 0.f;
             // Entrance: the motion a Details column uses when it is added.
             ColumnMotion motion;
             LARGE_INTEGER motionStarted{};
@@ -5420,6 +5424,10 @@ struct ViewState : FolderModel {
         // Pointer input: the column a press holds until every button is up,
         // and the column the pointer hovers (its hover clears on leaving).
         int pressColumn = -1, hoverColumn = -1;
+        // A divider drag: the column left of it (in reading order), the
+        // pointer's client x at the press and the column's width then.
+        int dividerColumn = -1;
+        float dividerGrabX = 0.f, dividerStartWidth = 0.f;
         // A plain press (no Ctrl or Shift) in this column: its release, unless it
         // became a marquee or a drag, is a click that may open a folder.
         int clickColumn = -1;
@@ -18906,19 +18914,26 @@ void AnimateHorizontalTrackTo(ViewState& state, float next, bool transition = fa
 // the folder chevron, so it follows DPI, text size and zoom. The last column
 // fills the free space; once that is narrower, it keeps the same width too
 // and the strip scrolls sideways.
+// A column's width without its name text: margins, leading content (icon),
+// the folder chevron and the scroll bar's slot.
+float MillerColumnChrome(ViewState& state) {
+    return EdgeMarginStartPx(state) + EdgeMarginEndPx(state) + std::max(0.f, NameTextOrigin(state, false) - ListStartX(state)) +
+        MillerChevronReserve(state) + MillerBarSlot(state);
+}
 void FitMillerColumns(ViewState& state) {
     auto& m = state.miller;
     if (state.presentationOnly) return; // Lanes keep the owner's widths.
     if (m.columns.empty()) { m.stripWidth = 0.f; return; }
     RECT full{}; FullClientRect(state, &full);
     const float viewport = float(std::max(0L, full.right - full.left));
-    const float fixed = EdgeMarginStartPx(state) + EdgeMarginEndPx(state) + std::max(0.f, NameTextOrigin(state, false) - ListStartX(state)) +
-        MillerChevronReserve(state) + MillerBarSlot(state) +
+    const float fixed = MillerColumnChrome(state) +
         ColumnTextWidth(state, std::wstring(kMillerColumnTextDigits, L'0'), false, false);
     float x = 0.f;
     for (size_t d = 0; d < m.columns.size(); ++d) {
         auto& column = m.columns[d];
-        const float width = d + 1 < m.columns.size() ? fixed : std::max(fixed, viewport - x);
+        // A user width replaces the shared one; the last column still fills the view.
+        const float own = column.userWidth > 0.f ? column.userWidth : fixed;
+        const float width = d + 1 < m.columns.size() ? own : std::max(own, viewport - x);
         // A finished entrance rests on the column's place; one still running
         // keeps its motion aimed at where the column now rests.
         if (column.motionStarted.QuadPart && MillerColumnProgress(state, d) >= 1.f) column.motionStarted = {};
@@ -18961,6 +18976,141 @@ void FitMillerColumns(ViewState& state) {
     }
     state.horizontalScroll = std::clamp(state.horizontalScroll, 0.f, limit);
     state.horizontalTarget = std::clamp(state.horizontalTarget, 0.f, limit);
+}
+
+// ---- Miller columns: dividers ----
+// The boundary between column d and the next, in client x: d's trailing edge
+// as it is drawn (its animated edges, as MillerColumnAt hit-tests).
+float MillerDividerX(const ViewState& state, size_t d) {
+    float placeLeft = 0.f, opacity = 1.f, end = 0.f;
+    MillerColumnPlace(state, state.miller.columns[d], placeLeft, opacity, end);
+    const float left = MillerColumnOriginX(state, d);
+    return state.rtlLayout ? left : left + (end - placeLeft);
+}
+// The column whose trailing divider is at client x, or -1. The last column
+// fills the view and has none.
+int MillerDividerAt(const ViewState& state, float x) {
+    const auto& m = state.miller;
+    if (!MillerLayout(state) || state.listClient || m.columns.size() < 2) return -1;
+    const float tolerance = float(Scale96(4, ViewDpi(state)));
+    for (size_t d = 0; d + 1 < m.columns.size(); ++d)
+        if (std::fabs(x - MillerDividerX(state, d)) <= tolerance) return int(d);
+    return -1;
+}
+// The divider drag's limits (DragDivider's in Details).
+float ClampMillerColumnWidth(const ViewState& state, float width) {
+    const int dpi = ViewDpi(state);
+    return std::clamp(width, float(Scale96(55, dpi)), float(Scale96(4000, dpi)));
+}
+// Fits column d to its names, as a Details divider double-click fits its
+// column: the widest name on screen, measured, and a quick estimate for
+// names not on screen (the longest name in characters times the width per
+// character of the longest name on screen). Nothing else is measured.
+void FitMillerColumnToContent(ViewState& state, size_t d) {
+    auto& m = state.miller;
+    if (d >= m.columns.size()) return;
+    float text = 0.f;
+    {
+        ColumnBinding bound(state, d, true);
+        if (!bound.Active()) return;
+        size_t referenceChars = 0; float referenceWidth = 0.f, longest = 0.f;
+        for (int row : VisibleItemRows(state, 0.f)) {
+            const std::wstring& label = EntryLabel(state.entries[size_t(row)]);
+            const float width = ColumnTextWidth(state, label, false, false);
+            text = std::max(text, width);
+            if (label.size() > referenceChars) { referenceChars = label.size(); referenceWidth = width; }
+        }
+        for (const auto& e : state.entries) longest = std::max(longest, float(EntryLabel(e).size()));
+        if (referenceChars) text = std::max(text, referenceWidth / float(referenceChars) * longest);
+    }
+    if (text <= 0.f) return; // An empty or unlisted column keeps its width.
+    // Every column's edges as shown now: the fitted column's edge and the
+    // columns after it move from there on the strip's clock, as a Details
+    // fit animates. A column still sliding in keeps its slide.
+    std::vector<std::pair<float, float>> shown(m.columns.size());
+    for (size_t i = 0; i < m.columns.size(); ++i) {
+        float opacity = 1.f;
+        MillerColumnPlace(state, m.columns[i], shown[i].first, opacity, shown[i].second);
+    }
+    m.columns[d].userWidth = ClampMillerColumnWidth(state, std::ceil(MillerColumnChrome(state) + text));
+    FitMillerColumns(state);
+    LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+    bool moved = false;
+    for (size_t i = 0; i < m.columns.size(); ++i) {
+        auto& column = m.columns[i];
+        if (column.motionStarted.QuadPart && column.motion.Slides() && MillerColumnProgress(state, column) < 1.f) continue;
+        const float start = column.x, end = column.x + column.width;
+        if (fabsf(shown[i].first - start) < .5f && fabsf(shown[i].second - end) < .5f) continue;
+        column.motion = {};
+        column.motion.fromStart = shown[i].first; column.motion.fromEnd = shown[i].second;
+        column.motion.toStart = start; column.motion.toEnd = end;
+        column.motionStarted = now;
+        moved = true;
+    }
+    if (moved) RegisterViewAnimation(state);
+    Redraw(state);
+}
+// Divider input on the unbound strip: the cursor, a drag that resizes the
+// column left of the divider, and a double-click that fits it. Returns true
+// when the message was the divider's.
+bool MillerDividerInput(ViewState& state, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT& result) {
+    auto& m = state.miller;
+    const auto pointX = [&] { return float(GET_X_LPARAM(lParam)); };
+    const auto stop = [&] {
+        m.dividerColumn = -1;
+        if (GetCapture() == hwnd) ReleaseCapture();
+    };
+    if (m.dividerColumn >= 0 && size_t(m.dividerColumn) + 1 >= m.columns.size()) stop(); // Its column closed.
+    switch (msg) {
+    case WM_SETCURSOR: {
+        if (LOWORD(lParam) != HTCLIENT) return false;
+        POINT cursor{};
+        if (m.dividerColumn < 0 && (!GetCursorPos(&cursor) || !ScreenToClient(hwnd, &cursor) ||
+            MillerDividerAt(state, float(cursor.x)) < 0)) return false;
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+        result = TRUE;
+        return true;
+    }
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
+        const int d = MillerDividerAt(state, pointX());
+        if (d < 0) return false;
+        HideItemTip(state, true);
+        if (msg == WM_LBUTTONDBLCLK) FitMillerColumnToContent(state, size_t(d));
+        // A double-click also holds the divider, so its release stays here.
+        m.dividerColumn = d;
+        m.dividerGrabX = pointX();
+        m.dividerStartWidth = m.columns[size_t(d)].width;
+        SetCapture(hwnd);
+        result = 0;
+        return true;
+    }
+    case WM_MOUSEMOVE: {
+        if (m.dividerColumn < 0) return false;
+        if (!(wParam & MK_LBUTTON)) { stop(); result = 0; return true; }
+        const float delta = (pointX() - m.dividerGrabX) * (state.rtlLayout ? -1.f : 1.f);
+        auto& column = m.columns[size_t(m.dividerColumn)];
+        const float width = ClampMillerColumnWidth(state, std::round(m.dividerStartWidth + delta));
+        if (width != column.userWidth) {
+            column.userWidth = width;
+            FitMillerColumns(state);
+            Redraw(state);
+        }
+        result = 0;
+        return true;
+    }
+    case WM_LBUTTONUP:
+        if (m.dividerColumn < 0) return false;
+        stop();
+        result = 0;
+        return true;
+    case WM_CAPTURECHANGED:
+        if (m.dividerColumn < 0) return false;
+        m.dividerColumn = -1;
+        result = 0;
+        return true;
+    default:
+        return false;
+    }
 }
 // Scrolls the strip so a column shows whole (its leading edge first when it
 // is wider than the view), on the horizontal scroll's own animation.
@@ -19359,10 +19509,13 @@ void RebuildMillerPanes(ViewState& state, bool present) {
             return old.scope == column.scope;
         });
         if (kept != previous.end()) {
-            column.x = kept->x; column.width = kept->width;
+            column.x = kept->x; column.width = kept->width; column.userWidth = kept->userWidth;
             keptWidth[d] = kept->width;
             column.motion = kept->motion; column.motionStarted = kept->motionStarted;
-        } else if (d && present && !previous.empty()) {
+        } else {
+            column.userWidth = 0.f; // Another folder in this place: the shared width.
+        }
+        if (kept == previous.end() && d && present && !previous.empty()) {
             // A column added past the strip slides in across; one that
             // replaces another (a sibling folder chosen) slides along it.
             column.motionStarted = now; // Motion is set once its place is known.
@@ -41990,6 +42143,8 @@ void ShowItemTip(ViewState& state, POINT client) {
     tip.mutedPrefix = 0;
     tip.item = entry.path;
     tip.name = EntryLabel(entry);
+    tip.column = MillerLayout(state) && ListColumn(state) < state.miller.columns.size() ?
+        state.miller.columns[ListColumn(state)].scope : std::wstring{};
     tip.anchor = ListToClient(state, client); // A Miller column's list sits at its x.
     ClientToScreen(state.hwnd, &tip.anchor);
     ItemTipJob facts;
@@ -42051,6 +42206,16 @@ void ConsumeItemTip(ViewState& state) {
     }
     auto& tip = state.itemTip;
     if (!result || !tip.token || result->token != tip.token) return;
+    // The result arrives unbound. In Miller columns the hovered row and its
+    // entry are the list's own: judge them in the column the tip was asked in.
+    std::optional<ColumnBinding> bound;
+    if (MillerLayout(state) && !tip.column.empty()) {
+        const auto& columns = state.miller.columns;
+        const auto at = std::find_if(columns.begin(), columns.end(),
+            [&](const MillerColumn& c) { return c.scope == tip.column; });
+        if (at == columns.end()) { HideItemTip(state); return; }
+        bound.emplace(state, size_t(at - columns.begin()));
+    }
     // The pointer may have rested elsewhere, pressed or left meanwhile.
     if (!ItemTipEligible(state, state.hovered) ||
         state.entries[static_cast<size_t>(state.hovered)].path != tip.item) { HideItemTip(state); return; }
@@ -46351,6 +46516,8 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return OverlayListProc(hwnd, msg, wParam, lParam);
     }
     auto& m = s->miller;
+    // A divider between columns resizes or fits the column before it.
+    if (LRESULT handled = 0; MillerDividerInput(*s, hwnd, msg, wParam, lParam, handled)) return handled;
     const bool press = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN ||
         msg == WM_RBUTTONDBLCLK || msg == WM_MBUTTONDOWN || msg == WM_MBUTTONDBLCLK ||
         msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK || msg == WM_POINTERDOWN;
