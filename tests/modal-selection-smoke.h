@@ -96,7 +96,7 @@ static void TestFrameKeyboardReturn(ViewState& state, SelectionFolderView& nativ
             AcknowledgeAnimationFrame(hwnd);
             return 0;
         }
-        if(msg==WM_KEYDOWN || msg==WM_KEYUP || msg==WM_CAPTURECHANGED) return OverlayProc(hwnd,msg,wp,lp);
+        if(msg==WM_KEYDOWN || msg==WM_KEYUP || msg==WM_CHAR || msg==kMsgTypeSearchReady || msg==WM_CAPTURECHANGED) return OverlayProc(hwnd,msg,wp,lp);
         return DefWindowProcW(hwnd,msg,wp,lp);
     }));
     RegisterTabOverlay(frame,frame,gpu);
@@ -182,6 +182,23 @@ static void TestFrameKeyboardReturn(ViewState& state, SelectionFolderView& nativ
             RefreshClipboardItems(state); DispatchHook(&key);
             Check(state.clipboardPaths.empty(),"frame-owned Escape dispatch did not cancel Cut");
             key.wParam=VK_UP;
+            // Type to select with focus on the frame: the characters reach the
+            // list as the arrow keys do, and select the row whose name is typed.
+            Select(state,7);
+            const std::wstring typed=state.entries[3].name;
+            MSG character=key; character.message=WM_CHAR;
+            for(wchar_t ch:typed) { character.wParam=ch; ++character.time; DispatchHook(&character); }
+            // The first search prepares Windows' text comparison on the tab's
+            // worker; the list applies the search when it reports ready.
+            Check(Eventually([&] {
+                for(MSG m{}; PeekMessageW(&m,gpu,0,0,PM_REMOVE);) DispatchMessageW(&m);
+                return !state.typeSearchWaiting;
+            }),"type search did not finish preparing");
+            Check(state.selected==3 && state.selectedFlags[3],"type to select with focus on the Explorer window selected nothing");
+            // End the search (its timeout), so Space below is no search key.
+            state.typeSearch.clear(); state.typeSearchCandidates.Reset(); state.lastTyped=0;
+            KillTimer(gpu,kTypeSearchTimerId);
+            Select(state,7);
         }
         auto untouched=[&] {
             Check(TranslateAcceleratorHook(frame,nullptr,&key)==0 && state.selected==7,

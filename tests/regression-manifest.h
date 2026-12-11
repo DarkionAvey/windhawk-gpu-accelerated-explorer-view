@@ -325,6 +325,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("inline-dirs-live-parity-drag-out", PARALLEL, TestInlineDirsLiveParityDragOut(fixture)),
     REGRESSION("inline-dirs-live-parity-file-keys", PARALLEL, TestInlineDirsLiveParityFileKeys(fixture)),
     // Focused until Undo's invocation from the test host is understood (docs/1.1.21-inline-parity-gaps.md).
+    FOCUSED("network-share-opens", PARALLEL, TestNetworkShareOpens(fixture)),
     FOCUSED("inline-dirs-live-parity-undo", PARALLEL, TestInlineDirsLiveParityUndo(fixture)),
     REGRESSION("inline-dirs-live-parity-properties", PARALLEL, TestInlineDirsLiveParityProperties(fixture)),
     FOCUSED("inline-dirs-live-parity-properties-core", PARALLEL, TestInlineDirsLiveParityPropertiesCore(fixture)),

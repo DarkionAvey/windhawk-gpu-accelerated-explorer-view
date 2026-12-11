@@ -1489,6 +1489,43 @@ std::wstring NativeChildName(IShellFolder* folder, PCUITEMID_CHILD child) {
         data.cFileName[0]) return data.cFileName;
     return folder ? ChildParsingName(folder, child) : std::wstring();
 }
+// Some namespace folders cannot compare their own items: the network's share
+// list (\\server) answers CompareIDs with E_NOTIMPL, even for an item and
+// itself. Explorer's view finds an item by ID through CompareIDs, so there it
+// finds none: SelectAndPositionItems returns S_OK and selects nothing, and
+// GetSelectionState fails. Such a folder's items are found by their place
+// in the view instead: the view's own ID for the item, byte for byte.
+bool FolderComparesItems(IShellFolder* folder, PCUITEMID_CHILD child) {
+    return !folder || !child || SUCCEEDED(folder->CompareIDs(0, child, child));
+}
+int ViewIndexOfItem(IFolderView2* view, PCUITEMID_CHILD child) {
+    int total = 0;
+    if (!view || !child || FAILED(view->ItemCount(SVGIO_ALLVIEW, &total))) return -1;
+    const UINT size = ILGetSize(child);
+    for (int i = 0; i < total; ++i) {
+        PITEMID_CHILD item = nullptr;
+        if (FAILED(view->Item(i, &item)) || !item) continue;
+        const bool same = ILGetSize(item) == size && !memcmp(item, child, size);
+        CoTaskMemFree(item);
+        if (same) return i;
+    }
+    return -1;
+}
+// SelectAndPositionItems for such a folder: by view index. The first item
+// takes the caller's flags (DESELECTOTHERS, the caret); the others are added.
+HRESULT SelectNativeItemsByIndex(IFolderView2* view, UINT count, PCUITEMID_CHILD* items, DWORD flags) {
+    if (!count) return view->SelectItem(-1, flags & SVSI_DESELECTOTHERS ? SVSI_DESELECTOTHERS : flags);
+    HRESULT result = S_OK;
+    bool first = true;
+    for (UINT i = 0; i < count; ++i) {
+        const int index = ViewIndexOfItem(view, items[i]);
+        if (index < 0) { result = E_FAIL; continue; }
+        const DWORD itemFlags = first ? flags : (flags & ~DWORD(SVSI_DESELECTOTHERS | SVSI_FOCUSED | SVSI_SELECTIONMARK));
+        first = false;
+        if (const HRESULT hr = view->SelectItem(index, itemFlags); FAILED(hr)) result = hr;
+    }
+    return result;
+}
 // IFolderView2::SelectAndPositionItems, kept to the items spelled exactly so.
 // Explorer's view finds each item through its folder's CompareIDs, which
 // ignores case: in a case-sensitive folder it selects "REPORT" for "report".
@@ -20703,6 +20740,9 @@ void PublishTreeNames(ViewState& state) {
         copy.treeDepth = entry.treeDepth; copy.treeExpanded = entry.treeExpanded;
         copy.treeEmpty = entry.treeEmpty; copy.treeError = entry.treeError;
         copy.shellContainer = entry.shellContainer;
+        // A drive keeps its bar (and its place in the bars' shared start).
+        copy.driveUsed = entry.driveUsed; copy.driveTotal = entry.driveTotal;
+        copy.driveUsedPercent = entry.driveUsedPercent;
     }
     RetireCachedEntries(state, state.presentationEntries);
     state.presentationEntries = std::move(names);
@@ -23547,8 +23587,8 @@ ColumnVisibleSample SampleColumnRows(ViewState& state) {
     return sample;
 }
 
-// Use the fitter's bounded visible sample and its existing intrinsic shaping
-// cache. Window/column width is deliberately absent from the measurement key:
+// Uses the fitter's intrinsic shaping cache. Window/column width is
+// deliberately absent from the measurement key:
 // widening the view grows only the track, never the gap after short labels.
 // Sample once per paint, then share one result across all row/feedback passes.
 float SharedInlineDriveLabelWidth(ViewState& state) {
@@ -23558,12 +23598,16 @@ float SharedInlineDriveLabelWidth(ViewState& state) {
         cache.font==state.fontPx && cache.dpi==dpi;
     if (state.textRasterPainting && sameFont && cache.paint==state.graphicsPaintSerial)
         return cache.width;
-    const auto sample=SampleColumnRows(state);
-    // Only rows that draw a storage bar share its label band: the rows of an
-    // expanded drive (its folders) never move the bars.
+    // Every row that draws a storage bar shares its label band, on screen or
+    // not: the bars keep their start while drives scroll in and out of view.
+    // The rows of an expanded drive (its folders) never move the bars, and
+    // bar rows are the listing's own (top-level) rows, so a deep row is
+    // skipped before its label is read.
     std::vector<std::wstring_view> labels;
-    for (size_t i=0;i<sample.count;++i) {
-        const Entry& entry=ModelEntry(state,sample.At(i));
+    for (int i=0;i<state.total;++i) {
+        if (!state.presentationOnly && size_t(i)>=state.entries.size()) break;
+        const Entry& entry=ModelEntry(state,i);
+        if (entry.treeDepth>0) continue;
         if (entry.driveTotal || entry.driveUsedPercent>=0)
             labels.push_back(std::wstring_view(EntryLabel(entry)).substr(0,kColumnFitTextLimit));
     }
@@ -33130,11 +33174,13 @@ void RestoreVerifiedSelection(ViewState& state) {
     Redraw(state);
 }
 
-bool NativeSelectionTarget(IFolderView2* view, PCUITEMID_CHILD child) {
+bool NativeSelectionTarget(IFolderView2* view, PCUITEMID_CHILD child, IShellFolder* folder = nullptr) {
     if (!child) return false;
     DWORD flags=0;
     const HRESULT hr=view->GetSelectionState(child,&flags);
-    return SUCCEEDED(hr) || hr==E_NOTIMPL || hr==E_NOINTERFACE;
+    if (SUCCEEDED(hr) || hr==E_NOTIMPL || hr==E_NOINTERFACE) return true;
+    // A folder that cannot compare its items: found by its place in the view.
+    return folder && !FolderComparesItems(folder, child) && ViewIndexOfItem(view, child) >= 0;
 }
 
 void RejectSelectionRows(ViewState& state, const std::vector<int>& rejected) {
@@ -33340,7 +33386,7 @@ bool ValidatePreparedSelection(ViewState& state, const std::shared_ptr<PreparedN
     const OwnerSliceBudget budget(state);
     for (bool first=true; job->validationCursor<job->children.size() && (first || budget.Remaining()); first=false) {
         auto& child=job->children[job->validationCursor++];
-        const bool valid=NativeSelectionTarget(view.Get(),child.get());
+        const bool valid=NativeSelectionTarget(view.Get(),child.get(),state.folder.Get());
         if (!current()) return false;
         if (!valid) child.reset();
     }
@@ -33383,7 +33429,7 @@ bool CollectSelectedPidls(ViewState& state, PidlSelection& pidls) {
         PITEMID_CHILD child = nullptr;
         const HRESULT hr=EntryChildPidl(state, state.entries[static_cast<size_t>(i)], &child);
         OwnedPidl owned(child);
-        const bool valid=SUCCEEDED(hr) && child && NativeSelectionTarget(view.Get(),child);
+        const bool valid=SUCCEEDED(hr) && child && NativeSelectionTarget(view.Get(),child,state.folder.Get());
         // Not in the view but still in the folder: the view has not handled
         // a change (a rename) yet. Gone items fail validation and are rejected.
         SFGAOF exists=SFGAO_VALIDATE;
@@ -34012,10 +34058,13 @@ bool VerifyNativeSelection(ViewState& state, const PidlSelection& expected) {
             bool found = false;
             for (; match != identities.end() && match->first == hash; ++match) {
                 const auto expectedItem = expected.children[match->second];
+                // The same bytes first: a folder that cannot compare its items
+                // (the network's share list) fails ILIsEqual and CompareIDs.
+                const bool same = PidlBytesEqual(item.get(), expectedItem);
                 const HRESULT canonical = !matched[match->second] && state.folder &&
-                    !ILIsEqual(item.get(), expectedItem) ?
+                    !same && !ILIsEqual(item.get(), expectedItem) ?
                     state.folder->CompareIDs(SHCIDS_CANONICALONLY, item.get(), expectedItem) : E_FAIL;
-                if (!matched[match->second] && (ILIsEqual(item.get(), expectedItem) ||
+                if (!matched[match->second] && (same || ILIsEqual(item.get(), expectedItem) ||
                     (SUCCEEDED(canonical) && HRESULT_CODE(canonical) == 0 &&
                      // CompareIDs ignores case: "REPORT" is not "report".
                      !NamesDifferOnlyInCase(NativeChildName(state.folder.Get(), item.get()).c_str(),
@@ -34505,6 +34554,7 @@ bool SyncNativeSelection(ViewState& state, std::shared_ptr<PreparedNativeSelecti
             state.folderView.Get() == view.Get() && state.folder.Get() == folder.Get();
     };
     const auto select = [&](UINT n, PCUITEMID_CHILD* items, DWORD flags) {
+        if (n && !FolderComparesItems(folder.Get(), items[0])) return SelectNativeItemsByIndex(view.Get(), n, items, flags);
         return caseSiblings ? SelectNativeItemsExact(view.Get(), folder.Get(), n, items, flags, keepCount, keepItems, current) :
             view->SelectAndPositionItems(n, items, nullptr, flags);
     };
@@ -34804,7 +34854,8 @@ void SyncNativeKeyboardCaret(ViewState& state) {
                 return State(owner) == &state && state.token == token && state.directoryToken == directory &&
                     state.folderView.Get() == view.Get() && state.folder.Get() == folder.Get();
             });
-        } else view->SelectAndPositionItems(1, items, nullptr, flags);
+        } else if (!FolderComparesItems(folder.Get(), items[0])) SelectNativeItemsByIndex(view.Get(), 1, items, flags);
+        else view->SelectAndPositionItems(1, items, nullptr, flags);
         CoTaskMemFree(item);
     }
 }
@@ -36732,7 +36783,7 @@ void BeginRename(ViewState& state, int index, bool createdItem = false, bool mul
     if (createdItem && state.folderView) {
         PITEMID_CHILD child = nullptr;
         nativeHasItem = SUCCEEDED(EntryChildPidl(state, state.entries[size_t(index)], &child)) && child &&
-            NativeSelectionTarget(state.folderView.Get(), child);
+            NativeSelectionTarget(state.folderView.Get(), child, state.folder.Get());
         CoTaskMemFree(child);
     }
     if (nativeHasItem) SyncNativeSelection(state);
@@ -52663,7 +52714,9 @@ HWND OverlayKeyboardTarget(const MSG& msg, bool frameOnly = false) {
     const bool frameKey = IsExplorerFrame(msg.hwnd);
     HWND overlay = nullptr, native = msg.hwnd;
     if (frameKey) {
-        if (msg.message != WM_KEYDOWN || focused != msg.hwnd ||
+        // Characters too: type-to-select letters (and Space while searching)
+        // follow the same keys, filtered by IsOverlayKeyboardCommand below.
+        if (focused != msg.hwnd ||
             !ExplorerFrameHasForeground(msg.hwnd)) return nullptr;
         overlay = OverlayUnder(msg.hwnd);
     } else {

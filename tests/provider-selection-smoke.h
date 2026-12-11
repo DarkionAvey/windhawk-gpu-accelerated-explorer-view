@@ -500,3 +500,49 @@ static void TestProviderSelection(const std::wstring& fixture) {
     Check(ReleasePrivateFixture(root), "provider selection fixture cleanup did not settle");
     std::cout << "PASS: real provider and filesystem selection/focus, repeated echoes, external selection, Unicode, folders, bulk groups and GPU context menus; no popup or commands\n";
 }
+
+// A server's share list (\\localhost) through the Shell's own network folder.
+// That folder cannot compare its items (CompareIDs answers E_NOTIMPL), so
+// Explorer's view never found a share by its ID: a double-click opened
+// nothing and a right-click showed the background menu. Needs a share on
+// this machine; with none it reports so and checks nothing.
+static void TestNetworkShareOpens(const std::wstring&) {
+    ProviderSelectionFixture::Browser host{true};
+    auto& s=host.state;
+    PIDLIST_ABSOLUTE raw=nullptr;
+    if(FAILED(SHParseDisplayName(L"\\\\localhost",nullptr,&raw,0,nullptr))) { std::cout<<"PASS: no network folder\n"; return; }
+    OwnedPidl server(raw);
+    host.NavigateIdentity(server.get(),-1);
+    int share=-1;
+    for(int i=0;i<s.total && share<0;++i) if(s.entries[size_t(i)].folder) share=i;
+    if(share<0) { std::cout<<"PASS: no share on this machine\n"; return; }
+    PITEMID_CHILD child=nullptr;
+    Check(SUCCEEDED(EntryChildPidl(s,s.entries[size_t(share)],&child)) && child,"share row has no Shell item");
+    OwnedPidl owned(child);
+    STRRET name{}; wchar_t expected[MAX_PATH]{};
+    Check(SUCCEEDED(s.folder->GetDisplayNameOf(child,SHGDN_FORPARSING,&name)) &&
+        SUCCEEDED(StrRetToBufW(&name,child,expected,ARRAYSIZE(expected))),"share parsing name");
+    ComPtr<IShellView> view;
+    Check(SUCCEEDED(s.folderView.As(&view)) && SUCCEEDED(view->GetWindow(&s.nativeHwnd)),"share list native view");
+    // The click's selection reaches Explorer's view (the right-click menu
+    // and the default command act on it).
+    Select(s,share,false);
+    Check(SyncNativeSelection(s),"the share's selection was not applied to Explorer's view");
+    int selected=0;
+    Check(SUCCEEDED(s.folderView->ItemCount(SVGIO_SELECTION,&selected)) && selected==1,
+        "Explorer's view did not select the clicked share");
+    // Double-click: Explorer's default command opens the share.
+    host.sink->navigationComplete=false;
+    Open(s,share);
+    Check(Eventually([&]{host.Pump(); return host.sink->navigationComplete;},30000),"double-click did not open the share");
+    std::wstring location; ComPtr<IShellFolder> folder;
+    Check(GetFolderPath(host.sink->view.Get(),location,folder),"opened share location");
+    PIDLIST_ABSOLUTE opened=nullptr; wchar_t* parsed=nullptr;
+    ComPtr<IPersistFolder2> persist;
+    const bool read=SUCCEEDED(folder.As(&persist)) && SUCCEEDED(persist->GetCurFolder(&opened)) &&
+        SUCCEEDED(SHGetNameFromIDList(opened,SIGDN_DESKTOPABSOLUTEPARSING,&parsed));
+    const bool arrived=read && !_wcsicmp(parsed,expected);
+    CoTaskMemFree(parsed); CoTaskMemFree(opened);
+    Check(arrived,"double-click opened another folder than the share");
+    std::cout<<"PASS: network share opens\n";
+}

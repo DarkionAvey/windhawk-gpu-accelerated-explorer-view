@@ -68,6 +68,37 @@ static void TestInlineDriveBars(HWND frame) {
             Check(fabsf(SharedInlineDriveLabelWidth(state)-measured)<.01f,"a folder row without a bar moved the drives' bars");
             state.entries.erase(state.entries.begin()+1); state.total=3; state.selectedFlags.assign(3,0);
         }
+        // An expanded drive's folders push the last drive (a long label) out
+        // of view: the bars still start after it, so they do not move when
+        // it scrolls in or out.
+        {
+            const std::wstring longLabel=L"A drive below the view with a long label (Z:)";
+            state.entries[2].name=longLabel;
+            const float all=ColumnTextWidth(state,longLabel,false);
+            Entry folder; folder.folder=true; folder.treeDepth=1; folder.detailsReady=true; folder.columnEpoch=state.columnEpoch;
+            const size_t hidden=size_t(std::ceil(400.f/std::max(1.f,state.rowPx)))+4;
+            for(size_t i=0;i<hidden;++i) {
+                folder.name=L"f"+std::to_wstring(i); folder.path=L"windhawk:bar-fixture:f"+std::to_wstring(i);
+                state.entries.insert(state.entries.begin()+1+i,folder);
+            }
+            state.total=int(state.entries.size()); state.selectedFlags.assign(state.entries.size(),0);
+            UpdateMetrics(state);
+            Check(DocumentRowTop(state,state.total-1)>400.f,"the last drive is not below the view");
+            Check(fabsf(SharedInlineDriveLabelWidth(state)-std::max(measured,all))<.01f,
+                "a drive scrolled out of view moved the other drives' bars");
+            // While a folder expands, rows are drawn from the published names
+            // copy (PublishTreeNames): it keeps the drives' bar data.
+            state.rootTotal=3;
+            PublishTreeNames(state);
+            Check(state.presentationEntries!=nullptr,"the expanded tree published no names copy");
+            state.presentationOnly=true;
+            const float presented=SharedInlineDriveLabelWidth(state);
+            state.presentationOnly=false; state.presentationEntries.reset(); state.rootTotal=0;
+            Check(fabsf(presented-std::max(measured,all))<.01f,"expanding a folder moved the drives' bars");
+            state.entries.erase(state.entries.begin()+1,state.entries.begin()+1+hidden);
+            state.total=3; state.selectedFlags.assign(3,0); state.entries[2].name=shortLabels[2];
+            UpdateMetrics(state);
+        }
         const auto compact=bars();
         const float gap=float(Scale96(kDriveBarSideMargin96,ViewDpi(state)));
         const float textLeft=LayoutItem(state,LayoutRowVisual(state,0,1.f)).text.left;

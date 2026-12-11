@@ -10,6 +10,10 @@
 - **IMPROVED** In Details, double-clicking a column divider now fits only the column to its left, as in Explorer. The other columns keep their widths. The fit also counts long names and values that are not on screen, and the indentation of expanded folders.
 
 - **FIXED** Ctrl+wheel past the smallest or largest zoom no longer restarts the bounce with every wheel notch, which made it jitter. Touch and touchpad pinch are unchanged.
+- **FIXED** In This PC, storage bars keep their start position while folders expand and while drives scroll in and out of view.
+- **FIXED** Children of an expanded folder no longer slide in from the wrong direction when the folder's final order arrives mid-animation.
+- **FIXED** Shares on a network server (`\\server`) open on double-click again, and right-clicking one shows its own menu instead of the empty-space menu.
+- **FIXED** Typing a name to select a file works again after a confirmation dialog leaves focus on the Explorer window.
 - **FIXED** After Alt+Tab, rows inside expanded folders no longer shuffle and slide back into place.
 - **FIXED** In Details with expanded folders, rows no longer show up blank while you drag the scrollbar quickly through a long list.
 - **FIXED** In a case-sensitive folder, an expanded folder deleted next to a folder with the same name in other letter case no longer stays expanded.
