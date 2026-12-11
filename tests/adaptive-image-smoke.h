@@ -201,3 +201,46 @@ static void TestAdaptiveImagePipeline() {
     g_writeFactory=factory;
     std::cout<<"PASS: actual high-resolution Shell-factory request/WIC/GPU upload, sparse presentation handoff, cache reuse, viewport cancellation, bounded reservations and provider-limited artwork\n";
 }
+
+// An item with its own icon (one record, keyed by its path, for both kinds)
+// showing its thumbnail, then asked for its icon only ("always show
+// icons"): while that icon is on its way, asking again (every frame does)
+// keeps the one request instead of queuing another and orphaning the first
+// (audit 1.1.40 #6).
+static void TestIconOnlyRequestNotRepeated() {
+    AdaptiveImageFixture::Session providers;
+    const auto factory=g_writeFactory;
+    if(!g_writeFactory) Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+        __uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(g_writeFactory.GetAddressOf()))),"icon-only fonts");
+    {
+        PresentationFixture::Tab tab(L"icon-only after thumbnail",1,false,true,false,1200,800);
+        auto& state=tab.state; SetWindowLongPtrW(state.hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&state));
+        FocusFixture::Session focus(tab.frame,state.hwnd);
+        state.cachedNativeMode=FVM_ICON; state.iconPx=96; state.rowPx=160; state.itemsPerRow=1;
+        state.background->imageMemoryProbeAfter=ULLONG_MAX;
+        state.entries[0].name=L"tool.exe"; state.entries[0].path=L"wh-adaptive-image:tool.exe"; state.entries[0].folder=false;
+        std::wstring path; bool attrs=false; const auto key=IconKey(state,state.entries[0],path,attrs);
+        Check(UsesThumbnails(state,state.entries[0]) && RequestEntryIcon(state,state.entries[0],false,{{key,0}}),"PRECONDITION: thumbnail request");
+        Check(Eventually([&] {ReceiveIcons(state,false); const auto* image=FindIconRecord(state,key); return image && image->resolved;}),
+            "PRECONDITION: the thumbnail did not arrive");
+        Check(FindIconRecord(state,key)->pixels.thumbnailWidth>0,"PRECONDITION: the record does not hold a thumbnail");
+        state.clickPolicy.iconsOnly=true;
+        Check(!UsesThumbnails(state,state.entries[0]),"PRECONDITION: icons only still asks for thumbnails");
+        const auto iconKey=IconKey(state,state.entries[0],path,attrs);
+        Check(iconKey==key && !attrs,"PRECONDITION: an item with its own icon does not keep one record for both kinds");
+        Check(RequestEntryIcon(state,state.entries[0],false,{{iconKey,0}}),"PRECONDITION: icon-only request");
+        auto* record=FindIconRecord(state,iconKey);
+        Check(record && record->pending,"PRECONDITION: the icon-only request is not pending");
+        const auto first=record->pendingRequestId;
+        const auto pending=state.pendingImages.find(iconKey);
+        Check(pending!=state.pendingImages.end(),"PRECONDITION: the request is not tracked");
+        const auto firstCancel=pending->second.cancelled;
+        RequestEntryIcon(state,state.entries[0],false,{{iconKey,0}});
+        Check(FindIconRecord(state,iconKey)->pendingRequestId==first && !firstCancel->load(),
+            "an icon-only request still on its way was queued again");
+        Check(Eventually([&] {ReceiveIcons(state,false); return state.background->iconProviderBusy==0 && !FindIconRecord(state,iconKey)->pending;}),
+            "the icon-only request did not finish");
+    }
+    g_writeFactory=factory;
+    std::cout<<"PASS: an icon-only request on its way is not queued again\n";
+}

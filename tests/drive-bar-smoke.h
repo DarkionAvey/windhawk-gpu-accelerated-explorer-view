@@ -59,6 +59,15 @@ static void TestInlineDriveBars(HWND frame) {
         float expected=0.f;
         for(const auto* label:shortLabels) expected=std::max(expected,ColumnTextWidth(state,label,false));
         Check(fabsf(measured-expected)<.01f,"shared drive label band did not use intrinsic label widths");
+        // A folder of an expanded drive (no bar of its own) with a long name:
+        // the drives' band, and so their bars, stay where they are.
+        {
+            Entry folder; folder.name=L"A folder inside an expanded drive with a very long name"; folder.folder=true;
+            folder.path=L"windhawk:bar-fixture:folder"; folder.treeDepth=1; folder.detailsReady=true; folder.columnEpoch=state.columnEpoch;
+            state.entries.insert(state.entries.begin()+1,folder); state.total=4; state.selectedFlags.assign(4,0);
+            Check(fabsf(SharedInlineDriveLabelWidth(state)-measured)<.01f,"a folder row without a bar moved the drives' bars");
+            state.entries.erase(state.entries.begin()+1); state.total=3; state.selectedFlags.assign(3,0);
+        }
         const auto compact=bars();
         const float gap=float(Scale96(kDriveBarSideMargin96,ViewDpi(state)));
         const float textLeft=LayoutItem(state,LayoutRowVisual(state,0,1.f)).text.left;

@@ -242,6 +242,10 @@ static void TestZoomWheelEdgePulse(const std::wstring& fixture) {
                 << " height=" << ZoomHeight96(s) << std::endl;
         Check(!arrivedPulsed, "a wheel detent that arrived at a zoom limit bounced");
         Check(pulsed, "a wheel detent past a zoom limit did not bounce");
+        // The rest of a flick: detents that arrive while the bounce runs (no
+        // time passes here) keep it running; none starts it again.
+        for (int i = 0; i < 4; ++i) wheel(c.notch);
+        Check(s.viewStepEdgePulse == before + 1, "further wheel detents restarted the running bounce");
     }
     std::cout << "PASS: Ctrl+wheel past a zoom limit bounces by itself\n";
 }

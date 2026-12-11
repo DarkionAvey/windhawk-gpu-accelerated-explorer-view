@@ -1599,6 +1599,16 @@ HRESULT SelectNativeItemsExact(IFolderView2* view, IShellFolder* folder, UINT co
             wrong.size(), missing.size(), int(!caret.empty()), unsigned(result));
     return result;
 }
+// Two items the Shell orders as one whose parsing names differ by case alone:
+// two items of a case-sensitive folder ("report" and "REPORT"), which the
+// Shell's canonical order (it ignores case) does not tell apart.
+bool ShellItemsDifferOnlyInCase(IShellItem* a, IShellItem* b) {
+    PWSTR one = nullptr, two = nullptr;
+    const bool caseOnly = SUCCEEDED(a->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &one)) &&
+        SUCCEEDED(b->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &two)) && NamesDifferOnlyInCase(one, two);
+    CoTaskMemFree(one); CoTaskMemFree(two);
+    return caseOnly;
+}
 bool SameShellFolderIdentity(PCIDLIST_ABSOLUTE first, PCIDLIST_ABSOLUTE second) {
     if (PidlBytesEqual(first,second)) return true;
     if (!first || !second) return false;
@@ -1607,12 +1617,7 @@ bool SameShellFolderIdentity(PCIDLIST_ABSOLUTE first, PCIDLIST_ABSOLUTE second) 
     if (!SUCCEEDED(SHCreateItemFromIDList(first,IID_PPV_ARGS(&a))) ||
         !SUCCEEDED(SHCreateItemFromIDList(second,IID_PPV_ARGS(&b))) ||
         a->Compare(b.Get(),SICHINT_CANONICAL,&order)!=S_OK || order!=0) return false;
-    // The Shell's canonical order ignores case: "report" is not "REPORT".
-    PWSTR one=nullptr, two=nullptr;
-    const bool caseOnly = SUCCEEDED(a->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING,&one)) &&
-        SUCCEEDED(b->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING,&two)) && NamesDifferOnlyInCase(one,two);
-    CoTaskMemFree(one); CoTaskMemFree(two);
-    return !caseOnly;
+    return !ShellItemsDifferOnlyInCase(a.Get(), b.Get()); // "report" is not "REPORT".
 }
 bool IsDriveRoot(const std::wstring& path) {
     return path.size() == 3 && path[1] == L':' &&
@@ -5369,6 +5374,9 @@ struct ViewState : FolderModel {
         LARGE_INTEGER spinnerQpc{};   // When the busy indicator appeared; zero if never.
         DWORD error = ERROR_SUCCESS; // Of the latest listing; shown once loaded.
         bool orderPending = false; // Rows show in a provisional order; the final order is on its way.
+        // The final order replaced the provisional one while its rows still
+        // slid in: the next rebuild unfolds them again, in the final order.
+        bool reenter = false;
         // children were replaced by a listing since the rows were last built: its
         // facts are newer than the presented rows' (HarvestInlineTreeRows).
         bool listingFresh = false;
@@ -6163,6 +6171,7 @@ struct ViewState : FolderModel {
     // which the presentation lane plays out and back by itself.
     uint32_t viewStepEdgePulse = 0;
     float viewStepEdgePulseFactor = 1.f;
+    LARGE_INTEGER viewStepEdgePulseStarted{}; // Its UI transition's start: wheel detents during it add nothing.
     // Presentation lane only.
     ComPtr<IDCompositionScaleTransform> viewStepEdgeScale;
     IDCompositionVisual* viewStepEdgeRoot = nullptr; // Root the transform is set on (identity only).
@@ -6624,7 +6633,7 @@ struct SwipeFeedbackSnapshot {
     X(columnDragActive) X(columnDragKey) X(columnDragSource) X(columnDragDestination) X(columnDragPointerX) \
     X(columnDragGrabOffset) X(columnWiggleAwaitRelease) X(millerChevronScene) X(millerChevronToMiller) X(token) \
     X(directoryToken) X(iconToken) X(qpcFrequency) X(refreshHz) X(frameIntervalMs) X(horizontalScrollbarHot) \
-    X(clickPolicy) X(checkboxRevealStarted) X(sortChevronFlipStarted) X(sortChevronFlipFrom) \
+    X(clickPolicy) X(checkboxRevealStarted) X(sortChevronFlipStarted) X(sortChevronFlipFrom) X(sortChevronKey) X(sortChevronDirection) \
     X(checkboxRevealFrom) X(checkboxRevealHeaderState) X(pointingDevice) X(searchHighlightTerms) \
     X(clipboardIsCut) X(clipboardSequence) X(clipboardInitialized) X(clipboardIconsStartedQpc) X(rowHeight96) \
     X(compactRows) X(preciseRowHeight96) X(zoomAnimating) X(zoomFromHeight96) X(zoomFromRowPx) X(zoomFromFontPx) \
@@ -6815,13 +6824,20 @@ bool PresentationMinimized(const ViewState& state) {
 }
 void RegisterViewAnimation(ViewState& state) { if(!state.presentationOnly) RegisterAnimationWindow(state.hwnd); }
 void UnregisterViewAnimation(ViewState& state) { if(!state.presentationOnly) UnregisterAnimationWindow(state.hwnd); }
+// Diagnostics (item 19): rows the presentation lane drew without a record
+// in its snapshot, this frame, and their index range.
+thread_local int t_modelMisses=0, t_modelMissFirst=-1, t_modelMissLast=-1;
 const Entry& ModelEntry(const ViewState& state,int index) {
     if(!state.presentationOnly) return state.entries[size_t(index)];
     static const Entry empty;
     if(const auto* item=state.presentationItems ? state.presentationItems->Find(index) : nullptr;item && item->entry)
         return *item->entry;
-    return state.presentationEntries && index>=0 && size_t(index)<state.presentationEntries->size() ?
-        (*state.presentationEntries)[size_t(index)] : empty;
+    if(state.presentationEntries && index>=0 && size_t(index)<state.presentationEntries->size())
+        return (*state.presentationEntries)[size_t(index)];
+    ++t_modelMisses;
+    if(t_modelMissFirst<0 || index<t_modelMissFirst) t_modelMissFirst=index;
+    t_modelMissLast=std::max(t_modelMissLast,index);
+    return empty;
 }
 bool ModelSelected(const ViewState& state,int index) {
     return index>=0 && size_t(index)<state.selectedFlags.size() && state.selectedFlags[size_t(index)];
@@ -7558,7 +7574,9 @@ class ShownSelection {
     bool bridged;
 public:
     explicit ShownSelection(ViewState& state) :
-        focus(state, MillerFocusColumn(state)), bridged(InlineSelectionDetached(state)) {}
+        // Rebinds: inside another column's binding (a Shell callback during an
+        // operation on it) the focused column still answers.
+        focus(state, MillerFocusColumn(state), true), bridged(InlineSelectionDetached(state)) {}
     bool Bridged() const { return bridged; }
     ShownSelection(const ShownSelection&) = delete;
     ShownSelection& operator=(const ShownSelection&) = delete;
@@ -8241,6 +8259,15 @@ void EndFrameProfile(ViewState& state) {
             .v={static_cast<double>(state.frameProfile.textHits>=sample.textCounts[0] ? state.frameProfile.textHits-sample.textCounts[0] : state.frameProfile.textHits),
                 static_cast<double>(state.frameProfile.textMisses>=sample.textCounts[1] ? state.frameProfile.textMisses-sample.textCounts[1] : state.frameProfile.textMisses),
                 static_cast<double>(state.frameProfile.textDeferred>=sample.textCounts[2] ? state.frameProfile.textDeferred-sample.textCounts[2] : state.frameProfile.textDeferred),static_cast<double>(state.icons.size())}});
+        if(t_modelMisses && state.presentationOnly && g_perf.load(std::memory_order_relaxed))
+            Wh_Log(L"[GPU snapshot] drew %d rows without a record (%d..%d): total=%d directory=%zu items=%zu captured=%d..%d scroll=%.0f target=%.0f row=%.1f",
+                t_modelMisses,t_modelMissFirst,t_modelMissLast,state.total,
+                state.presentationEntries ? state.presentationEntries->size() : size_t(0),
+                state.presentationItems ? state.presentationItems->rows.size() : size_t(0),
+                state.presentationItems && !state.presentationItems->rows.empty() ? state.presentationItems->rows.front().index : -1,
+                state.presentationItems && !state.presentationItems->rows.empty() ? state.presentationItems->rows.back().index : -1,
+                state.scrollNow,state.scrollTarget,state.rowPx);
+        t_modelMisses=0; t_modelMissFirst=t_modelMissLast=-1;
         state.pipelineFrames.pop_back();
         if (!state.pipelineFrames.empty())
             state.background->pipeline->frame.store(state.pipelineFrames.back().frame,std::memory_order_relaxed);
@@ -18456,6 +18483,7 @@ void ConsumeMillerReturnAnchor(ViewState& state, int row) {
             (node.path.size() == parent.size() + 1 && node.path.back() == L'\\' && !node.path.compare(0, parent.size(), parent)); });
     if (!owed) anchor.clear();
 }
+void PublishTreeNames(ViewState& state);
 void RegraftInlineTree(ViewState& state, bool present = true) {
     if (!state.loaded || state.namesPreview || state.presentationOnly) return;
     // An open rename field keeps its rows: the rebuild waits for the field to
@@ -18707,9 +18735,8 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     state.measuredNameIndex = -1;
     state.widthCache.clear();
     phase.reset();
-    // The worker's model describes the native folder's rows only.
-    RetireCachedEntries(state, state.presentationEntries);
-    state.presentationEntries.reset();
+    // The lane draws the tree's own rows (the worker's model has no children).
+    PublishTreeNames(state);
     RebuildGroupSections(state);
     ReconcileColumnViewportAfterRowCount(state);
     if (topKnown) {
@@ -18732,6 +18759,18 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     if (!present) return;
     ClampScroll(state);
     PipelineScope motionTiming(state.background, L"tree.regraft.motion", captures.size());
+    // A folder whose final order replaced its provisional one mid-entrance:
+    // its rows enter again from the folder, in the final order, instead of
+    // moving from their provisional places (some far below, the rest still
+    // unfolding), which sent them both ways.
+    std::vector<std::wstring> reenterPaths;
+    for (auto& node : state.inlineTree) if (std::exchange(node.reenter, false)) reenterPaths.push_back(node.path);
+    const auto reentering = [&](const Entry& e) {
+        return e.treeDepth && !reenterPaths.empty() &&
+            std::find(reenterPaths.begin(), reenterPaths.end(), InlineTreeParent(e.path)) != reenterPaths.end();
+    };
+    if (!reenterPaths.empty())
+        std::erase_if(captures, [&](const CapturedRow& capture) { return reentering(capture.entry); });
     if (!captures.empty()) {
         for (auto& capture : captures)
             capture.newIndex = capture.entry.treeDepth ?
@@ -18747,6 +18786,7 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
         for (size_t root = 0; root < rootMap.size(); ++root) newToRoot[size_t(rootMap[root])] = static_cast<int>(root);
         const auto oldIndexOf = [&](int row) {
             if (row < 0 || static_cast<size_t>(row) >= state.entries.size()) return -1;
+            if (reentering(state.entries[size_t(row)])) return -1; // Unfolds again.
             if (const int root = newToRoot[size_t(row)]; root >= 0) return oldRootRow[size_t(root)];
             const auto found = oldChildRows.find(newKeys[size_t(row)]);
             return found == oldChildRows.end() ? -1 : found->second;
@@ -19168,18 +19208,28 @@ int MillerListRow(const ViewState& state, const std::wstring& path, bool exactOn
 // Whether the bound list holds another item whose path differs from `path`
 // only in case (a case-sensitive folder's "report" and "REPORT").
 bool HasCaseSibling(const ViewState& state, const std::wstring& path) {
-    const int exact = MillerListRow(state, path, true);
-    const auto sibling = [&](const Entry& e) { return e.path != path && !_wcsicmp(e.path.c_str(), path.c_str()); };
+    // Another row whose path differs from `path` by case alone. Path hashes
+    // fold case, so siblings share one bucket: the index's, and the bucket of
+    // rows renamed since it was built (entryPathUpdates, as
+    // GpuRowForNativePath reads them). No exact-row lookup: a row spelled
+    // exactly so is not a sibling.
+    const auto sibling = [&](int row) {
+        if (row < 0 || size_t(row) >= state.entries.size()) return false;
+        const std::wstring& other = state.entries[size_t(row)].path;
+        return other != path && !_wcsicmp(other.c_str(), path.c_str());
+    };
+    const size_t hash = SelectionPathHash(path);
+    if (const auto changed = state.entryPathUpdates.find(hash); changed != state.entryPathUpdates.end())
+        for (int row : changed->second) if (sibling(row)) return true;
     if (state.entryPathIndex.size() == state.entries.size()) {
-        const size_t hash = SelectionPathHash(path);
         auto it = std::lower_bound(state.entryPathIndex.begin(), state.entryPathIndex.end(), hash,
             [](const EntryPathIndex::value_type& entry, size_t key) { return entry.first < key; });
         for (; it != state.entryPathIndex.end() && it->first == hash; ++it)
-            if (it->second != exact && it->second >= 0 && size_t(it->second) < state.entries.size() &&
-                sibling(state.entries[size_t(it->second)])) return true;
+            if (sibling(it->second)) return true;
         return false;
     }
-    return std::any_of(state.entries.begin(), state.entries.end(), sibling);
+    for (size_t i = 0; i < state.entries.size(); ++i) if (sibling(int(i))) return true;
+    return false;
 }
 // The bound list (a column > 0) takes its node's rows when they changed:
 // selection, caret and anchor follow their items by path; the scroll stays.
@@ -19827,12 +19877,15 @@ bool ForgetInlineTreeNodes(ViewState& state, const std::wstring& path) {
 // The expanded folders (Miller column folders) directly inside `parent` that
 // its new listing `listed` leaves out: deleted, moved or sent to the Recycle
 // Bin, whatever the Shell's report said (it may report no removal).
+// Matched exactly: in a case-sensitive folder "REPORT" is not "report". A
+// folder listed only in another case (a case-insensitive folder renamed by
+// case) stays, since ForgetMissingInlineNodes asks the disk first.
 void NoteUnlistedInlineNodes(const ViewState& state, const std::wstring& parent,
                              const std::vector<Entry>& listed, std::vector<std::wstring>& unlisted) {
     for (const auto& inner : state.inlineTree)
         if (inner.path != parent && InlineTreeParent(inner.path) == parent &&
             std::none_of(listed.begin(), listed.end(),
-                [&](const Entry& e) { return !_wcsicmp(e.path.c_str(), inner.path.c_str()); }))
+                [&](const Entry& e) { return e.path == inner.path; }))
             unlisted.push_back(inner.path);
 }
 // Forgets those the disk confirms missing (their parent exists, they do not),
@@ -20069,7 +20122,7 @@ void ReceiveInlineTreeResults(ViewState& state) {
         results.swap(state.background->treeResults);
         state.background->treeNotificationQueued = false;
     }
-    bool changed = false, animate = false;
+    bool changed = false, animate = false, listedUnchanged = false;
     std::vector<std::wstring> unlisted; // Expanded folders their parent's new listing left out.
     // A result that is not taken: all of its rows (its entries, the column's
     // prepared rows and their index) are freed on the properties lane, not here.
@@ -20089,12 +20142,71 @@ void ReceiveInlineTreeResults(ViewState& state) {
         // request's whichever result carries them, also one whose rows lost.
         if (result.folder && !node->identity) node->identity = std::move(result.folder);
         if (result.registration && !node->registration) node->registration = std::move(result.registration);
-        if (result.provisional && node->received == result.request && node->loaded && !node->orderPending) {
+        // A relist of a folder already shown in its final order keeps its rows
+        // until the new final order arrives: a provisional order in between
+        // would shuffle them and back (and rebuild the tree twice).
+        if (result.provisional && node->loaded && !node->orderPending) {
             if (result.ownSort) node->sort = std::move(*result.ownSort);
             if (result.ownGrouping && !SameShellGroup(node->grouping, *result.ownGrouping)) {
                 node->grouping = std::move(*result.ownGrouping);
                 changed = true;
             }
+            discard(result);
+            continue;
+        }
+        // A final listing of the same items in the same order (as a refresh on
+        // returning to the window usually finds): no tree rebuild and no
+        // motion. Rows keep their loaded details; a row whose metadata changed
+        // (the access time a listing of a folder inside sets) takes its fresh
+        // record in place.
+        if (!result.provisional && node->loaded && !node->orderPending && result.error == node->error &&
+            // Details only: a Miller column rebuilds just its own list.
+            !MillerLayout(state) && !state.inlineTreeSortRevealPending &&
+            result.entries.size() == node->children.size() &&
+            // The prepared rows a column shares (and their index) too: a row
+            // renamed in place already shows its new name there is stale.
+            bool(result.presented) == bool(node->presented) &&
+            (!result.presented || (result.presented->size() == node->presented->size() &&
+                std::equal(result.presented->begin(), result.presented->end(), node->presented->begin(),
+                    [](const Entry& a, const Entry& b) { return a.path == b.path; }))) &&
+            (!result.ownSort || SameSort(node->sort, *result.ownSort)) &&
+            (!result.ownGrouping || SameShellGroup(node->grouping, *result.ownGrouping)) &&
+            std::equal(result.entries.begin(), result.entries.end(), node->children.begin(),
+                [&](const Entry& fresh, const Entry& shown) {
+                    // And as the list shows it (a rename in place updates the listing first).
+                    const int row = GpuRowForNativePath(state, fresh.path);
+                    return fresh.path == shown.path && SameEntryIdentity(fresh, shown) &&
+                        row >= 0 && state.entries[size_t(row)].name == fresh.name;
+                })) {
+            bool metadata = false;
+            for (size_t i = 0; i < result.entries.size(); ++i) {
+                if (SameEntryMetadata(result.entries[i], node->children[i])) continue;
+                metadata = true;
+                Entry& row = state.entries[size_t(GpuRowForNativePath(state, result.entries[i].path))];
+                Entry fresh = result.entries[i];
+                fresh.treeDepth = row.treeDepth; fresh.treeExpanded = row.treeExpanded;
+                fresh.treeEmpty = row.treeEmpty; fresh.treeError = row.treeError;
+                row = std::move(fresh);
+            }
+            if (metadata) {
+                // The folder's own records follow (its column, its index).
+                RetireCachedEntries(state, node->children);
+                node->children = std::move(result.entries);
+                RetireCachedEntries(state, node->presented);
+                node->presented = std::move(result.presented);
+                RetireCachedEntries(state, node->paneRows);
+                node->paneRows = std::move(result.paneRows);
+                node->paneRowsFor = node->paneRows.empty() ? nullptr : node->presented.get();
+                RetireCachedEntries(state, node->childPathIndex);
+                node->childPathIndex = std::move(result.pathIndex);
+                state.typeSearchCandidates.Reset();
+                QueueVisibleDetails(state);
+                Redraw(state);
+            }
+            node->received = result.request;
+            listedUnchanged = true;
+            if (g_perf.load(std::memory_order_relaxed))
+                Wh_Log(L"[GPU tree] listing unchanged rows=%zu: %s", node->children.size(), node->path.c_str());
             discard(result);
             continue;
         }
@@ -20105,6 +20217,7 @@ void ReceiveInlineTreeResults(ViewState& state) {
         node->received = result.request;
         if (result.ownSort) node->sort = std::move(*result.ownSort);
         if (result.ownGrouping) node->grouping = std::move(*result.ownGrouping);
+        node->reenter = !result.provisional && node->orderPending && node->loaded && state.rowTransitionActive;
         node->orderPending = result.provisional;
         node->listingFresh = true;
         RetireCachedEntries(state, node->children);
@@ -20145,7 +20258,8 @@ void ReceiveInlineTreeResults(ViewState& state) {
     if (state.inlineTreeRegraftDeferred && !state.rename.editor) changed = animate = true;
     if (changed) RegraftInlineTree(state, animate);
     // A held rebuild reveals once it runs (the rows are not there yet).
-    if (changed && !state.inlineTreeRegraftDeferred) RevealInlineTreeReturn(state);
+    // Also for a listing that changed nothing: a return waits for it.
+    if ((changed || listedUnchanged) && !state.inlineTreeRegraftDeferred) RevealInlineTreeReturn(state);
     // An item created inside an expanded folder: its row is now listed.
     if (changed && !state.inlineTreeRegraftDeferred && !state.pendingCreatedItemPath.empty())
         TryStartCreatedItemRename(state);
@@ -20187,13 +20301,15 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     bool grafted = false;
     if (complete && error == ERROR_SUCCESS && InlineTreeActive(state))
         RestoreInlineTreeExpansion(state); // After Back/Forward to a folder left expanded.
-    // The open folder's rows came back exactly as shown (order, sort, groups,
-    // metadata): the presented rows stay as they are (the unchanged path
-    // below), so expanded folders are not merged in again only to be
-    // discarded. Their own listings regraft when they arrive.
+    // The open folder's rows came back in the order shown (order, sort,
+    // groups): the presented rows stay as they are (the unchanged path
+    // below; changed metadata, such as the access time a listing of an
+    // expanded folder sets, is updated in place), so expanded folders are not
+    // merged in again only to be discarded. Their own listings regraft when
+    // they arrive.
     const bool rootsUnchanged = complete && error == ERROR_SUCCESS && state.loaded &&
         state.rootTotal == incomingRoots && state.displayedOrderHash && state.displayedOrderHash == orderHash &&
-        state.displayedMetadataHash == metadataHash && SameSort(state.displayedSort, state.sort) &&
+        SameSort(state.displayedSort, state.sort) &&
         !groupingChanged && SameShellGroup(state.displayedGrouping, state.grouping);
     const bool treePresented = complete && error == ERROR_SUCCESS && state.loaded && PrepareInlineTreeForFolder(state);
     if (treePresented && !rootsUnchanged) {
@@ -20253,7 +20369,19 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
             // and assigning strings on Explorer's Shell STA. Offscreen details
             // simply resolve on demand the next time they enter the viewport.
             state.typeSearchCandidates.Reset();
-            state.entries.swap(incoming);
+            if (treePresented && rootsUnchanged) {
+                // The open folder's own rows, in order, between the expanded
+                // folders' rows: each takes its fresh record, keeping its
+                // place in the tree.
+                size_t next = 0;
+                for (auto& row : state.entries) {
+                    if (row.treeDepth || next >= incoming.size()) continue;
+                    Entry& fresh = incoming[next++];
+                    fresh.treeExpanded = row.treeExpanded; fresh.treeEmpty = row.treeEmpty;
+                    fresh.treeError = row.treeError;
+                    std::swap(row, fresh);
+                }
+            } else state.entries.swap(incoming);
         }
         state.displayedMetadataHash = metadataHash;
         state.namesFullLatencyMs = durationMs;
@@ -20393,7 +20521,7 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     state.rootTotal = grafted ? incomingRoots : state.total;
     if (grafted) {
         RetireCachedEntries(state, state.presentationEntries);
-        state.presentationEntries.reset(); // The worker's model has no children.
+        state.presentationEntries.reset(); // The worker's model has no children (the commit publishes the tree's).
     }
     state.namesPreview = !complete;
     RebuildGroupSections(state);
@@ -20558,6 +20686,31 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
 
 bool RefreshThisPcRows(ViewState& state, bool requestData = true);
 
+// Expanded folders: the presentation lane draws from the tab's own rows (the
+// open folder's and the expanded folders' rows together), not the worker's
+// model of the open folder. Rows far from the viewport need only their names
+// and tree structure (detail cells come with the rows near it), so the
+// published copy leaves the cells out.
+void PublishTreeNames(ViewState& state) {
+    if (state.rootTotal == state.total || state.namesPreview) return;
+    auto names = std::make_shared<std::vector<Entry>>();
+    names->reserve(state.entries.size());
+    for (const Entry& entry : state.entries) {
+        Entry& copy = names->emplace_back();
+        static_cast<EntrySortKey&>(copy) = entry;
+        copy.attributes = entry.attributes; copy.shellChild = entry.shellChild;
+        copy.groupKey = entry.groupKey; copy.groupTitle = entry.groupTitle;
+        copy.treeDepth = entry.treeDepth; copy.treeExpanded = entry.treeExpanded;
+        copy.treeEmpty = entry.treeEmpty; copy.treeError = entry.treeError;
+        copy.shellContainer = entry.shellContainer;
+    }
+    RetireCachedEntries(state, state.presentationEntries);
+    state.presentationEntries = std::move(names);
+    state.presentationModelFolder = state.folderPath;
+    state.presentationOrderHash = state.displayedOrderHash;
+    state.presentationModelGrouping = state.displayedGrouping;
+}
+
 enum class DirectoryDelivery { All, Structure, Details };
 
 // One item-snapshot commit serves filesystem and namespace providers. Names
@@ -20588,6 +20741,7 @@ bool CommitItemSnapshot(ViewState& state, DirectoryResult&& result,
                         result.oldTotal, result.oldRowPx, result.oldScroll,
                         result.sortRevealIndex, completesDirectoryRequest, requestData);
     if(publishedModel) state.presentationModelGrouping=state.displayedGrouping;
+    PublishTreeNames(state); // Over the worker's model, when folders are expanded.
     return changed;
 }
 
@@ -23405,17 +23559,22 @@ float SharedInlineDriveLabelWidth(ViewState& state) {
     if (state.textRasterPainting && sameFont && cache.paint==state.graphicsPaintSerial)
         return cache.width;
     const auto sample=SampleColumnRows(state);
-    const auto labelAt=[&](size_t i) {
-        return std::wstring_view(EntryLabel(ModelEntry(state,sample.At(i)))).substr(0,kColumnFitTextLimit);
-    };
-    bool sameLabels=sample.count==cache.labels.size();
-    for (size_t i=0;sameLabels && i<sample.count;++i)
-        sameLabels=labelAt(i)==cache.labels[i];
+    // Only rows that draw a storage bar share its label band: the rows of an
+    // expanded drive (its folders) never move the bars.
+    std::vector<std::wstring_view> labels;
+    for (size_t i=0;i<sample.count;++i) {
+        const Entry& entry=ModelEntry(state,sample.At(i));
+        if (entry.driveTotal || entry.driveUsedPercent>=0)
+            labels.push_back(std::wstring_view(EntryLabel(entry)).substr(0,kColumnFitTextLimit));
+    }
+    bool sameLabels=labels.size()==cache.labels.size();
+    for (size_t i=0;sameLabels && i<labels.size();++i)
+        sameLabels=labels[i]==cache.labels[i];
     if (!sameFont || !sameLabels) {
-        cache.labels.clear(); cache.labels.reserve(sample.count);
+        cache.labels.clear(); cache.labels.reserve(labels.size());
         cache.width=0.f;
-        for (size_t i=0;i<sample.count;++i) {
-            cache.labels.emplace_back(labelAt(i));
+        for (const auto label:labels) {
+            cache.labels.emplace_back(label);
             cache.width=std::max(cache.width,ColumnTextWidth(state,cache.labels.back(),false));
         }
         cache.format=state.textFormat; cache.font=state.fontPx; cache.dpi=dpi;
@@ -26053,12 +26212,21 @@ void Text(ViewState& state, const std::wstring& text, float l, float t,
 
 // The chevron's vertical extent relative to the current direction: -1 is the
 // previous direction, 0 flat and 1 at rest. Sampled at the paint's clock.
-float SortChevronFlip(const ViewState& state) {
+// The tracked flip's extent: 1 at rest in the drawn direction, -1 the old one.
+float SortChevronFlipTracked(const ViewState& state) {
     if (!state.sortChevronFlipStarted.QuadPart) return 1.f;
     const float progress = UiTransitionProgress(state, state.sortChevronFlipStarted,
         kHoverAnimationDurationMs, state.itemOpacityNow);
     return progress >= 1.f ? 1.f :
         state.sortChevronFlipFrom + (1.f - state.sortChevronFlipFrom) * EaseHover(progress);
+}
+float SortChevronFlip(const ViewState& state) {
+    // A reversal not yet tracked (a frame drawn before TrackSortChevron runs,
+    // as a presentation lane's can be): the old direction, where the flip starts.
+    const int direction = state.sort.explicitOrder ? (state.sort.direction == SORT_DESCENDING ? -1 : 1) : 0;
+    if (direction && state.sortChevronDirection == -direction && SameKey(state.sort.key, state.sortChevronKey))
+        return -SortChevronFlipTracked(state); // Mid-flip: from where it shows.
+    return SortChevronFlipTracked(state);
 }
 bool SortChevronFlipping(const ViewState& state) {
     return state.sortChevronFlipStarted.QuadPart &&
@@ -26070,8 +26238,12 @@ bool SortChevronFlipping(const ViewState& state) {
 void TrackSortChevron(ViewState& state) {
     const int direction = state.sort.explicitOrder ? (state.sort.direction == SORT_DESCENDING ? -1 : 1) : 0;
     if (direction == state.sortChevronDirection && SameKey(state.sort.key, state.sortChevronKey)) return;
+    if (DiagnosticsEnabled())
+        Wh_Log(L"[GPU sort chevron] direction %d -> %d sameKey=%d flipShown=%.3f flipping=%d explicit=%d displayedDir=%d caller=%p",
+            state.sortChevronDirection, direction, int(SameKey(state.sort.key, state.sortChevronKey)), SortChevronFlip(state),
+            int(SortChevronFlipping(state)), int(state.sort.explicitOrder), int(state.displayedSort.direction), __builtin_return_address(0));
     if (direction && state.sortChevronDirection == -direction && SameKey(state.sort.key, state.sortChevronKey)) {
-        state.sortChevronFlipFrom = -SortChevronFlip(state);
+        state.sortChevronFlipFrom = -SortChevronFlipTracked(state);
         QueryPerformanceCounter(&state.sortChevronFlipStarted);
         RegisterViewAnimation(state);
     } else state.sortChevronFlipStarted = {};
@@ -26093,6 +26265,18 @@ void DrawHeaderSortChevron(ViewState& state, float logicalColumnEnd,
     // A reversal folds the chevron through flat about its own center.
     const float halfHeight = halfWidth*.5f*SortChevronFlip(state);
     const float wingY = cy + (descending ? -halfHeight : halfHeight);
+    // Every drawn arrow that differs from the last one this thread drew: its
+    // place, column end, shape and opacity, so a one-frame jump shows.
+    if (DiagnosticsEnabled()) {
+        thread_local float last[6]{};
+        const float now[6]{cx, cy, logicalColumnEnd, halfHeight, opacity, descending ? 1.f : 0.f};
+        if (memcmp(last, now, sizeof(now))) {
+            memcpy(last, now, sizeof(now));
+            Wh_Log(L"[GPU sort chevron] draw x=%.2f y=%.2f end=%.2f half=%.3f flip=%.3f opacity=%.3f descending=%d presentation=%d flipping=%d",
+                cx, cy, logicalColumnEnd, halfHeight, SortChevronFlip(state), opacity, int(descending), int(state.presentationOnly),
+                int(SortChevronFlipping(state)));
+        }
+    }
     const float tipY = cy + (descending ? halfHeight : -halfHeight);
     const float thickness = std::max(1.f, Scale96(1, dpi) * 1.5f);
     state.brush->SetColor(Packed(color, opacity));
@@ -26398,6 +26582,11 @@ bool RequestEntryIcon(ViewState& state, const Entry& entry, bool associationOnly
         return thumbnail ? image || r.thumbnailTried : !image;
     };
     auto record = FindIconRecord(state, key);
+    // A request of this kind on its way: the record may still show the other
+    // kind's pixels (a thumbnail while its icon comes), so the pending
+    // request's own kind decides, not the pixels shown.
+    if (record && record->pending && record->thumbnailTried == thumbnail &&
+        (attributes || record->pendingToken == state.iconToken) && IconRequestInFlight(state, key, *record)) return true;
     if (record && fits(*record) && ((!record->needsRefresh && (record->resolved || record->pixels.Ready() || record->bitmap)) ||
         ((attributes || record->pendingToken == state.iconToken) && IconRequestInFlight(state, key, *record)))) return true;
     // Budget decoded pixels plus a GPU copy instead of forcing every namespace
@@ -28403,6 +28592,23 @@ int InlineTreeBranchAt(ViewState& state, POINT point, int* depthOut = nullptr) {
         if (d < ancestor) break;
     }
     return -1;
+}
+// A click on a branch line collapses the folder it belongs to. When that
+// folder's row is above the view (browsing deep inside it), the view scrolls
+// back to it, so the folder ends up under the pointer: the click returns to
+// the branch it closed.
+void MoveScroll(ViewState& state, float target);
+void UpdateInlineTreeBranchHover(ViewState& state, POINT point, bool inside);
+void CollapseInlineBranch(ViewState& state, int branch, POINT point) {
+    const int pointed = RowFromPoint(state, point.y, point.x);
+    const float pointerTop = pointed >= 0 ? DocumentRowTop(state, pointed) - state.scrollNow : 0.f;
+    // The current item and Shift anchor move to the folder; the selection
+    // stays (Dolphin).
+    MoveCaret(state, branch, true, false);
+    ToggleInlineFolder(state, branch);
+    if (branch < state.total && DocumentRowTop(state, branch) < state.scrollNow)
+        MoveScroll(state, DocumentRowTop(state, branch) - pointerTop);
+    UpdateInlineTreeBranchHover(state, point, true);
 }
 // Hover feedback for branch lines; cleared with any other hover target.
 void UpdateInlineTreeBranchHover(ViewState& state, POINT point, bool inside = true) {
@@ -39996,11 +40202,22 @@ void ApplyViewStepEdgeBand(ViewState& state, float pastEdgeLog, const POINT*) {
     state.viewStepEdgeBand = true;
     PublishSwipeFeedback(state);
 }
-// Ctrl+wheel past a limit: one detent is as far as one view step of pinch,
-// and the bounce goes out and springs back by itself (a wheel has no release).
+// Ctrl+wheel past a zoom limit or the last view: one bounce. Further detents
+// while it runs (a flick sends many) leave it running instead of restarting
+// it, so it never beats. A detent the other way stays a new bounce. Pinch
+// input (touch, touchpad) holds the band instead and never comes here. One
+// detent is as far as one view step of pinch, and the bounce springs back by
+// itself (a wheel has no release).
 void PulseViewStepEdgeBand(ViewState& state, int direction) {
     if (state.viewStepEdgeBand) return; // A pinch holds the band.
-    state.viewStepEdgePulseFactor = ViewStepEdgeFactor(direction < 0 ? kViewStepPinchLog : -kViewStepPinchLog);
+    const float factor = ViewStepEdgeFactor(direction < 0 ? kViewStepPinchLog : -kViewStepPinchLog);
+    // The lane plays it for the UI transition's length whatever else is
+    // suppressed, so its clock is read here directly.
+    LARGE_INTEGER now{}, frequency{}; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&frequency);
+    if (state.viewStepEdgePulseStarted.QuadPart && factor == state.viewStepEdgePulseFactor && frequency.QuadPart > 0 &&
+        (now.QuadPart - state.viewStepEdgePulseStarted.QuadPart) * 1000. / double(frequency.QuadPart) < double(kUiTransitionDurationMs)) return;
+    state.viewStepEdgePulseStarted = now;
+    state.viewStepEdgePulseFactor = factor;
     SetViewStepEdgeCenter(state);
     ++state.viewStepEdgePulse;
     PublishSwipeFeedback(state);
@@ -48599,11 +48816,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     // A branch line collapses the folder it belongs to.
                     s->mousePressActive = false;
                     s->mousePressRow = -1;
-                    // The current item and Shift anchor move to the folder; the
-                    // selection stays (Dolphin).
-                    MoveCaret(*s, branch, true, false);
-                    ToggleInlineFolder(*s, branch);
-                    UpdateInlineTreeBranchHover(*s, POINT{x, y});
+                    CollapseInlineBranch(*s, branch, POINT{x, y});
                     return 0;
                 }
                 if (index >= 0) {
@@ -49153,11 +49366,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             if (const int branch = InlineTreeBranchAt(*s, POINT{x, y}); branch >= 0) {
                 ResetMouseClickSequence(*s);
-                // The current item and Shift anchor move to the folder; the
-                // selection stays (Dolphin).
-                MoveCaret(*s, branch, true, false);
-                ToggleInlineFolder(*s, branch);
-                UpdateInlineTreeBranchHover(*s, POINT{x, y});
+                CollapseInlineBranch(*s, branch, POINT{x, y});
                 return 0;
             }
             if (row >= 0 && TreeChildRow(*s, row)) {
@@ -53450,6 +53659,9 @@ struct ColumnMenu {
     // "Show more options": Windows 11's menu asked the view to build its
     // classic menu (ColumnMenuClassicRequest); that build is this menu's.
     bool classic = false;
+    // That classic menu was this menu's (kept after the build, while it shows):
+    // only then is a visible classic menu of the thread the column's.
+    bool classicHanded = false;
 };
 // The menu last opened for a column on this (the tab's) thread, until the
 // next menu opens or one of its commands has run.
@@ -53567,7 +53779,7 @@ void ColumnMenuClassicRequest() {
     const HWND window = t_columnMenu.window;
     if ((window && IsWindowVisible(window)) || !CalledFromWindowsMenu()) return;
     // Built as the column's menu: background object, popup, then its command.
-    t_columnMenu.classic = t_columnMenu.repost = true;
+    t_columnMenu.classic = t_columnMenu.repost = t_columnMenu.classicHanded = true;
     if (DiagnosticsEnabled()) Wh_Log(L"[GPU menu] classic menu of the column menu (Show more options): %s", t_columnMenu.scope.c_str());
 }
 bool ColumnClassicPending() { return t_columnMenu.classic; }
@@ -53586,7 +53798,7 @@ bool ColumnMenuOpenFor(ViewState& state) {
     const HWND window = t_columnMenu.window;
     // The record stays until the next menu request: a command of the menu
     // still runs as the column's (DefViewInvokeMenuHook matches the menu).
-    return (window && IsWindowVisible(window)) || ClassicMenuShown();
+    return (window && IsWindowVisible(window)) || (t_columnMenu.classicHanded && ClassicMenuShown());
 }
 // The folder a Miller view answers for (IFolderView::GetFolder) while a later
 // column's menu is built, shown (the frame's visible popup: the menu, its
@@ -53650,13 +53862,13 @@ NewItemSubCommandsCreate_t g_newItemSubCommandsCreateOriginal = nullptr;
 // The same folder, whatever form its ID has (a parsed path, a namespace route).
 bool SameShellFolder(PCIDLIST_ABSOLUTE a, PCIDLIST_ABSOLUTE b) {
     if (!a || !b) return false;
-    if (ILIsEqual(a, b)) return true;
+    if (PidlBytesEqual(a, b)) return true; // ILIsEqual ignores case.
     ComPtr<IShellItem> first, second;
     int order = 1;
     return SUCCEEDED(SHCreateItemFromIDList(a, IID_PPV_ARGS(&first))) &&
         SUCCEEDED(SHCreateItemFromIDList(b, IID_PPV_ARGS(&second))) &&
         SUCCEEDED(first->Compare(second.Get(), SICHINT_CANONICAL | SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL, &order)) &&
-        order == 0;
+        order == 0 && !ShellItemsDifferOnlyInCase(first.Get(), second.Get()); // As SameShellFolderIdentity.
 }
 // Column 0's folder: the native view's own (this module's call is not redirected).
 SharedPidl NativeViewFolder(ViewState& state) {
@@ -53707,7 +53919,7 @@ SharedPidl RecordedMillerNewFolder(PCIDLIST_ABSOLUTE given) {
 // each folder it gave, one copy per distinct folder, until the tab closes.
 SharedPidl RetainMillerNewFolder(ViewState& state, SharedPidl folder) {
     for (const auto& kept : state.newMenuFolders)
-        if (ILIsEqual(kept.get(), folder.get())) return kept;
+        if (PidlBytesEqual(kept.get(), folder.get())) return kept; // Exact: not a case sibling's.
     state.newMenuFolders.push_back(folder);
     return folder;
 }

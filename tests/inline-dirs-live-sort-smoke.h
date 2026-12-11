@@ -557,3 +557,61 @@ static void TestInlineDirsLiveFinalBeforeProvisional(const std::wstring& fixture
     live.CheckConsistent("after final-first delivery");
     std::cout<<"PASS: provisional rows arriving after their final order never replace it\n";
 }
+
+// A folder expanded under a provider order (Type) first shows its rows in a
+// provisional name order, sliding out of the folder; the final order arrives
+// while they still slide. Every row then continues from where it is drawn,
+// out of the folder, downward to its final place: none comes up from the
+// place far below that the provisional order gave it.
+static void TestInlineDirsLiveFinalOrderMidEntrance(const std::wstring& fixture) {
+    using namespace InlineSort;
+    const auto root=MakeTree(fixture,L"live-final-mid-entrance");
+    const wchar_t* types[]={L".zip",L".bmp",L".log"};
+    for(int i=0;i<60;++i) MakeFile(JoinPath(JoinPath(root,L"alpha"),L"f"+std::to_wstring(100+i)+types[i%3]));
+    Live live(root,ListedCount(root));
+    auto& s=live.state;
+    Sort(live,PKEY_ItemTypeText,SORT_ASCENDING);
+    live.Toggle(L"alpha");
+    const auto path=live.Path(L"alpha");
+    const auto queued=[&](bool provisional) {
+        return std::count_if(s.background->treeResults.begin(),s.background->treeResults.end(),
+            [&](const InlineTreeResult& r) {return !_wcsicmp(r.path.c_str(),path.c_str()) && r.provisional==provisional;});
+    };
+    Check(Eventually([&] {
+        live.Pump(false);
+        ExclusiveSrwLock lock(s.background->directoryLock);
+        return queued(true)==1 && queued(false)==1;
+    },30000),"PRECONDITION: the expansion did not produce provisional rows and a final order");
+    // The provisional rows arrive first (their usual order), the final order
+    // while their entrance has not advanced.
+    std::deque<InlineTreeResult> finals;
+    {
+        ExclusiveSrwLock lock(s.background->directoryLock);
+        auto& results=s.background->treeResults;
+        for(auto it=results.begin();it!=results.end();)
+            if(!it->provisional && !_wcsicmp(it->path.c_str(),path.c_str())) { finals.push_back(std::move(*it)); it=results.erase(it); }
+            else ++it;
+    }
+    ReceiveInlineTreeResults(s);
+    Check(s.rowTransitionActive,"PRECONDITION: the provisional rows did not slide in");
+    const int folder=live.Row(L"alpha");
+    const float folderBottom=LayoutRowVisual(s,folder,1.f).top+LayoutRowVisual(s,folder,1.f).height;
+    {
+        ExclusiveSrwLock lock(s.background->directoryLock);
+        for(auto& r:finals) s.background->treeResults.push_back(std::move(r));
+    }
+    ReceiveInlineTreeResults(s);
+    Check(s.rowTransitionActive && s.groupingLayoutTransition,"PRECONDITION: the final order started no motion");
+    int checked=0;
+    for(const auto& motion:s.rowMotion) {
+        if(motion.newIndex<=folder || size_t(motion.newIndex)>=s.entries.size() ||
+            s.entries[size_t(motion.newIndex)].treeDepth!=1) continue;
+        const float target=LayoutRowVisual(s,motion.newIndex,1.f).top;
+        if(target>float(ViewHeight(s))) continue;
+        ++checked;
+        Check(motion.oldTop<=folderBottom+.5f && motion.oldTop<=target+.5f,
+            "a row of the expanded folder slides up from below instead of out of the folder");
+    }
+    Check(checked>5,"PRECONDITION: too few of the folder's rows are in view");
+    std::cout<<"PASS: a final order mid-entrance moves every row out of the folder\n";
+}

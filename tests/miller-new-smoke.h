@@ -203,12 +203,21 @@ static void TestMillerColumnMenuWindow(const std::wstring& fixture) {
     ShowWindow(MillerMenuWindow::shown, SW_HIDE); // Escape.
     const HWND dialog = MillerMenuWindow::Popup();
     const std::wstring afterEscape = answer();
+    // Another program part's classic menu on this thread (the system's menu
+    // window class), shown after the column's menu closed (audit 1.1.40 #7).
+    const HWND classic = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"#32768", L"", WS_POPUP,
+        -32000, -32000, 100, 100, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(classic != nullptr, "PRECONDITION: a classic menu window");
+    ShowWindow(classic, SW_SHOWNA);
+    const std::wstring afterClassic = answer();
+    DestroyWindow(classic);
     DestroyWindow(dialog); DestroyWindow(MillerMenuWindow::shown);
     EndColumnMenu();
     if (!SamePath(open, alpha) || !afterEscape.empty())
         std::cout << "CASE open=" << Regression::Narrow(open) << " after Escape with a dialog=" << Regression::Narrow(afterEscape) << std::endl;
     Check(SamePath(open, alpha), "PRECONDITION: the shown column menu did not give its column's folder");
     Check(afterEscape.empty(), "after Escape, another popup of the window got the column's folder");
+    Check(afterClassic.empty(), "after Escape, an unrelated classic menu got the column's folder");
     std::cout << "PASS: only the column menu's own window keeps the column's folder\n";
 }
 

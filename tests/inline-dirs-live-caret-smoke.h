@@ -191,3 +191,42 @@ static void TestInlineDirsLiveSortTiming(const std::wstring&) {
     Check(added<=1.5*direct,"sorting the expanded folder costs more than sorting it opened directly");
     std::cout<<"PASS: an expanded folder's provider sort costs about what the same sort costs with the folder opened\n";
 }
+
+// A branch line pressed deep inside a long expanded folder (its row far above
+// the view) collapses the folder and scrolls back to it: the folder's row
+// ends up where the pressed row was, under the pointer.
+static void TestInlineDirsLiveBranchReturns(const std::wstring& fixture) {
+    using namespace InlineSort;
+    const auto root=JoinPath(fixture,L"live-branch-returns");
+    MakeFolder(root);
+    const auto deep=JoinPath(root,L"deep");
+    MakeFolder(deep);
+    for(int i=0;i<300;++i) MakeFile(JoinPath(deep,L"f"+std::to_wstring(1000+i)+L".txt"));
+    // Rows above the folder (folders sort first), so it can come back under
+    // the pointer, and files after it.
+    for(int i=0;i<100;++i) MakeFolder(JoinPath(root,L"a"+std::to_wstring(1000+i)));
+    for(int i=0;i<300;++i) MakeFile(JoinPath(root,L"z"+std::to_wstring(1000+i)+L".txt"));
+    Live live(root,401); // 101 folders and 300 files.
+    auto& s=live.state;
+    live.Open(L"deep");
+    const int folder=live.Row(L"deep");
+    Check(folder>=0 && s.total>700,"PRECONDITION: the long folder is not expanded");
+    // Browse inside it: 200 rows below the folder's row.
+    SetScrollImmediate(s,DocumentRowTop(s,folder)+s.rowPx*200.f);
+    const int pressed=RowFromPoint(s,ViewHeight(s)/2,ClientX(s,0.f,0.f).x);
+    Check(pressed>folder && s.entries[size_t(pressed)].treeDepth==1,"PRECONDITION: the view is not inside the folder");
+    const float pressedTop=DocumentRowTop(s,pressed)-s.scrollNow;
+    const auto visual=LayoutRowVisual(s,pressed,1.f);
+    const auto item=LayoutItem(s,visual);
+    const float guide=InlineTreeChevronCenter(s,item.icon.left-InlineTreeLevelWidth(s));
+    const POINT at=ClientX(s,guide,visual.top+visual.height*.5f);
+    OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,At(at));
+    OverlayProc(s.hwnd,WM_LBUTTONUP,0,At(at));
+    live.Settle("the press did not settle");
+    Check(!FindInlineTreeNode(s,deep),"PRECONDITION: the branch line did not collapse its folder");
+    const int row=live.Row(L"deep");
+    // Judged at the scroll's destination, against the row's own geometry.
+    Check(std::fabs(DocumentRowTop(s,row)-s.scrollTarget-pressedTop)<1.f,
+        "the collapsed folder did not come back under the pointer");
+    std::cout<<"PASS: a branch line pressed deep inside a folder scrolls back to it\n";
+}

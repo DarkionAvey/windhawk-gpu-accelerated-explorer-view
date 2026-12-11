@@ -337,3 +337,42 @@ static void TestMillerColumnWaitsForListing(const std::wstring& fixture) {
     }
     std::cout<<"PASS: a Miller column waits for its folder's listing, keeping the strip's room\n";
 }
+
+// Explorer's selection queries answer for the focused Miller column even when
+// they arrive while another column is bound (a Shell callback inside an
+// operation on that column): with column 1 focused, the bridge answers while
+// column 0 is bound; with column 0 focused, the native view answers while
+// column 1 is bound (audit 1.1.40 #4).
+static void TestMillerSelectionQueryAnswersFocusedColumn(const std::wstring& fixture) {
+    const auto root=MillerStripFixture::Tree(fixture,L"miller-selection-query");
+    {
+        const bool previous=g_millerColumns.exchange(true);
+        struct Restore { bool value; ~Restore() { g_millerColumns=value; } } restore{previous};
+        AnimationClockFixture::Freeze clock;
+        InlineLive::Live live(root,2);
+        auto& s=live.state;
+        MillerDividerFixture::Open(live);
+        BindNativeViewInput(s.nativeHwnd,s.hwnd);
+        struct Unbind { HWND native,overlay; ~Unbind() { UnbindNativeViewInput(native,overlay); } } unbind{s.nativeHwnd,s.hwnd};
+        Check(s.miller.focus==1,"PRECONDITION: Right did not move the keyboard to column 1");
+        {
+            ColumnBinding bound(s,1,true);
+            Check(s.selected>=0,"PRECONDITION: column 1 has no selection");
+        }
+        Check(InlineSelectionViewOwner(s.folderView.Get(),nullptr)==&s,"PRECONDITION: the bridge does not answer for column 1");
+        {
+            ColumnBinding bound(s,0,true);
+            Check(InlineSelectionViewOwner(s.folderView.Get(),nullptr)==&s,
+                "a selection query inside column 0's binding answered for column 0, not the focused column 1");
+        }
+        MillerArrow(s,false);
+        Check(s.miller.focus==0,"PRECONDITION: Left did not move the keyboard to column 0");
+        Check(InlineSelectionViewOwner(s.folderView.Get(),nullptr)==nullptr,"PRECONDITION: the bridge answers for column 0");
+        {
+            ColumnBinding bound(s,1,true);
+            Check(InlineSelectionViewOwner(s.folderView.Get(),nullptr)==nullptr,
+                "a selection query inside column 1's binding answered for column 1, not the focused column 0");
+        }
+    }
+    std::cout<<"PASS: selection queries answer for the focused Miller column whatever column is bound\n";
+}

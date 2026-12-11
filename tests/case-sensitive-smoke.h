@@ -667,3 +667,77 @@ static void TestNativeSelectionExactCheckOnlyForSiblings(const std::wstring& fix
     }
     std::cout << "PASS: the exact-name check runs only for items with a case sibling\n";
 }
+
+// An expanded folder deleted beside its case sibling, the deletion seen only
+// by the next listing: "report" is forgotten with its expansion although
+// "REPORT" (another folder) is still listed (audit 1.1.40 #1).
+static void TestCaseDeletedExpandedBesideSibling(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto root=MakeRoot(fixture,L"case-deleted-expanded");
+    Live live(root,3);
+    auto& s=live.state;
+    Toggle(live,L"report","expanding report did not settle");
+    Check(FindInlineTreeNode(s,live.Path(L"report"))!=nullptr,"PRECONDITION: report is not expanded");
+    std::error_code error;
+    std::filesystem::remove_all(live.Path(L"report"),error);
+    Check(!error && !std::filesystem::exists(live.Path(L"report")) && std::filesystem::exists(live.Path(L"REPORT")),
+        "PRECONDITION: report was not deleted alone");
+    ForceRefresh(s);
+    live.Settle("the view did not settle after the deleted folder's refresh");
+    if(Row(live,L"report")>=0) PrintRows(live);
+    Check(Row(live,L"report")<0 && Row(live,L"REPORT")>=0,"PRECONDITION: the listing does not show REPORT alone");
+    Check(!FindInlineTreeNode(s,live.Path(L"report")),"a deleted expanded folder stayed expanded beside its case sibling");
+    std::cout<<"PASS: a deleted expanded folder is forgotten beside its case sibling\n";
+}
+
+// A row renamed into a case sibling ("other" -> "REPORT" beside "report"),
+// checked before the folder lists again: the case-sibling check that guards
+// the exact native selection sees REPORT (audit 1.1.40 #2). The rows are
+// read directly for the expectation.
+static void TestCaseSiblingSeenAfterRename(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto root = MakeRoot(fixture, L"case-sibling-renamed");
+    std::error_code error;
+    std::filesystem::remove_all(JoinPath(root, L"REPORT"), error);
+    InlineDirs::MakeFolder(JoinPath(root, L"other"));
+    Check(!error, "PRECONDITION: the fixture's REPORT was not removed");
+    Live live(root, 3);
+    auto& s = live.state;
+    const int row = Row(live, L"other");
+    Check(row >= 0 && Row(live, L"report") >= 0, "PRECONDITION: report and other are not listed");
+    SelectWithModifiers(s, row, false, false);
+    BeginRename(s, row);
+    Check(s.rename.editor != nullptr, "PRECONDITION: no rename editor");
+    Check(SetWindowTextW(s.rename.editor, L"REPORT"), "PRECONDITION: rename text");
+    FinishRename(s, true);
+    Check(GetFileAttributesW(live.Path(L"REPORT").c_str()) != INVALID_FILE_ATTRIBUTES, "PRECONDITION: other was not renamed on disk");
+    Check(Row(live, L"REPORT") >= 0 && Row(live, L"report") >= 0, "PRECONDITION: the rename was not shown at once");
+    const auto report = live.Path(L"report");
+    const bool expected = std::any_of(s.entries.begin(), s.entries.end(), [&](const Entry& e) {
+        return e.path != report && !_wcsicmp(e.path.c_str(), report.c_str()); });
+    Check(expected, "PRECONDITION: the rows do not hold REPORT beside report");
+    Check(HasCaseSibling(s, report), "the case-sibling check missed a row just renamed into report's sibling");
+    std::cout << "PASS: a row just renamed into a case sibling is seen as one\n";
+}
+
+// The New command's folder record, published for column 0's folder REPORT,
+// is not used for its case sibling report (another folder): the record
+// answers only for the folder it was made for (audit 1.1.40 #3).
+static void TestCaseNewRecordKeepsItsFolder(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto root = MakeRoot(fixture, L"case-new-record");
+    const auto parse = [](const std::wstring& path) {
+        PIDLIST_ABSOLUTE raw = nullptr;
+        Check(SUCCEEDED(SHParseDisplayNameExact(path.c_str(), nullptr, &raw, 0, nullptr)) && raw,
+            "PRECONDITION: a fixture folder did not parse");
+        return SharedPidl(raw, TaskMemDeleter{});
+    };
+    const auto upper = parse(JoinPath(root, L"REPORT")), lower = parse(JoinPath(root, L"report"));
+    const auto column = parse(JoinPath(root, L"REPORT"));
+    PublishMillerNewRecord(upper.get(), column);
+    Check(RecordedMillerNewFolder(upper.get()) != nullptr, "PRECONDITION: the record does not answer for its own folder");
+    const bool wrong = RecordedMillerNewFolder(lower.get()) != nullptr;
+    PublishMillerNewRecord(upper.get(), SharedPidl{});
+    Check(!wrong, "the New record for REPORT answered for its case sibling report");
+    std::cout << "PASS: the New record answers only for its own folder, not its case sibling\n";
+}

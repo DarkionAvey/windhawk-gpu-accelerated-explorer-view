@@ -143,8 +143,7 @@ static void TestMillerRepeatedReportKeepsMotion(const std::wstring& fixture) {
     MillerRefresh::ShellDelete(victim);
     MillerRefresh::Delivered(strip);
     MillerRefresh::Settle(strip,"the column did not apply the delete");
-    auto& pane=*s.millerPanes[1];
-    decltype(s.rowSceneRevision) revision{}; decltype(s.millerPanes[1]->listing) listing{};
+    decltype(s.rowSceneRevision) revision{};
     {
         ColumnBinding bound(s,1,true);
         Check(MillerListRow(s,victim)<0,"PRECONDITION: the column did not drop the deleted file");
@@ -154,14 +153,17 @@ static void TestMillerRepeatedReportKeepsMotion(const std::wstring& fixture) {
             "the deleted row's ghost was dropped mid-motion (a repeated Shell report restarted it)");
         revision=s.rowSceneRevision;
     }
-    listing=pane.listing;
+    const auto* node=FindInlineTreeNode(s,strip.Path(L"alpha"));
+    Check(node!=nullptr,"PRECONDITION: alpha is not open");
+    const auto request=node->request;
     // The report Windows repeats for the change (the Recycle Bin's, a second
     // watcher's): delivered through the Shell, as the first one was.
     const unsigned hints=strip.live.host.shellHints;
     SHChangeNotify(SHCNE_DELETE,SHCNF_PATHW|SHCNF_FLUSH,victim.c_str(),nullptr);
     Check(Eventually([&] { strip.live.Pump(); return strip.live.host.shellHints>hints; },30000),"the repeated report never arrived");
     MillerRefresh::Settle(strip,"the column did not settle after the repeated report");
-    Check(pane.listing!=listing,"PRECONDITION: the repeated report did not re-list the column");
+    // Listed again (the rows it finds are the same).
+    Check(node->request!=request && node->received==node->request,"PRECONDITION: the repeated report did not list the column again");
     ColumnBinding bound(s,1,true);
     Check(s.rowTransitionActive && s.rowSceneRevision==revision,"the repeated report started the column's motion again");
     Check(std::any_of(s.disappearingRows.begin(),s.disappearingRows.end(),

@@ -764,3 +764,62 @@ static void TestInlineDirsLiveUnshownRename(const std::wstring& fixture) {
     Check(live.Row(L"open")>=0 && FindInlineTreeNode(s,live.Path(L"open")),"the expanded folder changed");
     std::cout<<"PASS: a rename the view does not show does no rename work on the UI thread\n";
 }
+
+// Returning to the window lists the folder and its expanded folders again
+// (RefreshView). Nothing changed on disk: the tree is not rebuilt, its rows
+// keep their order and no motion starts (a 20,000-row tree froze the window
+// for each folder and shuffled its rows through a provisional order).
+static void TestInlineDirsLiveUnchangedRelist(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=MakeTree(fixture,L"live-unchanged-relist");
+    Live live(root,4);
+    auto& s=live.state;
+    live.Open(L"alpha"); live.Open(L"alpha\\sub");
+    live.Settle("the expanded folders did not settle");
+    StopRowTransition(s);
+    const auto* alpha=FindInlineTreeNode(s,live.Path(L"alpha"));
+    Check(alpha && alpha->loaded,"PRECONDITION: alpha is not listed");
+    std::vector<std::wstring> before;
+    for(const auto& e:s.entries) before.push_back(e.path);
+    const auto* rows=s.entries.data();
+    const auto request=alpha->request;
+    RefreshView(s,L"window activation",false);
+    live.Settle("the relist did not settle");
+    Check(alpha->request!=request && alpha->received==alpha->request,"PRECONDITION: the return did not list alpha again");
+    std::vector<std::wstring> after;
+    for(const auto& e:s.entries) after.push_back(e.path);
+    Check(after==before,"an unchanged relist changed the rows' order");
+    Check(!s.rowTransitionActive,"an unchanged relist started row motion");
+    Check(s.entries.data()==rows,"an unchanged relist rebuilt the tree's rows");
+    std::cout<<"PASS: an unchanged relist on return keeps the tree as it is\n";
+}
+
+// With expanded folders, the presentation lane draws rows far from the
+// viewport (a fast drag) from the names model each capture carries. That model
+// holds every presented row, the expanded folders' rows included, in order;
+// without it those rows drew blank.
+static void TestInlineDirsLivePresentationNames(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=MakeTree(fixture,L"live-presentation-names");
+    Live live(root,4);
+    auto& s=live.state;
+    live.Open(L"alpha"); live.Open(L"alpha\\sub");
+    live.Settle("the expanded folders did not settle");
+    Check(s.total>s.rootTotal,"PRECONDITION: no expanded rows are presented");
+    const auto check=[&](const char* stage) {
+        Regression::Scope scope(stage);
+        const auto model=CapturePresentationModel(s);
+        Check(model && model->directory,"the presentation model carries no names for the tree's rows");
+        Check(model->directory->size()==size_t(s.total),"the names model does not hold every presented row");
+        for(int i=0;i<s.total;++i) {
+            const auto& drawn=(*model->directory)[size_t(i)];
+            Check(drawn.path==s.entries[size_t(i)].path && drawn.name==s.entries[size_t(i)].name &&
+                drawn.treeDepth==s.entries[size_t(i)].treeDepth,"a row of the names model is not the presented row");
+        }
+    };
+    check("after expanding");
+    RefreshView(s,L"window activation",false); // The open folder's own listing publishes too.
+    live.Settle("the relist did not settle");
+    check("after a relist");
+    std::cout<<"PASS: the presentation lane gets every tree row's name\n";
+}
