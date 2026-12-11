@@ -272,6 +272,36 @@ static void TestInlineDirsCollapseFirstFrame(const std::wstring& fixture,bool gr
         for(size_t c=0;c<4;++c) if(std::abs(int(first[i+c])-int(settled[i+c]))>2) { ++changed; break; }
     if(changed) std::cout<<"COLLAPSE first frame differs from the settled frame in "<<changed<<" pixels"<<std::endl;
     Check(changed==0,"the collapse's first frame dropped part of the leaving rows");
+    // Without groups a collapse that keeps the scroll ends on the same
+    // stripes it started from: the backdrop stands still the whole way and
+    // only the rows move over it. Sampled right of every column's text.
+    if(!grouped) {
+        float textEnd=0.f;
+        for(const auto& column:s.columns) textEnd=std::max(textEnd,ListStartX(s)+column.end);
+        const float backgroundEnd=RowBackgroundEndX(s);
+        Check(backgroundEnd-textEnd>=8.f,"PRECONDITION: a text-free strip in the row background");
+        const size_t x=size_t((textEnd+backgroundEnd)*.5f), width=s.backbuffer->GetPixelSize().width;
+        Check(s.scrollNow==s.rowTransitionOldScroll,"PRECONDITION: the collapse keeps the scroll");
+        const auto column=[&](const std::vector<unsigned char>& pixels) {
+            std::vector<unsigned char> alpha;
+            // Down to the end state's last row: past it the extra stripes
+            // have to go, and do.
+            const float bottom=std::min(ContentBottom(s),s.headerPx+DocumentHeight(s)-s.scrollNow);
+            for(size_t y=size_t(std::ceil(s.headerPx));y<size_t(bottom);++y) alpha.push_back(pixels[(y*width+x)*4+3]);
+            return alpha;
+        };
+        const auto before=column(settled);
+        if(!s.rowTransitionStartedQpc.QuadPart) s.rowTransitionStartedQpc=AnimationClockFixture::instant;
+        for(const double fraction:{.25,.5,.75}) {
+            Advance(s,kUiTransitionDurationMs*.25);
+            const float progress=LayoutTransitionProgress(s,s.rowTransitionActive,s.rowTransitionStartedQpc);
+            Check(progress>0.f && progress<1.f,"PRECONDITION: the collapse is in flight");
+            size_t moved=0; const auto now=column(image());
+            for(size_t y=0;y<now.size();++y) if(std::abs(int(now[y])-int(before[y]))>2) ++moved;
+            if(moved) std::cout<<"BACKDROP moved "<<moved<<" px at "<<fraction<<std::endl;
+            Check(moved==0,"the stripes moved although the collapse starts and ends on the same stripes");
+        }
+    }
     StopRowTransition(s);
     DropTarget(s); swap.Reset();
     std::cout<<"PASS: the collapse starts from the settled frame"<<(grouped ? " in a grouped folder" : "")<<"\n";

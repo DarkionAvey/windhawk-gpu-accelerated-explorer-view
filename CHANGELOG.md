@@ -16,7 +16,7 @@
 - **FIXED** Typing a name to select a file works again after a confirmation dialog leaves focus on the Explorer window.
 - **FIXED** A file that appears on a network or SSHFS drive without Explorer noticing can now be selected right away, without pressing F5 first.
 - **FIXED** Collapsing a folder, deleting files or regrouping no longer drops the zebra stripes, tree lines, chevrons and detail columns of the rows that are leaving; they close smoothly as whole rows in every view.
-- **FIXED** Zebra stripes no longer jump when rows move; a stripe that needs to change grows or shrinks smoothly and merges with its neighbour.
+- **FIXED** Zebra stripes stay still like a backdrop while rows expand, collapse or move; only where the striping has to change does a stripe grow in or shrink away, merging with its neighbour.
 - **FIXED** After Alt+Tab, rows inside expanded folders no longer shuffle and slide back into place.
 - **FIXED** In Details with expanded folders, rows no longer show up blank while you drag the scrollbar quickly through a long list.
 - **FIXED** In a case-sensitive folder, an expanded folder deleted next to a folder with the same name in other letter case no longer stays expanded.
