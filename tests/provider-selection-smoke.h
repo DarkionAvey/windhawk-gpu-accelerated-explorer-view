@@ -546,3 +546,69 @@ static void TestNetworkShareOpens(const std::wstring&) {
     Check(arrived,"double-click opened another folder than the share");
     std::cout<<"PASS: network share opens\n";
 }
+
+// Issue 56: the mod's listing can hold a file Explorer's view has not listed
+// (a file made on an SSHFS mount sends no change report). A real file is made
+// after both listed the folder, and only the mod rescans before the click.
+// Clicking its row must select it in Explorer's view too: the view re-lists
+// its folder once (as F5 does) and the selection is applied when the view
+// reports the listing done.
+static void TestUnlistedNativeSelection(const std::wstring& fixture) {
+    const auto root=JoinPath(fixture,L"unlisted-native-selection");
+    std::filesystem::create_directory(root);
+    const auto make=[](const std::wstring& path) {
+        HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,CREATE_NEW,0,nullptr);
+        Check(file!=INVALID_HANDLE_VALUE,"unlisted selection fixture file"); CloseHandle(file);
+    };
+    make(JoinPath(root,L"existing.txt"));
+    ProviderSelectionFixture::Browser host;
+    auto& state=host.state;
+    FocusFixture::Session focus(host.frame,state.hwnd);
+    host.Navigate(root,1);
+    ComPtr<IShellView> shellView;
+    Check(SUCCEEDED(state.folderView.As(&shellView)) && SUCCEEDED(shellView->GetWindow(&state.nativeHwnd)),"native view window");
+    Check(AttachShellSelectionEvents(state,nullptr) && state.selectionEventCookie,"Explorer's view events");
+    const auto created=JoinPath(root,L"remote.txt");
+    make(created);
+    // Only the mod's own rescan lists the file; nothing is pumped, so
+    // Explorer's view still holds its old item set.
+    QueueDirectoryRefresh(state,true);
+    auto result=WaitForComplete(*state.background,state.directoryToken);
+    PublishDirectoryResult(*state.background,std::move(result));
+    ReceiveDirectoryResults(state);
+    StopRowTransition(state);
+    const int row=GpuRowForNativePath(state,created);
+    int nativeItems=-1;
+    state.folderView->ItemCount(SVGIO_ALLVIEW,&nativeItems);
+    Check(row>=0 && state.rootTotal==2,"the mod's rescan did not list the new file");
+    Check(nativeItems==1,"precondition: Explorer's view already listed the new file");
+    SelectWithModifiers(state,row,false,false);
+    // Completion, not time: the overlay's own messages (Explorer's view
+    // events included) until the mod has no selection or listing work left.
+    const auto pump=[&] {
+        for(MSG m{}; PeekMessageW(&m,nullptr,0,0,PM_REMOVE);) {
+            if(m.hwnd==state.hwnd && m.message>=WM_APP) OverlayProc(m.hwnd,m.message,m.wParam,m.lParam);
+            else { TranslateMessage(&m); DispatchMessageW(&m); }
+        }
+        ReceiveDirectoryResults(state);
+    };
+    const auto idle=[&] {
+        return !state.nativeSelectionRefreshPending && !state.pendingNativeSelection &&
+            !state.nativeSelectionImportPending && !state.nativeSelectionAwaitingRefresh &&
+            !state.nativeSelectionRecoveryPending && !state.directoryPending && !state.watchedChangePending;
+    };
+    Check(Eventually([&] { pump(); return idle(); },30000),"the selection work did not settle");
+    const int now=GpuRowForNativePath(state,created);
+    int nativeSelected=-1;
+    state.folderView->ItemCount(SVGIO_SELECTION,&nativeSelected);
+    Check(now>=0 && state.selectedFlags[size_t(now)] && state.selected==now,"the clicked new row lost its selection");
+    Check(nativeSelected==1 && !state.nativeSelectionLagging,"Explorer's view does not hold the clicked new file");
+    ComPtr<IShellItemArray> items; ComPtr<IShellItem> item; PWSTR path=nullptr;
+    Check(SUCCEEDED(state.folderView->GetSelection(FALSE,&items)) && items &&
+        SUCCEEDED(items->GetItemAt(0,&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&path)),
+        "native selection identity");
+    const bool same=!_wcsicmp(path,created.c_str()); CoTaskMemFree(path);
+    Check(same,"Explorer selected a different file than the clicked row");
+    std::cout<<"PASS: unlisted native selection\n";
+}

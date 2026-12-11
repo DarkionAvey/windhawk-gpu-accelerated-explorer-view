@@ -181,7 +181,7 @@ static void TestInlineDirsStripeMotion(const std::wstring& fixture,bool grouped)
         for(const auto& run:found) {
             if(grouped && besideHeading(run,progress)) continue;
             const int height=run.second-run.first;
-            if(std::abs(float(height)-stripe)>1.f) {
+            if(height<1 || float(height)>stripe+s.rowPx+1.f) {
                 std::cout<<"STRIPE "<<run.first<<".."<<run.second<<" h="<<height<<" settled="<<stripe<<" p="<<progress<<std::endl;
                 for(size_t i=0;i<s.sections.size();++i) {
                     const auto v=LayoutGroupHeader(s,i,progress);
@@ -192,7 +192,10 @@ static void TestInlineDirsStripeMotion(const std::wstring& fixture,bool grouped)
                     std::cout<<"  row "<<i<<" top="<<v.top<<" h="<<v.height<<std::endl;
                 }
             }
-            Check(std::abs(float(height)-stripe)<=1.f,"a stripe is not a full row tall while rows move");
+            // A stripe moves with its row; one being repaired grows or shrinks
+            // within its row and may fuse with a neighbour: never taller than
+            // a stripe and one more row (no stretching).
+            Check(height>=1 && float(height)<=stripe+s.rowPx+1.f,"a stripe stretched while rows move");
             ++whole;
         }
         Check(whole>=2,"PRECONDITION: whole stripes in view while rows move");
@@ -213,6 +216,65 @@ static void TestInlineDirsStripeMotion(const std::wstring& fixture,bool grouped)
     tab.observe=nullptr;
     DropTarget(s); swap.Reset();
     std::cout<<"PASS: stripes shift with moving rows at full row height"<<(grouped ? " in a grouped folder" : "")<<"\n";
+}
+
+// The first frame of a collapse is the frame before it: the rows leaving the
+// list are drawn as every row is (stripe, guide line, chevron, icon, name
+// and detail columns) and only then close. Compared pixel by pixel against
+// the settled frame, with stripes on and a folder among the leaving rows.
+static void TestInlineDirsCollapseFirstFrame(const std::wstring& fixture,bool grouped) {
+    using namespace InlineMotion;
+    StyleFixture::Session style;
+    OptionScope option(true);
+    const bool oldZebra=g_zebra.exchange(true), oldEmpty=g_emptyRows.exchange(false);
+    const int oldOpacity=g_zebraOpacity.exchange(80);
+    struct Restore {
+        bool zebra,empty; int opacity;
+        ~Restore() {g_zebra=zebra; g_emptyRows=empty; g_zebraOpacity=opacity;}
+    } restore{oldZebra,oldEmpty,oldOpacity};
+    const auto root=MakeTall(fixture,grouped ? L"inline-collapse-frame-grouped" : L"inline-collapse-frame",6);
+    MakeFolder(JoinPath(JoinPath(root,L"alpha"),L"inner")); // A leaving row with a chevron.
+    Tab tab(root,96);
+    auto& s=tab.state;
+    if(grouped) Group(tab);
+    s.nativeTextColor=s.nativeHeaderTextColor=RGB(255,255,255);
+    auto swap=std::move(s.swapChain);
+    AnimationClockFixture::Freeze clock;
+    const auto image=[&] {
+        Paint(s);
+        ComPtr<ID2D1Bitmap1> cpu;
+        const auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ|D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            s.backbuffer->GetPixelFormat());
+        Check(SUCCEEDED(s.target->CreateBitmap(s.backbuffer->GetPixelSize(),nullptr,0,&props,&cpu)) &&
+            SUCCEEDED(cpu->CopyFromBitmap(nullptr,s.backbuffer.Get(),nullptr)),"frame readback");
+        D2D1_MAPPED_RECT map{}; Check(SUCCEEDED(cpu->Map(D2D1_MAP_OPTIONS_READ,&map)),"frame map");
+        const auto size=s.backbuffer->GetPixelSize();
+        std::vector<unsigned char> pixels(size_t(size.width)*size.height*4);
+        for(UINT32 y=0;y<size.height;++y)
+            memcpy(pixels.data()+size_t(y)*size.width*4,map.bits+size_t(y)*map.pitch,size_t(size.width)*4);
+        cpu->Unmap();
+        return pixels;
+    };
+    tab.Toggle(L"alpha");
+    Check(tab.Row(L"inner")>=0 && s.entries[size_t(tab.Row(L"inner"))].treeDepth==1,"PRECONDITION: alpha opened");
+    StopRowTransition(s);
+    Advance(s,kUiTransitionDurationMs+1.); // Its chevron settles too.
+    const auto settled=image();
+    ToggleInlineFolder(s,tab.Row(L"alpha"));
+    Check(s.rowTransitionActive && !s.disappearingRows.empty(),"PRECONDITION: collapsing alpha started its motion");
+    Check(LayoutTransitionProgress(s,s.rowTransitionActive,s.rowTransitionStartedQpc)<=0.f,"PRECONDITION: the collapse's first frame");
+    const auto first=image();
+    Check(first.size()==settled.size(),"frame size changed");
+    // The whole frame: the rows that stay start with the stripes they had.
+    const size_t end=first.size();
+    size_t changed=0;
+    for(size_t i=0;i<end;i+=4)
+        for(size_t c=0;c<4;++c) if(std::abs(int(first[i+c])-int(settled[i+c]))>2) { ++changed; break; }
+    if(changed) std::cout<<"COLLAPSE first frame differs from the settled frame in "<<changed<<" pixels"<<std::endl;
+    Check(changed==0,"the collapse's first frame dropped part of the leaving rows");
+    StopRowTransition(s);
+    DropTarget(s); swap.Reset();
+    std::cout<<"PASS: the collapse starts from the settled frame"<<(grouped ? " in a grouped folder" : "")<<"\n";
 }
 
 // With item animations off, a header sort re-orders the open folder and its

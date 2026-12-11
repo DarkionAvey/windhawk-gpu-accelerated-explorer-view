@@ -326,6 +326,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("inline-dirs-live-parity-file-keys", PARALLEL, TestInlineDirsLiveParityFileKeys(fixture)),
     // Focused until Undo's invocation from the test host is understood (docs/1.1.21-inline-parity-gaps.md).
     FOCUSED("network-share-opens", PARALLEL, TestNetworkShareOpens(fixture)),
+    REGRESSION("unlisted-native-selection", PARALLEL, TestUnlistedNativeSelection(fixture)),
     FOCUSED("inline-dirs-live-parity-undo", PARALLEL, TestInlineDirsLiveParityUndo(fixture)),
     REGRESSION("inline-dirs-live-parity-properties", PARALLEL, TestInlineDirsLiveParityProperties(fixture)),
     FOCUSED("inline-dirs-live-parity-properties-core", PARALLEL, TestInlineDirsLiveParityPropertiesCore(fixture)),
@@ -352,6 +353,8 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("inline-dirs-grouped-heading-push", PARALLEL, TestInlineDirsGroupedHeadingPush(fixture)),
     REGRESSION("inline-dirs-stripe-motion", PARALLEL, TestInlineDirsStripeMotion(fixture,false)),
     REGRESSION("inline-dirs-stripe-motion-grouped", PARALLEL, TestInlineDirsStripeMotion(fixture,true)),
+    REGRESSION("inline-dirs-collapse-first-frame", PARALLEL, TestInlineDirsCollapseFirstFrame(fixture,false)),
+    REGRESSION("inline-dirs-collapse-first-frame-grouped", PARALLEL, TestInlineDirsCollapseFirstFrame(fixture,true)),
     REGRESSION("inline-dirs-live-header-sort-instant", PARALLEL, TestInlineDirsLiveHeaderSortInstant(fixture)),
     REGRESSION("inline-dirs-live-ns-archive", PARALLEL, TestInlineDirsLiveNamespaceArchive(fixture)),
     REGRESSION("inline-dirs-live-ns-same-item-twice", PARALLEL, TestInlineDirsLiveNamespaceSameItemTwice(fixture)),

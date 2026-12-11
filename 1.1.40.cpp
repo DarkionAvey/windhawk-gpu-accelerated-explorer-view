@@ -2492,6 +2492,11 @@ struct CapturedRow {
     SelectionShape oldSelection;
     bool selectionCaptured = false;
     float oldChevronX = -1.f, oldChevronTurn = 0.f; // Logical centre of the folder chevron shown; -1 when none.
+    // Where the row was: its neighbours' tree depths (where its guide lines
+    // end) and whether it carried a zebra stripe. A row leaving the list
+    // keeps both while it closes.
+    int oldPrevDepth = 0, oldNextDepth = 0;
+    bool oldStripe = false, stripeKnown = false;
 };
 
 // All row movement is visual; hit testing, selection, indices and scrollbars
@@ -2510,6 +2515,7 @@ struct RowMotion {
     SelectionShape oldSelection;
     bool selectionCaptured = false;
     float oldChevronX = -1.f, oldChevronTurn = 0.f;
+    signed char oldStripe = -1; // The stripe the row carried where it was; -1 unknown.
 };
 
 struct RowVisual {
@@ -5895,6 +5901,12 @@ struct ViewState : FolderModel {
     // The last sync found a selected item Explorer's view has not listed yet
     // (a rename the view has not processed): it exists, the view lags.
     bool nativeSelectionLagging = false;
+    // A lagging selected item made Explorer's view re-list its folder once
+    // (IShellView::Refresh, as F5 does); the selection is applied again when
+    // the view reports the listing done (DISPID_FILELISTENUMDONE).
+    bool nativeSelectionRefreshPending = false;
+    unsigned long long nativeSelectionRefreshDirectory = 0;
+    std::wstring nativeSelectionRefreshPath;
     unsigned long long nativeSelectionImportDirectoryToken = 0;
     HWND nativeSelectionSignalView = nullptr;
     HWINEVENTHOOK nativeSelectionEvents = nullptr;
@@ -6865,8 +6877,14 @@ void UnregisterViewAnimation(ViewState& state) { if(!state.presentationOnly) Unr
 // in its snapshot, this frame, and their index range.
 thread_local int t_modelMisses=0, t_modelMissFirst=-1, t_modelMissLast=-1;
 const Entry& ModelEntry(const ViewState& state,int index) {
-    if(!state.presentationOnly) return state.entries[size_t(index)];
     static const Entry empty;
+    // A negative key is a row leaving the list (-1 is the first), as the
+    // composition planes key them: the row passes draw it as any other row.
+    if(index<0) {
+        const size_t ghost=size_t(-(index+1));
+        return ghost<state.disappearingRows.size() ? state.disappearingRows[ghost].entry : empty;
+    }
+    if(!state.presentationOnly) return state.entries[size_t(index)];
     if(const auto* item=state.presentationItems ? state.presentationItems->Find(index) : nullptr;item && item->entry)
         return *item->entry;
     if(state.presentationEntries && index>=0 && size_t(index)<state.presentationEntries->size())
@@ -7856,6 +7874,7 @@ bool AdvanceGroupAnimation(ViewState& state, LARGE_INTEGER sampled = {}) {
 
 RowVisual LayoutRowVisual(const ViewState& state, int index, float progress);
 void CaptureItemMorph(ViewState& state, const RowVisual& visual, CapturedRow& capture);
+void CaptureRowContext(const ViewState& state, int index, CapturedRow& capture);
 
 // Zoom and grid reflow move cells toward metrics that keep changing under
 // input (zoom clock, pinch, resize). They repaint every frame at live
@@ -16331,6 +16350,7 @@ void CaptureItemSnapshot(ViewState& state, DirectoryJob& snapshot) {
             capture.oldOpacity = visual.opacity;
             CaptureItemMorph(state,visual,capture);
             capture.entry = state.entries[static_cast<size_t>(i)];
+            CaptureRowContext(state, i, capture);
             capture.selected = i < static_cast<int>(state.selectedFlags.size()) &&
                 state.selectedFlags[static_cast<size_t>(i)] != 0;
             if (capture.selected && !state.gridView && ViewOptionEnabled(state,g_filenameOnly)) {
@@ -18571,6 +18591,7 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
             capture.oldHeight = visual.height;
             capture.oldOpacity = visual.opacity;
             capture.entry = state.entries[size_t(i)];
+            CaptureRowContext(state, i, capture);
             capture.selected = ModelSelected(state, i);
             captures.push_back(std::move(capture));
         }
@@ -19305,6 +19326,7 @@ void FillMillerPane(ViewState& state, ListPane& pane, ViewState::InlineTreeNode&
             capture.oldOpacity = visual.opacity;
             CaptureItemMorph(state, visual, capture);
             capture.entry = state.entries[size_t(i)];
+            CaptureRowContext(state, i, capture);
             capture.selected = size_t(i) < state.selectedFlags.size() && state.selectedFlags[size_t(i)];
             oldViewport.push_back(std::move(capture));
         }
@@ -21666,6 +21688,19 @@ ItemGeometry LayoutItem(ViewState& state, const RowVisual& visual) {
 }
 
 void CaptureItemSelection(ViewState& state, const RowVisual& visual, CapturedRow& capture);
+// The stripe parity follows the painter's own rule (odd rows ungrouped,
+// even rows counted from each group's first).
+void CaptureRowContext(const ViewState& state, int index, CapturedRow& capture) {
+    if (index < 0 || index >= state.total) return;
+    capture.stripeKnown = true;
+    const int perRow = std::max(1, state.itemsPerRow);
+    if (state.sections.empty()) capture.oldStripe = ((index / perRow) & 1) != 0;
+    else if (const auto it = std::upper_bound(state.sections.begin(), state.sections.end(), index,
+            [](int i, const ViewState::GroupSection& s) { return i < s.first; }); it != state.sections.begin())
+        capture.oldStripe = (((index - std::prev(it)->first) / perRow) & 1) == 0;
+    const auto depthAt = [&](int row) { return row >= 0 && row < state.total ? ModelEntry(state, row).treeDepth : 0; };
+    capture.oldPrevDepth = depthAt(index - 1); capture.oldNextDepth = depthAt(index + 1);
+}
 void CaptureItemMorph(ViewState& state, const RowVisual& visual, CapturedRow& capture) {
     capture.shaped = visual.morph < 1.f;
     if (!capture.shaped) return;
@@ -21932,6 +21967,7 @@ void StartRowTransition(ViewState& state, std::vector<CapturedRow>&& captures,
             m.oldTop = exact->oldTop;
             m.oldHeight = exact->oldHeight;
             m.oldOpacity = exact->oldOpacity;
+            m.oldStripe = exact->stripeKnown ? (signed char)exact->oldStripe : -1;
         } else if (before && after) {
             // An actual insertion in the sampled interval grows out from
             // the boundary between its neighboring existing rows.
@@ -22038,6 +22074,7 @@ void StartGroupingTransition(ViewState& state,
             motion.oldTextCenter = old->oldTextCenter; motion.oldTextVertical = old->oldTextVertical;
             motion.oldSelection = old->oldSelection; motion.selectionCaptured = old->selectionCaptured;
             motion.oldChevronX = old->oldChevronX; motion.oldChevronTurn = old->oldChevronTurn;
+            motion.oldStripe = old->stripeKnown ? (signed char)old->oldStripe : -1;
         } else {
             // Newly exposed rows are not necessarily new files: they may
             // simply have moved in from beyond the old viewport. A modest
@@ -29041,11 +29078,14 @@ void CenterStorageBars(DriveBarGeometry& geometry,const std::array<float,2>& hei
     geometry.fill.top=center-heights[0]*.5f; geometry.fill.bottom=center+heights[0]*.5f;
     geometry.track.top=center-heights[1]*.5f; geometry.track.bottom=center+heights[1]*.5f;
 }
+DriveBarGeometry LayoutDriveBar(ViewState& state, const Entry* entry, const ItemGeometry& item);
 DriveBarGeometry LayoutDriveBar(ViewState& state, int row, const ItemGeometry& item) {
+    return LayoutDriveBar(state, row >= 0 && row < state.total ? &ModelEntry(state,row) : nullptr, item);
+}
+// The row's own entry: a row leaving the list keeps its bar while it closes.
+DriveBarGeometry LayoutDriveBar(ViewState& state, const Entry* entry, const ItemGeometry& item) {
     DriveBarGeometry result;
-    if (!state.thisPcGpu || row < 0 || row >= state.total ||
-        (!ModelEntry(state,row).driveTotal &&
-         ModelEntry(state,row).driveUsedPercent < 0) ||
+    if (!state.thisPcGpu || !entry || (!entry->driveTotal && entry->driveUsedPercent < 0) ||
         !state.textFormat) return result;
 
     const int dpi = ViewDpi(state);
@@ -29298,7 +29338,8 @@ const std::wstring* InlineTreeErrorCaption(DWORD error) {
 // at the same thickness.
 // Guides stop short only where a folder's contents begin and end.
 void DrawInlineTreeBranches(ViewState& state, int index, const Entry& e, const ItemGeometry& geometry,
-                            float top, float height, unsigned color, float opacity, float windowWidth) {
+                            float top, float height, unsigned color, float opacity, float windowWidth,
+                            const CapturedRow* leaving = nullptr) {
     const int depth = e.treeDepth;
     if (depth <= 0 || !state.brush || opacity <= .01f || height <= 0.f) return;
     const int dpi = ViewDpi(state);
@@ -29312,7 +29353,9 @@ void DrawInlineTreeBranches(ViewState& state, int index, const Entry& e, const I
     const auto depthAt = [&](int row) {
         return row >= 0 && row < state.total ? ModelEntry(state, row).treeDepth : 0;
     };
-    const int previous = depthAt(index - 1), next = depthAt(index + 1);
+    // A row leaving the list ends its guides where its old neighbours were.
+    const int previous = leaving ? leaving->oldPrevDepth : depthAt(index - 1);
+    const int next = leaving ? leaving->oldNextDepth : depthAt(index + 1);
     const bool hotSubtree = state.inlineGuideHotDepth >= 0 && state.inlineGuideHotDepth < depth &&
         index > state.inlineGuideHotFirst && index <= state.inlineGuideHotLast;
     const bool selectedSubtree = state.inlineGuideSelectedDepth >= 0 && state.inlineGuideSelectedDepth < depth &&
@@ -31835,10 +31878,32 @@ void Paint(ViewState& state) {
                 const int start=section ? section->first : 0;
                 if((index-start)%perRow) continue; // One stripe per visual row.
                 const int slot=(index-start)/perRow;
-                if(section ? (slot&1) : !(slot&1)) continue;
+                const bool striped=section ? !(slot&1) : (slot&1);
+                // The stripe it carried where it was. A row whose stripe
+                // changes grows or shrinks it from its top edge across the
+                // move: overlapping bands are united below, so it splits out
+                // of a stripe or fuses into one rather than switching.
+                const RowMotion* motion=nullptr;
+                if(state.groupingLayoutTransition) {
+                    const auto it=std::lower_bound(state.rowMotion.begin(),state.rowMotion.end(),index,
+                        [](const RowMotion& m,int i) {return m.newIndex<i;});
+                    if(it!=state.rowMotion.end() && it->newIndex==index) motion=&*it;
+                } else if(index>=state.rowMotionFirst && size_t(index-state.rowMotionFirst)<state.rowMotion.size())
+                    motion=&state.rowMotion[size_t(index-state.rowMotionFirst)];
+                const bool was=motion && !motion->entering && motion->oldStripe>=0 ? motion->oldStripe!=0 : striped;
+                if(!striped && !was) continue;
+                const float cover=striped==was ? 1.f : striped ? layoutProgress : 1.f-layoutProgress;
+                if(cover<=0.f) continue;
                 const float top=documentTop(index);
-                zebraPresented.push_back({section ? section->key : std::wstring(),slot,top,top+row});
+                zebraPresented.push_back({section ? section->key : std::wstring(),slot,top,top+row*cover});
                 lastRow=index;
+            }
+            // A row leaving the list keeps its stripe while it closes.
+            for(const auto& old:state.disappearingRows) {
+                const float height=old.oldHeight*(1.f-ghostProgress);
+                if(!old.oldStripe || height<=0.f) continue;
+                const float top=old.oldTop-RowTransitionScrollDelta(state)-header+state.scrollNow;
+                zebraPresented.push_back({std::wstring(),-1,top,top+height});
             }
             // Stripes past the last row (empty rows) shift with that row.
             for(const auto& band:next) {
@@ -32073,31 +32138,6 @@ void Paint(ViewState& state) {
         D2D1::RectF(w - listEnd, itemClipTop, w - listStart, contentBottom) :
         D2D1::RectF(listStart, itemClipTop, listEnd, contentBottom),
         D2D1_ANTIALIAS_MODE_ALIASED);
-    // Old ghosts draw behind surviving/new items. The contents clip to their
-    // collapsing row; there is no stale hit target or resurrected selection.
-    if (state.rowTransitionActive) {
-        for (const auto& old : state.disappearingRows) {
-            const float top = old.oldTop - RowTransitionScrollDelta(state);
-            const float height = compositionFrame.Rows() ? std::max(row,old.oldHeight) : old.oldHeight * (1.f - ghostProgress);
-            const float opacity = compositionFrame.Rows() ? 1.f : old.oldOpacity * (1.f - layoutProgress);
-            if (height <= 0.f || (!compositionFrame.Rows() && (top >= contentBottom || top + height <= header)))
-                continue;
-            RowSourceScope source(state,-int(&old-state.disappearingRows.data())-1,1);
-            state.target->PushAxisAlignedClip(D2D1::RectF(0.f, top,
-                w, top + height), D2D1_ANTIALIAS_MODE_ALIASED);
-            const auto geometry = GhostItem(state, old, top, height, opacity);
-            const float contentOpacity = opacity * ItemContentOpacity(state, old.entry);
-            const bool nameClip = ColumnsPresented(state) && !state.gridView;
-            if (nameClip) {
-                const float l = std::max(listStart,NameColumnStart(state)), r = std::max(l,NameContentEnd(state));
-                state.target->PushAxisAlignedClip(state.rtlLayout ? D2D1::RectF(w-r,top,w-l,top+height) :
-                    D2D1::RectF(l,top,r,top+height),D2D1_ANTIALIAS_MODE_ALIASED);
-            }
-            DrawActualIcon(state, old.entry, geometry.icon.left, geometry.icon.top, contentOpacity, height);
-            if (nameClip) state.target->PopAxisAlignedClip();
-            state.target->PopAxisAlignedClip();
-        }
-    }
     // All icon/thumbnail/drive-bar pixels precede every label. Cache this
     // viewport's shared geometry and alpha once for the following text pass.
     struct PaintedItem {
@@ -32122,10 +32162,27 @@ void Paint(ViewState& state) {
                 break;
             }
     }
-    for (size_t slot=0;slot<visibleItems.size();++slot) {
-        const int i=visibleItems[slot];
+    // Rows leaving the list (collapse, delete, regroup) are painted by these
+    // same passes, keyed -1, -2... as the composition planes key them, and
+    // first, behind the rows that stay. Only their place and size are their
+    // own: the row closes from where it was.
+    const size_t leavingCount = state.rowTransitionActive ? state.disappearingRows.size() : 0;
+    const auto leavingVisual = [&](const CapturedRow& old) {
+        const float top = old.oldTop - RowTransitionScrollDelta(state);
+        auto visual = GhostRowVisual(state, old, top, old.oldHeight * (1.f - ghostProgress),
+            old.oldOpacity * (1.f - layoutProgress));
+        // Across a switch into or out of Miller columns its old chevron
+        // slides out past its edge, as a staying row's does.
+        visual.fromChevronX = old.oldChevronX; visual.fromChevronTurn = old.oldChevronTurn;
+        return visual;
+    };
+    for (size_t order=0;order<leavingCount+visibleItems.size();++order) {
+        const bool leaving = order < leavingCount;
+        const size_t slot = leaving ? SIZE_MAX : order - leavingCount;
+        const int i = leaving ? -int(order) - 1 : visibleItems[slot];
+        const CapturedRow* old = leaving ? &state.disappearingRows[order] : nullptr;
         const Entry& e = ModelEntry(state,i);
-        RowVisual v = LayoutRowVisual(state, i, layoutProgress);
+        RowVisual v = old ? leavingVisual(*old) : LayoutRowVisual(state, i, layoutProgress);
         if(compositionFrame.Rows()) { v.opacity=1.f; v.height=std::max(row,v.height); }
         if ((!compositionFrame.Rows() && (v.top >= contentBottom || v.top + v.height <= header)) ||
             v.height <= 0.f || v.opacity <= 0.f) continue;
@@ -32136,8 +32193,8 @@ void Paint(ViewState& state) {
         const bool growing = v.height < row - .1f;
         if (growing) state.target->PushAxisAlignedClip(D2D1::RectF(
             0.f, v.top, w, v.top + v.height), D2D1_ANTIALIAS_MODE_ALIASED);
-        const ItemGeometry geometry = LayoutItem(state, v);
-        state.uiTraceDrawItem=state.uiTracePaint && (i==state.selected || uiComparisonRow);
+        const ItemGeometry geometry = old ? GhostItem(state, *old, v.top, v.height, v.opacity) : LayoutItem(state, v);
+        state.uiTraceDrawItem=state.uiTracePaint && ((i>=0 && i==state.selected) || uiComparisonRow);
         uiComparisonRow=false;
         if (state.uiTraceDrawItem) {
             state.uiTraceItem=SelectionPathHash(e.path);
@@ -32154,7 +32211,7 @@ void Paint(ViewState& state) {
                 .v={geometry.icon.left,geometry.icon.top,geometry.icon.right-geometry.icon.left,
                     geometry.icon.bottom-geometry.icon.top}},true);
         }
-        const DriveBarGeometry usage = LayoutDriveBar(state, i, geometry);
+        const DriveBarGeometry usage = old ? LayoutDriveBar(state, &e, geometry) : LayoutDriveBar(state, i, geometry);
         if (state.uiTraceDrawItem && usage.visible)
             PipelineEvent(*state.background,{.operation=L"ui.drive.track[x,y,w,h]",.a=state.uiTraceItem,.b=state.token,
                 .v={usage.track.left,usage.track.top,usage.track.right-usage.track.left,
@@ -32176,17 +32233,17 @@ void Paint(ViewState& state) {
         }
         DrawActualIcon(state,e,geometry.icon.left,geometry.icon.top,contentOpacity,v.height,drawnSide);
         if (v.treeDepth > 0)
-            DrawInlineTreeBranches(state,i,e,geometry,v.top,v.height,headerColor,v.opacity,w);
+            DrawInlineTreeBranches(state,i,e,geometry,v.top,v.height,headerColor,v.opacity,w,old);
         if (nameClip) state.target->PopAxisAlignedClip();
-        const bool checked = size_t(i)<state.selectedFlags.size() && state.selectedFlags[size_t(i)];
+        const bool checked = old ? old->selected : size_t(i)<state.selectedFlags.size() && state.selectedFlags[size_t(i)];
         const float checkboxReveal = SelectionCheckboxReveal(state);
-        if (checkboxReveal > 0.f && (checked || state.hovered==i || state.pointingDevice==PointingDevice::Touch)) {
+        if (checkboxReveal > 0.f && (checked || (i>=0 && state.hovered==i) || state.pointingDevice==PointingDevice::Touch)) {
             const float l = ColumnsPresented(state) && !state.gridView ? std::max(listStart,NameColumnStart(state)) : listStart;
             const float r = ColumnsPresented(state) && !state.gridView ? NameContentEnd(state) : listEnd;
             if (r>l) {
                 state.target->PushAxisAlignedClip(state.rtlLayout ? D2D1::RectF(w-r,header,w-l,contentBottom) :
                     D2D1::RectF(l,header,r,contentBottom),D2D1_ANTIALIAS_MODE_ALIASED);
-                DrawSelectionCheckbox(state,geometry.checkbox,checked,v.opacity*checkboxReveal,state.checkboxHot==int(i),CheckboxVisualPressed(state,int(i)));
+                DrawSelectionCheckbox(state,geometry.checkbox,checked,v.opacity*checkboxReveal,i>=0 && state.checkboxHot==int(i),i>=0 && CheckboxVisualPressed(state,int(i)));
                 state.target->PopAxisAlignedClip();
             }
         }
@@ -32218,34 +32275,6 @@ void Paint(ViewState& state) {
     std::array<ContrastPalette::Ink,3> highlightInk;
     for(size_t i=0;i<highlightInk.size();++i)
         highlightInk[i]=TextForeground(state,state.themeHighContrast ? nullptr : &highlightStyles[i],&highlightStyles[i],nameColor,true);
-    // Old ghosts draw behind surviving/new items. The contents clip to their
-    // collapsing row; there is no stale hit target or resurrected selection.
-    if (state.rowTransitionActive) {
-        for (const auto& old : state.disappearingRows) {
-            const float top = old.oldTop - RowTransitionScrollDelta(state);
-            const float height = compositionFrame.Rows() ? std::max(row,old.oldHeight) : old.oldHeight * (1.f - ghostProgress);
-            const float opacity = compositionFrame.Rows() ? 1.f : old.oldOpacity * (1.f - layoutProgress);
-            if (height <= 0.f || (!compositionFrame.Rows() && (top >= contentBottom || top + height <= header)))
-                continue;
-            RowSourceScope source(state,-int(&old-state.disappearingRows.data())-1,2);
-            state.target->PushAxisAlignedClip(D2D1::RectF(0.f, top,
-                w, top + height), D2D1_ANTIALIAS_MODE_ALIASED);
-            const auto geometry = GhostItem(state, old, top, height, opacity);
-            const float contentOpacity = opacity * ItemContentOpacity(state, old.entry);
-            ForegroundFeedback feedback;
-            if (!ghostPaint.empty()) feedback.selectedRow=&ghostPaint[&old-state.disappearingRows.data()];
-            const auto kind=state.themeHighContrast ? std::nullopt : feedback.CaptionState(state,geometry,EntryLabel(old.entry));
-            const auto ghostInk=kind ? highlightInk[size_t(*kind)] : ContrastPalette::Ink{nameColor,1.f};
-            Text(state, EntryLabel(old.entry), geometry.text.left, geometry.text.top,
-                 geometry.text.right, geometry.text.bottom,
-                 ghostInk.rgb, false, ghostInk.Opacity(opacity,contentOpacity), false, geometry.wrapped,0,false,true);
-            if (const float slide = MillerChevronSlide(state, layoutProgress); slide >= 0.f && old.oldChevronX >= 0.f)
-                DrawInlineTreeExpander(state, ChevronPastEdge(state, old.oldChevronX, state.millerChevronToMiller, w, slide),
-                    top + old.oldHeight * .5f, state.millerChevronToMiller ? old.oldChevronTurn : 0.f,
-                    ghostInk.rgb, ghostInk.Opacity(opacity,contentOpacity), w);
-            state.target->PopAxisAlignedClip();
-        }
-    }
     // An empty folder has no real selectable item. Render the localized
     // Explorer caption in the first body-row slot, using the same DirectWrite
     // body format and current Shell theme color as actual filenames.
@@ -32295,9 +32324,13 @@ void Paint(ViewState& state) {
         const auto& geometry=item.geometry;
         const auto& usage=item.usage;
         ForegroundFeedback feedback;
-        while (selectedSlot<selectedPaint.size() && selectedPaint[selectedSlot].first<item.slot) ++selectedSlot;
-        if (selectedSlot<selectedPaint.size() && selectedPaint[selectedSlot].first==item.slot)
-            feedback.selectedRow=&selectedPaint[selectedSlot].second;
+        if (i < 0) { // A leaving row: its selection was painted by the ghost pass.
+            if (size_t(-(i+1)) < ghostPaint.size()) feedback.selectedRow=&ghostPaint[size_t(-(i+1))];
+        } else {
+            while (selectedSlot<selectedPaint.size() && selectedPaint[selectedSlot].first<item.slot) ++selectedSlot;
+            if (selectedSlot<selectedPaint.size() && selectedPaint[selectedSlot].first==item.slot)
+                feedback.selectedRow=&selectedPaint[selectedSlot].second;
+        }
         feedback.moving=&movingFeedback;
         feedback.hover=&hoverFeedback;
         auto ink=nativeInk;
@@ -32308,7 +32341,7 @@ void Paint(ViewState& state) {
         const float detailOpacity=detailInk.Opacity(v.opacity,item.opacity)*detailsAlpha;
         const bool growing=v.height<row-.1f;
         if (growing) state.target->PushAxisAlignedClip(D2D1::RectF(0.f,v.top,w,v.top+v.height),D2D1_ANTIALIAS_MODE_ALIASED);
-        state.uiTraceDrawItem=state.uiTracePaint && (i==state.selected || uiComparisonRow);
+        state.uiTraceDrawItem=state.uiTracePaint && ((i>=0 && i==state.selected) || uiComparisonRow);
         uiComparisonRow=false;
         if (state.uiTraceDrawItem) state.uiTraceItem=SelectionPathHash(e.path);
         if (compositionFrame.Widths()) compositionFrame.Column(static_cast<size_t>(state.modeComposition.nameIndex));
@@ -32325,7 +32358,7 @@ void Paint(ViewState& state) {
                 nameTextRight, geometry.text.bottom, ink.rgb, false, ink.Opacity(v.opacity,item.opacity),
                 false, geometry.wrapped, &highlightRanges,false,true,
                 state.clickPolicy.singleClick && (state.clickPolicy.underlineCold ||
-                    (state.clickPolicy.underlineHot && (state.hovered==i || TouchHotRow(state)==i))),
+                    (state.clickPolicy.underlineHot && i>=0 && (state.hovered==i || TouchHotRow(state)==i))),
                 v.morph < 1.f ? geometry.textCenter : -1.f, geometry.textVertical);
         // A folder's chevron (or busy indicator) in its row's own text color:
         // the name's ink, with selection, hover and theme applied.
@@ -33138,6 +33171,7 @@ struct PidlSelection {
     std::vector<int> rejected;
     // A selected item still exists but Explorer's view has not listed it yet.
     bool lagging = false;
+    int laggingRow = -1; // The first such row.
     // Borrowed from owned: no second potentially blocking Shell parse just
     // to mark the same selected item as focused.
     PCUITEMID_CHILD focused = nullptr;
@@ -33172,6 +33206,30 @@ void RestoreVerifiedSelection(ViewState& state) {
         state.selectedFlags.Count(0,state.selectedFlags.size())!=0);
     QueueNativeSelectionHint(state);
     Redraw(state);
+}
+
+// A selected row whose item Explorer's view has not listed (a file made on
+// an SSHFS mount sends no change report, so the view never learns of it)
+// cannot be selected there. The view re-lists its folder once for that item,
+// as F5 does, and kMsgShellSelectionEvent applies the selection again when
+// the listing is done. Asked once per item and folder: an item the view still
+// does not list after its own listing stays unconfirmed, with no loop.
+void RelistNativeForLaggingRow(ViewState& state, int row) {
+    if (row < 0 || size_t(row) >= state.entries.size() || !state.folderView ||
+        !state.enumerationEventMessageQueued) return; // No completion report: nothing would retry.
+    const std::wstring path = state.entries[size_t(row)].path; // Refresh can pump.
+    if (state.nativeSelectionRefreshDirectory == state.directoryToken && state.nativeSelectionRefreshPath == path) return;
+    ComPtr<IShellView> view;
+    if (FAILED(state.folderView.As(&view)) || !view) return;
+    state.nativeSelectionRefreshDirectory = state.directoryToken;
+    state.nativeSelectionRefreshPath = path;
+    state.nativeSelectionRefreshPending = true;
+    const HWND owner = state.hwnd;
+    const HRESULT hr = view->Refresh();
+    if (State(owner) != &state) return;
+    if (FAILED(hr)) state.nativeSelectionRefreshPending = false;
+    Wh_Log(L"[GPU selection] Explorer's view re-lists its folder for an unlisted item hr=0x%08X: %s",
+        static_cast<unsigned>(hr), path.c_str());
 }
 
 bool NativeSelectionTarget(IFolderView2* view, PCUITEMID_CHILD child, IShellFolder* folder = nullptr) {
@@ -33444,6 +33502,7 @@ bool CollectSelectedPidls(ViewState& state, PidlSelection& pidls) {
             pidls.owned.back() = owned.release(); // pidls.owned frees it now.
             if (i == state.selected) pidls.focused = child;
         } else if (lagging) {
+            if (!pidls.lagging) pidls.laggingRow = i;
             pidls.lagging = true;
         } else {
             pidls.rejected.push_back(i);
@@ -34518,6 +34577,7 @@ bool SyncNativeSelection(ViewState& state, std::shared_ptr<PreparedNativeSelecti
         Wh_Log(L"[GPU selection] Explorer's view has not listed a selected item yet; not confirmed");
         state.nativeSelectionLagging = true;
         state.verifiedSelectionToken = 0;
+        RelistNativeForLaggingRow(state, pidls.laggingRow);
         return false;
     }
     if (!pidls.rejected.empty()) {
@@ -47592,14 +47652,20 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             s->token == static_cast<unsigned long long>(lParam)) {
             if (s->selectionEventMessageQueued)
                 s->selectionEventMessageQueued->store(false, std::memory_order_release);
-            if (s->enumerationEventMessageQueued &&
-                s->enumerationEventMessageQueued->exchange(false, std::memory_order_acq_rel) &&
+            const bool enumerated = s->enumerationEventMessageQueued &&
+                s->enumerationEventMessageQueued->exchange(false, std::memory_order_acq_rel);
+            if (enumerated &&
                 s->visible && s->inScope && s->detailsViewActive && !s->optimisticStartedAt &&
                 !PresentationMinimized(*s) && TabOwnsActiveView(*s)) {
                 RefreshSortFromExplorer(*s, false, true);
                 if (!ReconcileEmptySnapshot(*s)) ForceRefresh(*s, false);
             }
-            if (s->folderView && s->inScope && TabOwnsActiveView(*s))
+            // The re-list asked for a lagging selection is done: the mod's
+            // selection is applied again (not replaced by Explorer's old one).
+            if (enumerated && std::exchange(s->nativeSelectionRefreshPending, false) &&
+                s->nativeSelectionLagging && s->folderView && s->inScope && TabOwnsActiveView(*s))
+                SyncNativeSelection(*s);
+            else if (s->folderView && s->inScope && TabOwnsActiveView(*s))
                 QueueNativeSelectionHint(*s);
         }
         if (s && !s->pendingCreatedItemPath.empty())
