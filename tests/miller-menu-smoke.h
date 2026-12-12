@@ -142,6 +142,9 @@ static void TestMillerColumnMenuRequest(const std::wstring& fixture) {
                 if(t_columnMenu.folder && SHGetPathFromIDListW(t_columnMenu.folder.get(),path)) folder=path;
             };
             OverlayProc(s.hwnd,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(s.hwnd),MAKELPARAM(screen.x,screen.y));
+            // Right-clicking an item selects it; its menu opens once the item's
+            // Shell ID arrives from the identity lane.
+            if(item) AwaitSelectionIdentities(s);
             const bool reached=MenuFixture::calls==1 && MenuFixture::target==s.nativeHwnd;
             if(!reached) {
                 std::cout<<"REQUEST calls="<<MenuFixture::calls<<" native="<<(MenuFixture::target==s.nativeHwnd)
@@ -189,6 +192,7 @@ static void TestMillerColumnSelectionObjects(const std::wstring& fixture) {
             bool first=true;
             for(const auto* name:c.names) { SelectWithModifiers(s,strip.Row(c.column,name),!first,false); first=false; }
         }
+        AwaitSelectionIdentities(s);
         // As the menu's item source reads it: bound to the active column.
         ColumnBinding bound(s,MillerFocusColumn(s));
         Check(s.listColumn==c.column,"PRECONDITION: the active column is not the selected one");
@@ -248,6 +252,7 @@ static void TestMillerShowMoreOptionsItems(const std::wstring& fixture) {
     alignas(16) static char view;
     t_inlineMenuViews.clear();
     strip.Select(2,{L"deep.txt"});
+    AwaitSelectionIdentities(s);
     {
         const InlineMenuRequest previous=t_inlineMenuRequest;
         t_inlineMenuRequest=InlineMenuRequest{s.hwnd,s.lifetimeToken};
@@ -267,6 +272,7 @@ static void TestMillerShowMoreOptionsItems(const std::wstring& fixture) {
     // A folder selected in a later column: New in its menu is for that folder.
     strip.Select(1,{L"sub"});
     Check(!s.boundPane,"PRECONDITION: a column is still bound after selecting");
+    AwaitSelectionIdentities(s);
     const OwnedPidl folder=ItemMenuFolder(&view,menu.Get());
     PWSTR path=nullptr;
     const bool named=folder && SUCCEEDED(SHGetNameFromIDList(folder.get(),SIGDN_FILESYSPATH,&path)) && path;

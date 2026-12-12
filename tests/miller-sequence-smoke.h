@@ -237,3 +237,187 @@ static void TestMillerRegroupTransition(const std::wstring& fixture) {
     Check(s.rowTransitionActive,"grouping a later column did not animate its rows and headings");
     std::cout<<"PASS: grouping a later column animates its layout as the open folder's does\n";
 }
+// A finger on the Miller strip, delivered as the window's own WM_POINTER
+// messages. Windows' pointer queries for it answer from its latest packet
+// (TouchFixture::contacts), calibrated on a private digitizer.
+namespace MillerTouchDivider {
+using namespace MillerSequence;
+struct Finger {
+    TouchInputTest::Device& input;
+    ViewState& s;
+    UINT32 id;
+    // area: the contact's client rectangle, as a digitizer reports it.
+    void Send(UINT msg,POINT client,POINTER_FLAGS flags,const RECT* area=nullptr) {
+        input.Next();
+        auto& contact=TouchFixture::contacts[id];
+        contact.info=input.Packet(s,id,client,flags);
+        contact.area=area!=nullptr;
+        if(area) {
+            POINT a{area->left,area->top},b{area->right,area->bottom};
+            MapUiPoint(s.hwnd,nullptr,a); MapUiPoint(s.hwnd,nullptr,b);
+            contact.contact={a.x,a.y,b.x,b.y};
+        }
+        const POINT screen=contact.info.ptPixelLocation;
+        OverlayProc(s.hwnd,msg,MAKEWPARAM(WORD(id),WORD(contact.info.pointerFlags&0xFFFF)),MAKELPARAM(screen.x,screen.y));
+    }
+    void Down(POINT at,const RECT* area=nullptr) { Send(WM_POINTERDOWN,at,TouchInputTest::down,area); }
+    // Moves to `to` in 12-pixel steps, as a finger's packets arrive.
+    POINT Move(POINT from,POINT to) {
+        for(int i=1;i<=5;++i)
+            Send(WM_POINTERUPDATE,POINT{from.x+(to.x-from.x)*i/5,from.y+(to.y-from.y)*i/5},TouchInputTest::move);
+        return to;
+    }
+    void Up(POINT at) { Send(WM_POINTERUP,at,TouchInputTest::up); TouchFixture::contacts.erase(id); }
+};
+// root: 200 files (column 0 scrolls) and d1, opened as column 1.
+inline std::wstring Tree(const std::wstring& fixture,const wchar_t* name) {
+    const auto root=MakePath(fixture,name,1);
+    wchar_t leaf[32];
+    for(int i=0;i<200;++i) { swprintf_s(leaf,L"m%03d.txt",i); MakeFile(JoinPath(root,leaf)); }
+    return root;
+}
+inline float ColumnScroll(ViewState& s,size_t column) {
+    ColumnBinding bound(s,column,true);
+    return std::max(s.scrollNow,s.scrollTarget);
+}
+// The middle of column 0's scroll bar thumb (its touch target), in client pixels.
+inline POINT ThumbPoint(ViewState& s) {
+    ColumnBinding bound(s,0,true);
+    Check(HasVerticalScrollbar(s),"PRECONDITION: column 0 does not scroll");
+    const auto bar=InputScrollbar(s,false,true);
+    Check(bar.usable,"PRECONDITION: column 0's scroll bar is not usable");
+    const float x=(bar.left+bar.right)*.5f,y=bar.thumbStart+bar.thumbLength*.5f;
+    return ListToClient(s,POINT{LONG(s.rtlLayout ? s.paintWidth-x : x),LONG(y)});
+}
+} // namespace MillerTouchDivider
+
+// Touch near a Miller divider decides on its first movement: sideways from
+// column 0's scroll bar, or from just inside the next column, resizes the
+// column; down the scroll bar still scrolls; sideways from well inside the
+// next column is the list's own.
+static void TestMillerTouchDividerEdgeBand(const std::wstring& fixture) {
+    using namespace MillerTouchDivider;
+    StyleFixture::Session style;
+    OptionScope option(true);
+    MillerOn miller;
+    TouchFixture::Session touch;
+    const auto root=Tree(fixture,L"miller-touch-divider");
+    Tab tab(root,96,false);
+    auto& s=tab.state;
+    Present(tab);
+    OpenPath(tab,1);
+    AnimationClockFixture::Freeze clock;
+    AnimationClockFixture::instant.QuadPart+=Ms(10000);
+    FitMillerColumns(s);
+    TouchInputTest::Device input;
+    TouchInputTest::Install(s);
+    Check(s.miller.columns.size()==2,"PRECONDITION: d1 did not open as column 1");
+    const float userWidth=s.miller.columns[0].userWidth,width=s.miller.columns[0].width;
+    const float band=ScrollbarBreadth(s,false,true);
+    const LONG sideways=Scale96(60,ViewDpi(s))*(s.rtlLayout ? -1 : 1);
+    RECT client{}; GetClientRect(s.hwnd,&client);
+    const auto restore=[&] {
+        TouchInputTest::Reset(s,input);
+        s.miller.columns[0].userWidth=userWidth;
+        FitMillerColumns(s);
+        { ColumnBinding bound(s,0,true); SetScrollImmediate(s,0.f); }
+        Check(std::fabs(s.miller.columns[0].width-width)<=.5f,"PRECONDITION: column 0 did not return to its width");
+    };
+    const auto press=[&](POINT at,POINT to) {
+        Finger finger{input,s,input.primary};
+        finger.Down(at);
+        finger.Up(finger.Move(at,to));
+    };
+    const POINT thumb=ThumbPoint(s);
+    const float edge=MillerDividerX(s,0);
+    Check(std::fabs(float(thumb.x)-edge)<band,"PRECONDITION: the scroll bar is not in the divider's edge band");
+    Check(MillerDividerAt(s,float(thumb.x))<0,"PRECONDITION: the thumb point is on the divider itself");
+    {
+        Regression::Scope scope("sideways from the scroll bar");
+        restore();
+        press(thumb,POINT{thumb.x+sideways,thumb.y});
+        Check(std::fabs(s.miller.columns[0].width-(width+std::fabs(float(sideways))))<=1.f,
+            "a sideways touch drag from the scroll bar beside a divider did not resize the column");
+        Check(ColumnScroll(s,0)<=.5f,"a sideways touch drag from the scroll bar scrolled the column");
+        Check(s.miller.dividerColumn<0,"the touch divider drag did not end on release");
+    }
+    {
+        Regression::Scope scope("down the scroll bar");
+        restore();
+        press(thumb,POINT{thumb.x,thumb.y+Scale96(60,ViewDpi(s))});
+        Check(std::fabs(s.miller.columns[0].width-width)<=.5f,"a vertical touch drag on the scroll bar resized the column");
+        Check(ColumnScroll(s,0)>1.f,"a vertical touch drag on the scroll bar beside a divider did not scroll the column");
+    }
+    const LONG inward=s.rtlLayout ? -1 : 1;
+    {
+        Regression::Scope scope("sideways from just inside the next column");
+        restore();
+        const POINT at{LONG(lroundf(edge))+inward*LONG(band*.5f),client.bottom/2};
+        Check(MillerColumnAt(s,float(at.x))==1 && MillerDividerAt(s,float(at.x))<0,
+            "PRECONDITION: the point is not just inside the next column");
+        press(at,POINT{at.x+sideways,at.y});
+        Check(std::fabs(s.miller.columns[0].width-(width+std::fabs(float(sideways))))<=1.f,
+            "a sideways touch drag from just inside the next column did not resize the column before it");
+    }
+    {
+        Regression::Scope scope("sideways from well inside the next column");
+        restore();
+        const POINT at{LONG(lroundf(edge))+inward*LONG(band*3.f),client.bottom/2};
+        Check(MillerColumnAt(s,float(at.x))==1,"PRECONDITION: the point is not inside the next column");
+        press(at,POINT{at.x+sideways,at.y});
+        Check(std::fabs(s.miller.columns[0].width-width)<=.5f,"a sideways touch drag well inside a column resized its neighbour");
+    }
+    TouchInputTest::Reset(s,input);
+    std::cout<<"PASS: touch beside a Miller divider resizes on a sideways start and scrolls on a vertical one\n";
+}
+
+// A finger whose contact area covers a Miller divider grabs it at once (no
+// scroll bar under its middle), and two taps there fit the column.
+static void TestMillerTouchDividerContact(const std::wstring& fixture) {
+    using namespace MillerTouchDivider;
+    StyleFixture::Session style;
+    OptionScope option(true);
+    MillerOn miller;
+    TouchFixture::Session touch;
+    const auto root=Tree(fixture,L"miller-touch-contact");
+    Tab tab(root,96,false);
+    auto& s=tab.state;
+    Present(tab);
+    OpenPath(tab,1);
+    AnimationClockFixture::Freeze clock;
+    AnimationClockFixture::instant.QuadPart+=Ms(10000);
+    FitMillerColumns(s);
+    TouchInputTest::Device input;
+    TouchInputTest::Install(s);
+    Check(s.miller.columns.size()==2,"PRECONDITION: d1 did not open as column 1");
+    RECT client{}; GetClientRect(s.hwnd,&client);
+    const float edge=MillerDividerX(s,0);
+    const LONG inward=s.rtlLayout ? -1 : 1, reach=Scale96(12,ViewDpi(s));
+    // The finger's middle just inside column 1; its contact spans the divider.
+    const POINT at{LONG(lroundf(edge))+inward*reach,client.bottom/2};
+    const RECT area{std::min(at.x-2*reach,at.x+2*reach),at.y-reach,std::max(at.x-2*reach,at.x+2*reach),at.y+reach};
+    Check(MillerDividerAt(s,float(at.x))<0,"PRECONDITION: the finger's middle is on the divider itself");
+    const float width=s.miller.columns[0].width;
+    {
+        Finger finger{input,s,input.primary};
+        finger.Down(at,&area);
+        Check(s.miller.dividerColumn==0,"a touch whose contact covers a Miller divider did not grab it");
+        const LONG drag=Scale96(40,ViewDpi(s))*inward;
+        const POINT moved=finger.Move(at,POINT{at.x+drag,at.y});
+        finger.Up(moved);
+        Check(std::fabs(s.miller.columns[0].width-(width+float(std::labs(drag))))<=1.f,"the grabbed divider did not follow the finger");
+    }
+    TouchInputTest::Reset(s,input);
+    const float dragged=s.miller.columns[0].width;
+    const POINT tapAt{at.x+(LONG(lroundf(MillerDividerX(s,0)))-LONG(lroundf(edge))),at.y};
+    const RECT tapArea{area.left+(tapAt.x-at.x),area.top,area.right+(tapAt.x-at.x),area.bottom};
+    for(int tap=0;tap<2;++tap) {
+        Finger finger{input,s,input.primary};
+        finger.Down(tapAt,&tapArea);
+        finger.Up(tapAt);
+        TouchInputTest::Reset(s,input);
+    }
+    AnimationClockFixture::instant.QuadPart+=Ms(10000); // The fit has settled.
+    Check(std::fabs(s.miller.columns[0].width-dragged)>1.f,"a double tap on a Miller divider did not fit its column");
+    std::cout<<"PASS: a touch contact over a Miller divider grabs it, and a double tap fits the column\n";
+}

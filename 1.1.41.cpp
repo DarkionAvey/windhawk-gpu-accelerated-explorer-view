@@ -1489,6 +1489,17 @@ std::wstring NativeChildName(IShellFolder* folder, PCUITEMID_CHILD child) {
         data.cFileName[0]) return data.cFileName;
     return folder ? ChildParsingName(folder, child) : std::wstring();
 }
+// One child of `folder`: the same bytes, or the canonical order (it ignores
+// case, as ILIsEqual does) with both names read and spelled alike. In a
+// case-sensitive folder "report" is not "REPORT"; an unread name is no match.
+bool SameNativeChild(IShellFolder* folder, PCUITEMID_CHILD a, PCUITEMID_CHILD b) {
+    if (PidlBytesEqual(a, b)) return true;
+    if (!folder || !a || !b) return false;
+    const HRESULT order = folder->CompareIDs(SHCIDS_CANONICALONLY, a, b);
+    if (FAILED(order) || HRESULT_CODE(order) != 0) return false;
+    const auto one = NativeChildName(folder, a), two = NativeChildName(folder, b);
+    return !one.empty() && !two.empty() && !NamesDifferOnlyInCase(one.c_str(), two.c_str());
+}
 // Some namespace folders cannot compare their own items: the network's share
 // list (\\server) answers CompareIDs with E_NOTIMPL, even for an item and
 // itself. Explorer's view finds an item by ID through CompareIDs, so there it
@@ -1627,6 +1638,7 @@ HRESULT SelectNativeItemsExact(IFolderView2* view, IShellFolder* folder, UINT co
         if (FAILED(view->Item(i, &item)) || !item) continue;
         const auto name = NativeChildName(folder, item);
         CoTaskMemFree(item);
+        if (name.empty()) continue; // Unread: never taken for the empty caret.
         if (wrongSet.count(name)) apply(i, SVSI_DESELECT);
         else if (missingSet.count(name) || name == caret)
             apply(i, (flags & ~SVSI_DESELECTOTHERS) & (name == caret ? ~0u : ~DWORD(SVSI_FOCUSED | SVSI_SELECTIONMARK)));
@@ -1690,6 +1702,8 @@ constexpr UINT kMsgInlineSelectionRename = WM_APP + 91;
 // the registration's pending reports to the window at once, re-entering the
 // report handler: it is never done from inside another handler.
 constexpr UINT kMsgReleaseShellNotify = WM_APP + 92;
+// A selection's Shell IDs resolved on the tab's identity lane (InlineSelectionPidls).
+constexpr UINT kMsgInlineIdentities = WM_APP + 93;
 constexpr UINT kMsgThemeSettings = WM_APP + 85;
 // A multiple rename that could not be performed: shown from its own dispatch
 // after the rename transaction has unwound (lParam: the view token).
@@ -2409,6 +2423,19 @@ struct EntrySortKey {
 };
 const std::wstring& EntryLabel(const EntrySortKey& e) { return e.label.empty() ? e.name : e.label; }
 ULONGLONG EntrySizeValue(const EntrySortKey& e) { return e.folder ? e.contentSize : e.byteSize; }
+// One selected row as it was listed: its Shell ID is resolved for this listing.
+// A relist that replaces the item at the same path (new times, size or listed
+// ID, which a file system ID itself records) is another key.
+struct InlineIdentityKey {
+    std::wstring path;
+    FILETIME created{}, lastWrite{};
+    ULONGLONG size = 0;
+    const void* identity = nullptr; const void* child = nullptr;
+    bool operator==(const InlineIdentityKey& o) const {
+        return path == o.path && size == o.size && identity == o.identity && child == o.child &&
+            !CompareFileTime(&created, &o.created) && !CompareFileTime(&lastWrite, &o.lastWrite);
+    }
+};
 struct Entry : EntrySortKey {
     std::wstring date, type, size;
     std::vector<ColumnCell> cells;
@@ -3395,7 +3422,15 @@ struct ClipboardPathLess {
         }
 #endif
         while(same<length && a[same] && a[same]==b[same]) ++same;
-        return _wcsicmp(a.c_str()+same,b.c_str()+same) < 0;
+        if(const int folded=_wcsicmp(a.c_str()+same,b.c_str()+same)) return folded<0;
+        // The same path but for case: its folders may be spelled differently (a
+        // typed path), but items whose own names differ only in case are case
+        // siblings in a case-sensitive folder, two items.
+        const auto leaf=[](const std::wstring& p) {
+            const size_t slash=p.find_last_of(L'\\');
+            return p.c_str()+(slash==std::wstring::npos ? 0 : slash+1);
+        };
+        return wcscmp(leaf(a),leaf(b)) < 0;
     }
 };
 class ClipboardPaths {
@@ -4114,8 +4149,9 @@ struct ContrastPalette {
     std::array<float,3> opacity{};
     Theme::Mode mode=Theme::Mode::Light;
 };
+struct InlineIdentityJob;
 struct TabBackground : std::enable_shared_from_this<TabBackground> {
-    enum class Lane { Directory, Layout, Properties, Icons, NativeRows, Selection, Columns, Palette, IconProvider, Details, Capacity, Watch, Trace, Presentation };
+    enum class Lane { Directory, Layout, Properties, Icons, NativeRows, Selection, Columns, Palette, IconProvider, Details, Capacity, Watch, Trace, Presentation, Identities };
     struct Pool {
         PTP_POOL handle = nullptr;
         TP_CALLBACK_ENVIRON environment{};
@@ -4167,6 +4203,9 @@ struct TabBackground : std::enable_shared_from_this<TabBackground> {
     Worker watch{this, Lane::Watch};
     Worker traceWorker{this, Lane::Trace};
     Worker presentation{this, Lane::Presentation};
+    // A detached selection's Shell IDs (InlineSelectionPidls): their own lane, so
+    // a slow share never waits behind a listing or a native selection.
+    Worker identities{this, Lane::Identities};
     std::shared_ptr<PresentationLane> presenter;
     std::atomic<bool> presentationSnapshots{false};
     std::unique_ptr<PipelineTrace> pipeline;
@@ -4181,6 +4220,9 @@ struct TabBackground : std::enable_shared_from_this<TabBackground> {
     std::deque<std::shared_ptr<PreparedNativeSelection>> retiredSelections;
     bool selectionNotificationQueued = false;
     std::atomic<unsigned long long> selectionGeneration{0};
+    // Under selectionLock: the identity lane's next job and its published result.
+    std::shared_ptr<InlineIdentityJob> identityJob, identityResult;
+    std::atomic<unsigned long long> identityGeneration{0};
     std::atomic<bool> stopping{false};
     std::atomic<unsigned long long> directoryGeneration{0};
     std::atomic<unsigned long long> capacityGeneration{0};
@@ -4243,9 +4285,9 @@ struct TabBackground : std::enable_shared_from_this<TabBackground> {
     // One inventory for startup-independent stop, completion and destruction.
     // The regulator owns every lazily started provider, including blocked ones.
     auto Workers() const {
-        std::array<const Worker*, 11 + kIconProviderWorkers + 2 * kPropertyProviderWorkers> workers{
-            &directory, &layout, &properties, &icons, &nativeRows, &selection, &columns, &palette, &watch, &traceWorker,&presentation};
-        size_t next = 11;
+        std::array<const Worker*, 12 + kIconProviderWorkers + 2 * kPropertyProviderWorkers> workers{
+            &directory, &layout, &properties, &icons, &nativeRows, &selection, &columns, &palette, &watch, &traceWorker,&presentation,&identities};
+        size_t next = 12;
         for (const auto& worker : iconProviders) workers[next++] = &worker;
         for (const auto& worker : detailProviders) workers[next++] = &worker;
         for (const auto& worker : capacityProviders) workers[next++] = &worker;
@@ -4261,6 +4303,7 @@ struct TabBackground : std::enable_shared_from_this<TabBackground> {
         watchGeneration.store(0, std::memory_order_release);
         nativeRowsGeneration.store(0, std::memory_order_release);
         selectionGeneration.store(0, std::memory_order_release);
+        identityGeneration.store(0, std::memory_order_release);
         columnCatalogGeneration.store(0, std::memory_order_release);
         statusButtonGeneration.store(0, std::memory_order_release);
         itemTipGeneration.store(0, std::memory_order_release);
@@ -5494,6 +5537,17 @@ struct ViewState : FolderModel {
         // pointer's client x at the press and the column's width then.
         int dividerColumn = -1;
         float dividerGrabX = 0.f, dividerStartWidth = 0.f;
+        // A touch or pen divider drag: its pointer (0: the mouse). The last
+        // such tap (its divider and message time) pairs a double tap that fits.
+        UINT32 dividerPointer = 0; bool dividerTouch = false; // Any id, 0 included.
+        int dividerTapColumn = -1;
+        DWORD dividerTapTime = 0;
+        // A touch that landed in a divider's edge band (by the scroll bar or in
+        // the next column): its pointer, divider and client point. Its column
+        // has it until it first moves; moving sideways hands it to the divider.
+        UINT32 dividerBandPointer = 0; bool dividerBand = false;
+        int dividerBandColumn = -1;
+        POINT dividerBandAt{};
         // A plain press (no Ctrl or Shift) in this column: its release, unless it
         // became a marquee or a drag, is a click that may open a folder.
         int clickColumn = -1;
@@ -5589,9 +5643,36 @@ struct ViewState : FolderModel {
     // The selection's Shell IDs, valid for one selection and row set (InlineSelectionPidls).
     struct InlineSelectionCache {
         std::vector<OwnedPidl> items;
-        std::vector<std::wstring> paths; // The selected rows it was built for, in row order.
+        std::vector<InlineIdentityKey> keys; // The selected rows it was built for, in row order.
         unsigned long long directory = 0;
         bool failed = false; // An item had no identity (deleted, offline): asked again only after the rows change.
+        // The identity lane's job for the selection last asked about (0: none),
+        // and what it was asked for. Only that job's result is installed.
+        unsigned long long pending = 0, pendingDirectory = 0;
+        std::vector<InlineIdentityKey> pendingKeys;
+        // Actions that wait for these identities instead of resolving them on
+        // this thread: a menu (its point, the column it was asked in) and a
+        // batch rename (its text). Run when the identities arrive for the same
+        // selection; dropped when the selection changed.
+        bool menu = false, menuKeyboard = false;
+        LPARAM menuPoint = 0;
+        int menuColumn = -1;
+        std::vector<std::wstring> menuPaths;
+        std::optional<std::wstring> rename;
+        int renameColumn = -1;
+        std::vector<std::wstring> renamePaths;
+        // A command (Copy, Delete, Open, Properties...) asked for the selection:
+        // its verb (empty: the default command), modifier keys and point.
+        std::optional<std::string> command;
+        DWORD commandModifiers = 0;
+        std::optional<POINT> commandAt;
+        int commandColumn = -1;
+        std::vector<std::wstring> commandPaths;
+        // A drag pressed on the selection: started when they arrive if its
+        // button is still down (the item under it, by path).
+        std::wstring dragItem;
+        int dragColumn = -1;
+        std::vector<std::wstring> dragPaths;
     } inlineSelectionCache;
     std::wstring inlineTreeFolder;
     // Expanded folders of folders this tab left, with their last listings, so
@@ -7296,6 +7377,7 @@ bool TreeChildRow(const ViewState& state, int index) {
 bool InlineSelectionDetached(const ViewState& state);
 void QueueInlineSelectionNotice(ViewState& state);
 void RenameInlineSelection(ViewState& state, const std::wstring& text);
+void ResetInlineIdentities(ViewState& state);
 // Rows the native view mirrors: the open folder's own rows. Inline children
 // belong to other folders and stay GPU-selected only; Explorer's own readers of
 // a selection that includes them get the whole selection from the selection
@@ -18788,7 +18870,7 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     phase.emplace(state.background, L"tree.regraft.remap", state.total);
     state.typeSearchCandidates.Reset();
     state.entries.swap(roots);
-    state.inlineSelectionCache.failed = false; // Rows rebuilt: identities are asked again.
+    ResetInlineIdentities(state); // Rows rebuilt: identities are asked again (a relisted item can have a new one).
     RetireCachedEntries(state, roots);
     state.total = static_cast<int>(state.entries.size());
     state.rootTotal = static_cast<int>(rootMap.size());
@@ -19119,19 +19201,23 @@ float MillerColumnChrome(ViewState& state) {
     return EdgeMarginStartPx(state) + EdgeMarginEndPx(state) + std::max(0.f, NameTextOrigin(state, false) - ListStartX(state)) +
         MillerChevronReserve(state) + MillerBarSlot(state);
 }
+// The shared width every column has until the user sizes it.
+float MillerStandardColumnWidth(ViewState& state) {
+    return MillerColumnChrome(state) + ColumnTextWidth(state, std::wstring(kMillerColumnTextDigits, L'0'), false, false);
+}
 void FitMillerColumns(ViewState& state) {
     auto& m = state.miller;
     if (state.presentationOnly) return; // Lanes keep the owner's widths.
     if (m.columns.empty()) { m.stripWidth = 0.f; return; }
     RECT full{}; FullClientRect(state, &full);
     const float viewport = float(std::max(0L, full.right - full.left));
-    const float fixed = MillerColumnChrome(state) +
-        ColumnTextWidth(state, std::wstring(kMillerColumnTextDigits, L'0'), false, false);
+    const float fixed = MillerStandardColumnWidth(state);
     float x = 0.f;
     for (size_t d = 0; d < m.columns.size(); ++d) {
         auto& column = m.columns[d];
         // A user width replaces the shared one; the last column still fills the view.
-        const float own = column.userWidth > 0.f ? column.userWidth : fixed;
+        // A user width never falls under half the shared one (a zoom can raise it).
+        const float own = column.userWidth > 0.f ? std::max(column.userWidth, std::ceil(fixed * .5f)) : fixed;
         const float width = d + 1 < m.columns.size() || m.heldEnd > 0.f ? own : std::max(own, viewport - x);
         // A finished entrance rests on the column's place; one still running
         // keeps its motion aimed at where the column now rests.
@@ -19191,20 +19277,35 @@ float MillerDividerX(const ViewState& state, size_t d) {
 }
 // The column whose trailing divider is at client x, or -1. The last column
 // fills the view and has none.
-int MillerDividerAt(const ViewState& state, float x) {
+// A touch contact reaches it across the contact's own area [x, right] (the
+// digitizer's report); the divider nearest the contact's middle wins.
+int MillerDividerAt(const ViewState& state, float x, float right) {
     const auto& m = state.miller;
     // Every column with one after it, or the room a held column keeps.
-    const size_t dividers = m.columns.size() - (m.heldEnd > 0.f ? 0 : 1);
-    if (!MillerLayout(state) || state.listClient || m.columns.empty() || !dividers) return -1;
-    const float tolerance = float(Scale96(4, ViewDpi(state)));
-    for (size_t d = 0; d < dividers; ++d)
-        if (std::fabs(x - MillerDividerX(state, d)) <= tolerance) return int(d);
-    return -1;
+    const size_t dividers = m.columns.empty() ? 0 : m.columns.size() - (m.heldEnd > 0.f ? 0 : 1);
+    if (!MillerLayout(state) || state.listClient || !dividers) return -1;
+    const float tolerance = float(Scale96(4, ViewDpi(state))), middle = (x + right) * .5f;
+    int best = -1; float nearest = 0.f;
+    for (size_t d = 0; d < dividers; ++d) {
+        const float edge = MillerDividerX(state, d);
+        if (edge < x - tolerance || edge > right + tolerance) continue;
+        if (best < 0 || std::fabs(edge - middle) < nearest) { best = int(d); nearest = std::fabs(edge - middle); }
+    }
+    return best;
 }
-// The divider drag's limits (DragDivider's in Details).
-float ClampMillerColumnWidth(const ViewState& state, float width) {
+int MillerDividerAt(const ViewState& state, float x) { return MillerDividerAt(state, x, x); }
+bool MillerPressOnScrollbar(ViewState& state, HWND hwnd, size_t column, UINT msg, WPARAM wParam, LPARAM lParam);
+float ScrollbarBreadth(const ViewState& state, bool horizontal, bool touchTarget);
+float InlineDriveContentWidth(float label, int dpi);
+float SharedInlineDriveLabelWidth(ViewState& state);
+// The divider drag's limits. No platform convention sets a Miller column's
+// minimum (Details' 55 px is a header's), so a column narrows to half the
+// shared width: its icon and the start of its names stay visible, and the
+// shared columns can still be compressed.
+float ClampMillerColumnWidth(ViewState& state, float width) {
     const int dpi = ViewDpi(state);
-    return std::clamp(width, float(Scale96(55, dpi)), float(Scale96(4000, dpi)));
+    const float least = std::max(float(Scale96(55, dpi)), std::ceil(MillerStandardColumnWidth(state) * .5f));
+    return std::clamp(width, least, std::max(least, float(Scale96(4000, dpi))));
 }
 // Fits column d to its names, as a Details divider double-click fits its
 // column: the widest name on screen, measured, and a quick estimate for
@@ -19226,6 +19327,12 @@ void FitMillerColumnToContent(ViewState& state, size_t d) {
         }
         for (const auto& e : state.entries) longest = std::max(longest, float(EntryLabel(e).size()));
         if (referenceChars) text = std::max(text, referenceWidth / float(referenceChars) * longest);
+        // This PC's storage bars: room for the shared label band and the
+        // narrowest track they draw (the width below which they hide), so a
+        // fit keeps them. A narrower column still hides them.
+        if (state.thisPcGpu && std::any_of(state.entries.begin(), state.entries.end(), [](const Entry& e) {
+                return !e.treeDepth && (e.driveTotal || e.driveUsedPercent >= 0); }))
+            text = std::max(text, InlineDriveContentWidth(SharedInlineDriveLabelWidth(state), ViewDpi(state)));
     }
     if (text <= 0.f) return; // An empty or unlisted column keeps its width.
     // Every column's edges as shown now: the fitted column's edge and the
@@ -19262,7 +19369,27 @@ bool MillerDividerInput(ViewState& state, HWND hwnd, UINT msg, WPARAM wParam, LP
     const auto pointX = [&] { return float(GET_X_LPARAM(lParam)); };
     const auto stop = [&] {
         m.dividerColumn = -1;
+        m.dividerTouch = false;
         if (GetCapture() == hwnd) ReleaseCapture();
+    };
+    const auto resizeTo = [&](float x) {
+        const float delta = (x - m.dividerGrabX) * (state.rtlLayout ? -1.f : 1.f);
+        auto& column = m.columns[size_t(m.dividerColumn)];
+        const float width = ClampMillerColumnWidth(state, std::round(m.dividerStartWidth + delta));
+        if (width != column.userWidth) {
+            column.userWidth = width;
+            FitMillerColumns(state);
+            Redraw(state);
+        }
+    };
+    // Touch and pen: the press never reaches a column (its list would pan or
+    // select), so the divider takes the pointer itself, as Details' header
+    // dividers take a touch. Its messages carry screen points.
+    const UINT32 pointer = (msg >= WM_POINTERUPDATE && msg <= WM_POINTERCAPTURECHANGED) ? GET_POINTERID_WPARAM(wParam) : 0;
+    const auto clientX = [&] {
+        POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(hwnd, &at);
+        return float(at.x);
     };
     if (m.dividerColumn >= 0 && size_t(m.dividerColumn) + 1 >= m.columns.size()) stop(); // Its column closed.
     switch (msg) {
@@ -19290,25 +19417,112 @@ bool MillerDividerInput(ViewState& state, HWND hwnd, UINT msg, WPARAM wParam, LP
     }
     case WM_MOUSEMOVE: {
         if (m.dividerColumn < 0) return false;
+        if (m.dividerTouch) return false; // A touch drag ignores the mouse.
         if (!(wParam & MK_LBUTTON)) { stop(); result = 0; return true; }
-        const float delta = (pointX() - m.dividerGrabX) * (state.rtlLayout ? -1.f : 1.f);
-        auto& column = m.columns[size_t(m.dividerColumn)];
-        const float width = ClampMillerColumnWidth(state, std::round(m.dividerStartWidth + delta));
-        if (width != column.userWidth) {
-            column.userWidth = width;
-            FitMillerColumns(state);
-            Redraw(state);
-        }
+        resizeTo(pointX());
         result = 0;
         return true;
     }
+    case WM_POINTERDOWN: {
+        POINTER_INPUT_TYPE type = PT_MOUSE;
+        if (m.dividerColumn >= 0 || !GetPointerType(pointer, &type) || (type != PT_TOUCH && type != PT_PEN)) return false;
+        m.dividerBand = false;
+        const float x = clientX();
+        float left = x, right = x;
+        POINTER_TOUCH_INFO touch{};
+        const bool area = type == PT_TOUCH && GetPointerTouchInfo(pointer, &touch) &&
+            (touch.touchMask & TOUCH_MASK_CONTACTAREA);
+        if (area) {
+            POINT a{touch.rcContact.left, touch.rcContact.top}, b{touch.rcContact.right, touch.rcContact.bottom};
+            ScreenToClient(hwnd, &a); ScreenToClient(hwnd, &b);
+            left = float(std::min({a.x, b.x, LONG(x)})); right = float(std::max({a.x, b.x, LONG(x)}));
+        }
+        const int under = MillerColumnAt(state, x);
+        const bool onBar = under >= 0 && MillerPressOnScrollbar(state, hwnd, size_t(under), msg, wParam, lParam);
+        const int d = onBar ? -1 : MillerDividerAt(state, left, right);
+        // Touch only (a pen is precise): a contact within a scroll bar's touch
+        // breadth of a divider, on that bar or in the next column, starts as
+        // theirs and becomes the divider's if it first moves sideways.
+        const float band = type == PT_TOUCH ? ScrollbarBreadth(state, false, true) : 0.f;
+        const int banded = d < 0 && band > 0.f ? MillerDividerAt(state, left - band, right + band) : -1;
+        if (g_perf.load(std::memory_order_relaxed) && type == PT_TOUCH)
+            Wh_Log(L"[GPU miller] touch divider press x=%.0f contact=%d [%.0f,%.0f] scrollbar=%d divider=%d band=%d",
+                x, int(area), left, right, int(onBar), d, banded);
+        if (banded >= 0) {
+            POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &at);
+            m.dividerBandPointer = pointer; m.dividerBand = true;
+            m.dividerBandColumn = banded;
+            m.dividerBandAt = at;
+        }
+        if (d < 0) return false;
+        HideItemTip(state, true);
+        const DWORD now = DWORD(GetMessageTime());
+        if (d == m.dividerTapColumn && DWORD(now - m.dividerTapTime) <= GetDoubleClickTime()) {
+            m.dividerTapColumn = -1;
+            FitMillerColumnToContent(state, size_t(d));
+        }
+        m.dividerColumn = d;
+        m.dividerPointer = pointer; m.dividerTouch = true;
+        m.dividerGrabX = x;
+        m.dividerStartWidth = m.columns[size_t(d)].width;
+        result = 0;
+        return true;
+    }
+    case WM_POINTERUPDATE:
+        if (m.dividerBand && pointer == m.dividerBandPointer && m.dividerColumn < 0) {
+            if (!IS_POINTER_INCONTACT_WPARAM(wParam)) { m.dividerBand = false; return false; }
+            POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &at);
+            const LONG dx = std::labs(at.x - m.dividerBandAt.x), dy = std::labs(at.y - m.dividerBandAt.y);
+            if (dx <= GetSystemMetrics(SM_CXDRAG) && dy <= GetSystemMetrics(SM_CYDRAG)) return false;
+            m.dividerBand = false;
+            const int d = m.dividerBandColumn;
+            if (dx <= dy || d < 0 || size_t(d) + 1 > m.columns.size()) return false; // Vertical: theirs.
+            // Sideways: cancel the column's contact (a scroll bar press, a
+            // pending marquee or pan) and resize from the press point.
+            if (m.pressColumn >= 0 && size_t(m.pressColumn) < m.columns.size()) {
+                ColumnBinding bound(state, size_t(m.pressColumn));
+                if (bound.Active()) StopTouch(state);
+            }
+            if (GetCapture() == hwnd) ReleaseCapture();
+            m.pressColumn = -1;
+            m.clickColumn = -1;
+            HideItemTip(state, true);
+            m.dividerTapColumn = -1;
+            m.dividerColumn = d;
+            m.dividerPointer = pointer; m.dividerTouch = true;
+            m.dividerGrabX = float(m.dividerBandAt.x);
+            m.dividerStartWidth = m.columns[size_t(d)].width;
+            if (g_perf.load(std::memory_order_relaxed))
+                Wh_Log(L"[GPU miller] touch moved sideways from the edge band: divider %d takes it", d);
+            resizeTo(float(at.x));
+            Redraw(state);
+            result = 0;
+            return true;
+        }
+        if (m.dividerColumn < 0 || !m.dividerTouch || pointer != m.dividerPointer) return false;
+        if (IS_POINTER_INCONTACT_WPARAM(wParam)) resizeTo(clientX());
+        result = 0;
+        return true;
+    case WM_POINTERUP: case WM_POINTERCAPTURECHANGED:
+        if (m.dividerBand && pointer == m.dividerBandPointer) m.dividerBand = false;
+        if (m.dividerColumn < 0 || !m.dividerTouch || pointer != m.dividerPointer) return false;
+        // A tap (released within the drag distance) can pair with the next.
+        if (msg == WM_POINTERUP && std::fabs(clientX() - m.dividerGrabX) <= float(GetSystemMetrics(SM_CXDRAG))) {
+            m.dividerTapColumn = m.dividerColumn;
+            m.dividerTapTime = DWORD(GetMessageTime());
+        } else m.dividerTapColumn = -1;
+        stop();
+        result = 0;
+        return true;
     case WM_LBUTTONUP:
         if (m.dividerColumn < 0) return false;
         stop();
         result = 0;
         return true;
     case WM_CAPTURECHANGED:
-        if (m.dividerColumn < 0) return false;
+        if (m.dividerColumn < 0 || m.dividerTouch) return false; // Touch takes no mouse capture.
         m.dividerColumn = -1;
         result = 0;
         return true;
@@ -25665,16 +25879,19 @@ void StrokeLine(ViewState& state,D2D1_POINT_2F a,D2D1_POINT_2F b,ID2D1SolidColor
 }
 // A Miller column's divider: a vertical rule inside the column against its
 // trailing edge `edgeX` (the left edge in RTL), from `top` to `bottom`. Built
-// in: one pixel of the list's text color, faint. Themed (DrawMillerColumnDivider):
-// border width, color, opacity and style; a rule turned off draws nothing.
-constexpr float kMillerDividerOpacity = .12f;
+// in: the color of Explorer's own navigation pane edge, one logical pixel wide
+// (no API exposes it: docs/1.1.41-miller-divider-color.md). High contrast: the
+// list's text color. Themed (DrawMillerColumnDivider): border width, color,
+// opacity and style; a rule turned off draws nothing.
+constexpr unsigned kNavigationEdgeLight = 0xF7F7F7, kNavigationEdgeDark = 0x2B2B2B;
 void DrawMillerColumnDivider(ViewState& state, float edgeX, float top, float bottom) {
     if (!state.brush || bottom <= top) return;
     const auto* theme = state.themeHighContrast ? nullptr : state.themeSnapshot.get();
     const size_t mode = static_cast<size_t>(PaintedHighlightMode(state));
     const unsigned text = ThemeRgb(state.nativeTextColor != CLR_INVALID ? state.nativeTextColor : GetSysColor(COLOR_WINDOWTEXT));
-    D2D1_COLOR_F color = Packed(text, kMillerDividerOpacity);
-    float width = 1.f;
+    D2D1_COLOR_F color = state.themeHighContrast ? Packed(text, 1.f) :
+        Packed(mode == size_t(Theme::Mode::Dark) ? kNavigationEdgeDark : kNavigationEdgeLight, 1.f);
+    float width = std::max(1.f, roundf(ViewDpi(state) / 96.f));
     ID2D1StrokeStyle* pattern = nullptr;
     if (theme && theme->millerDividersThemed[mode]) {
         const auto& style = theme->millerDividers[mode];
@@ -32122,12 +32339,14 @@ void Paint(ViewState& state) {
             if (const float collapse = MillerPathCollapse(state); collapse > 0.f) {
                 const float cell = std::max(selection.bottom - selection.top,
                     MillerChevronGlyph(state) + 2.f * MillerChevronInset(state));
-                // The square ends where the chevron's cell ends (the row's
-                // item cell, inside the side margins). A selection drawn edge
-                // to edge (no corner rounding) reaches past the margin; its
-                // square still sits on the chevron.
-                const float end = std::min(selection.right, LayoutItem(state, v).cell.right);
-                const float left = std::max(selection.left, end - cell);
+                // The square starts a chevron cell before the item cell's end
+                // (inside the side margins). It ends there too, except when the
+                // selection is drawn edge to edge past the margin (no corner
+                // rounding): it then runs to that edge as a tab of the row,
+                // wider than tall, so it does not float short of the edge.
+                const float cellEnd = std::min(selection.right, LayoutItem(state, v).cell.right);
+                const float end = selection.right;
+                const float left = std::max(selection.left, cellEnd - cell);
                 selection.left += (left - selection.left) * collapse;
                 selection.right += (end - selection.right) * collapse;
             }
@@ -33554,6 +33773,9 @@ bool GpuSelectionMatches(const ViewState& state, const PreparedNativeSelection& 
         selected != selection.entries.size()) return false;
     for (const Entry& entry : selection.entries) {
         const int row = GpuRowForNativePath(state, entry.path);
+        // Spelled exactly so: a command never takes a prepared "report" for
+        // the selected "REPORT" (a case-only rename prepares again).
+        if (row >= 0 && state.entries[size_t(row)].path != entry.path) return false;
         if (row < 0 || static_cast<size_t>(row) >= state.selectedFlags.size() ||
             !state.selectedFlags[static_cast<size_t>(row)]) return false;
     }
@@ -33664,10 +33886,10 @@ int GpuRowForNativePath(const ViewState& state, const std::wstring& path) {
         if (indexed >= 0 && (folded < 0 || state.entries[size_t(indexed)].path == path)) return indexed;
         return folded;
     }
-    if (folded >= 0) return folded;
     // This PC projects its cached identities directly; mapped/virtual devices
     // are not limited to 64. Filesystem/Recycle Bin snapshots publish an index.
-    if (!state.thisPcGpu && state.entries.size() > kMaxDirectNativeSelectionItems) return -1;
+    // A folded update hit still yields to an exact row found below.
+    if (!state.thisPcGpu && state.entries.size() > kMaxDirectNativeSelectionItems) return folded;
     for (size_t i = 0; i < state.entries.size(); ++i) {
         if (state.entries[i].path == path) return static_cast<int>(i);
         if (folded < 0 && _wcsicmp(state.entries[i].path.c_str(), path.c_str()) == 0) folded = static_cast<int>(i);
@@ -34256,16 +34478,9 @@ bool VerifyNativeSelection(ViewState& state, const PidlSelection& expected) {
             for (; match != identities.end() && match->first == hash; ++match) {
                 const auto expectedItem = expected.children[match->second];
                 // The same bytes first: a folder that cannot compare its items
-                // (the network's share list) fails ILIsEqual and CompareIDs.
-                const bool same = PidlBytesEqual(item.get(), expectedItem);
-                const HRESULT canonical = !matched[match->second] && state.folder &&
-                    !same && !ILIsEqual(item.get(), expectedItem) ?
-                    state.folder->CompareIDs(SHCIDS_CANONICALONLY, item.get(), expectedItem) : E_FAIL;
-                if (!matched[match->second] && (same || ILIsEqual(item.get(), expectedItem) ||
-                    (SUCCEEDED(canonical) && HRESULT_CODE(canonical) == 0 &&
-                     // CompareIDs ignores case: "REPORT" is not "report".
-                     !NamesDifferOnlyInCase(NativeChildName(state.folder.Get(), item.get()).c_str(),
-                         NativeChildName(state.folder.Get(), expectedItem).c_str())))) {
+                // (the network's share list) fails CompareIDs. No ILIsEqual:
+                // it folds case, so "REPORT" would verify "report".
+                if (!matched[match->second] && SameNativeChild(state.folder.Get(), item.get(), expectedItem)) {
                     matched[match->second] = 1;
                     found = true;
                     break;
@@ -34927,9 +35142,8 @@ void TrySyncLastFolderSelection(ViewState& state) {
         if (SUCCEEDED(view->GetFocusedItem(&focused)) && current() && focused >= 0 &&
             SUCCEEDED(view->Item(focused, &actual)) && actual && current())
         {
-            const HRESULT same=ILIsEqual(actual,child.get()) ? S_OK :
-                folder->CompareIDs(SHCIDS_CANONICALONLY,actual,child.get());
-            synced=current() && SUCCEEDED(same) && HRESULT_CODE(same)==0;
+            const bool same=SameNativeChild(folder.Get(),actual,child.get());
+            synced=current() && same;
         }
         if (actual) CoTaskMemFree(actual);
     }
@@ -37975,6 +38189,7 @@ std::wstring CommandColumnFolder(ViewState& state) {
     const ListPane* pane = MillerPane(state, MillerFocusColumn(state));
     return pane ? pane->folder : std::wstring{};
 }
+bool InlineIdentitiesSettled(ViewState& state);
 void QueueInlineSelectionNotice(ViewState& state) {
     if (state.inlineSelectionNoticeQueued || state.presentationOnly || !IsWindow(state.hwnd)) return;
     if (!InlineSelectionDetached(state) && !state.inlineSelectionWasDetached &&
@@ -37988,6 +38203,9 @@ void DeliverInlineSelectionNotice(ViewState& state) {
     {
         ShownSelection shown(state); // Miller: what the bridge answers.
         detached = shown.Bridged();
+        // Its Shell IDs start resolving now, on the identity lane, so a menu,
+        // drag, rename or view switch that follows finds them ready.
+        if (detached) InlineIdentitiesSettled(state);
     }
     std::wstring column = CommandColumnFolder(state);
     const bool columnChanged = column != state.commandColumnFolder;
@@ -38120,53 +38338,58 @@ bool ShownSelectionAgrees(ViewState& state, const char* verb) {
     MessageBeep(MB_OK); // The system's default beep, as Explorer plays for a refused key.
     return false;
 }
-// The selection's absolute Shell IDs, built once per selection (and row set)
-// and reused by every request: Explorer's listeners, the command bar, menus and
-// data objects ask many times per change. The open folder's rows come from its
-// bound folder; children are parsed through their own folder, bound once per
-// folder, instead of each path from the desktop.
-bool InlineSelectionPidls(ViewState& state, std::vector<OwnedPidl>& items) {
-    // Keyed on the selected items themselves (in row order), so a row renamed
-    // or replaced in place is never handed out with its old identity.
-    auto& cache = state.inlineSelectionCache;
-    std::vector<std::wstring> paths;
-    for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size(); ++i)
-        if (state.selectedFlags[i]) paths.push_back(state.entries[i].path);
-    if (cache.failed && cache.directory == state.directoryToken && cache.paths == paths) return false;
-    if (!cache.items.empty() && cache.directory == state.directoryToken && cache.paths == paths) {
-        for (const auto& item : cache.items) items.emplace_back(ILCloneFull(item.get()));
-        return true;
-    }
+// A detached selection's Shell IDs, resolved on the tab's identity lane from
+// an immutable copy of the selected rows. Root rows go through their open
+// folder (bound on the lane), children through their own folder, bound once
+// per folder; listed identities are reused. Only a complete result is
+// published: one item without an identity fails the whole selection.
+struct InlineIdentityJob {
+    unsigned long long generation = 0, directoryToken = 0;
+    OwnedPidl folder; // The open folder: the root rows' parent.
+    struct Row {
+        std::wstring path, name;
+        int treeDepth = 0;
+        bool target = false; // A target path (IsTargetPath): parsed, not its listed ID.
+        SharedPidl identity, child;
+    };
+    std::vector<Row> rows;
+    std::vector<InlineIdentityKey> keys; // The selection it was built for, in row order.
+    std::vector<OwnedPidl> items;
+    bool failed = false;
+    std::wstring missing; // The first item without an identity.
+    double milliseconds = 0.;
+};
+template <class Current>
+void ResolveInlineIdentities(InlineIdentityJob& job, Current current) {
     LARGE_INTEGER started{}; QueryPerformanceCounter(&started);
-    std::vector<OwnedPidl> built;
-    OwnedPidl folder;
+    ComPtr<IShellFolder> root;
+    bool rootBound = false;
     std::unordered_map<std::wstring, std::pair<OwnedPidl, ComPtr<IShellFolder>>> parents;
-    for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size(); ++i) {
-        if (!state.selectedFlags[i]) continue;
-        const Entry& e = state.entries[i];
+    for (const auto& r : job.rows) {
+        if (!current()) return;
         PIDLIST_ABSOLUTE raw = nullptr;
-        if (!e.treeDepth) {
-            // The open folder's own row: its bound folder and cached child ID.
-            if (!folder) {
-                PIDLIST_ABSOLUTE parent = state.directoryFolderIdentity ?
-                    ILCloneFull(state.directoryFolderIdentity.get()) : nullptr;
-                if (!parent && state.folder) SHGetIDListFromObject(state.folder.Get(), &parent);
-                folder.reset(parent);
+        if (!r.treeDepth) {
+            // The open folder's own row: its listed child ID, else its name
+            // parsed in the open folder.
+            if (!r.identity && !rootBound && job.folder) {
+                rootBound = true;
+                SHBindToObject(nullptr, job.folder.get(), nullptr, IID_PPV_ARGS(&root));
             }
+            Entry e; e.name = r.name; e.shellIdentity = r.identity; e.shellChild = r.child;
             PITEMID_CHILD child = nullptr;
-            if (folder && SUCCEEDED(EntryChildPidl(state, e, &child)) && child) {
-                raw = ILCombine(folder.get(), child);
+            if (job.folder && SUCCEEDED(EntryChildPidl(root.Get(), nullptr, e, &child)) && child) {
+                raw = ILCombine(job.folder.get(), child);
                 CoTaskMemFree(child);
             }
-            if (!raw && !e.path.starts_with(L"windhawk:") &&
-                FAILED(SHParseDisplayNameExact(e.path.c_str(), nullptr, &raw, 0, nullptr))) raw = nullptr;
-        } else if (e.shellIdentity && !IsTargetPath(e.path)) {
+            if (!raw && !r.path.starts_with(L"windhawk:") &&
+                FAILED(SHParseDisplayNameExact(r.path.c_str(), nullptr, &raw, 0, nullptr))) raw = nullptr;
+        } else if (r.identity && !r.target) {
             // An archive or namespace item: the identity it was listed with.
-            raw = ILCloneFull(e.shellIdentity.get());
+            raw = ILCloneFull(r.identity.get());
         } else {
-            const size_t slash = e.path.find_last_of(L'\\');
+            const size_t slash = r.path.find_last_of(L'\\');
             if (slash != std::wstring::npos) {
-                const std::wstring parentPath = e.path.substr(0, slash == 2 ? slash + 1 : slash);
+                const std::wstring parentPath = r.path.substr(0, slash == 2 ? slash + 1 : slash);
                 auto found = parents.find(parentPath);
                 if (found == parents.end()) {
                     PIDLIST_ABSOLUTE parent = nullptr;
@@ -38177,40 +38400,231 @@ bool InlineSelectionPidls(ViewState& state, std::vector<OwnedPidl>& items) {
                 }
                 auto& [parentId, shell] = found->second;
                 if (parentId && shell) {
-                    std::wstring name = e.name;
+                    std::wstring name = r.name;
                     PIDLIST_RELATIVE child = nullptr;
-                    if (SUCCEEDED(ParseDisplayNameExact(shell.Get(),nullptr, nullptr, name.data(), nullptr, &child, nullptr)) && child) {
+                    if (SUCCEEDED(ParseDisplayNameExact(shell.Get(), nullptr, nullptr, name.data(), nullptr, &child, nullptr)) && child) {
                         raw = ILCombine(parentId.get(), child);
                         CoTaskMemFree(child);
                     }
                 }
             }
-            if (!raw && FAILED(SHParseDisplayNameExact(e.path.c_str(), nullptr, &raw, 0, nullptr))) raw = nullptr;
+            if (!raw && FAILED(SHParseDisplayNameExact(r.path.c_str(), nullptr, &raw, 0, nullptr))) raw = nullptr;
         }
         if (!raw) {
-            // Explorer polls the selection while a deleted item's row still waits
-            // for its folder's re-list: remember the miss instead of parsing again.
-            if (g_perf.load(std::memory_order_relaxed))
-                Wh_Log(L"[GPU tree] selected item has no Shell identity: %s", e.path.c_str());
-            cache.items.clear();
-            cache.paths = std::move(paths);
-            cache.directory = state.directoryToken;
-            cache.failed = true;
-            return false;
+            job.items.clear();
+            job.failed = true;
+            job.missing = r.path;
+            break;
         }
-        built.emplace_back(raw);
+        job.items.emplace_back(raw);
     }
-    if (built.empty()) return false;
+    LARGE_INTEGER ended{}, frequency{}; QueryPerformanceCounter(&ended); QueryPerformanceFrequency(&frequency);
+    job.milliseconds = (ended.QuadPart - started.QuadPart) * 1000.0 / frequency.QuadPart;
+}
+DWORD WINAPI InlineIdentityWorkerProc(LPVOID context) {
+    auto& lane = *static_cast<TabBackground::Worker*>(context);
+    auto& work = *lane.owner;
+    WorkerComApartment apartment;
+    for (;;) {
+        if (apartment.Wait(lane.wake) != WAIT_OBJECT_0 ||
+            work.stopping.load(std::memory_order_acquire)) return 0;
+        std::shared_ptr<InlineIdentityJob> job;
+        {
+            ExclusiveSrwLock lock(work.selectionLock);
+            job = std::move(work.identityJob);
+            if (!job) {
+                ResetEvent(lane.wake);
+                if (work.stopping.load(std::memory_order_acquire)) SetEvent(lane.wake);
+                continue;
+            }
+        }
+        const auto current = [&] {
+            return !work.stopping.load(std::memory_order_acquire) &&
+                work.identityGeneration.load(std::memory_order_acquire) == job->generation;
+        };
+        if (!current()) continue;
+        ResolveInlineIdentities(*job, current);
+        if (!current()) continue; // A superseded job's IDs are freed here, not on the UI thread.
+        ExclusiveSrwLock lock(work.selectionLock);
+        if (!current()) continue;
+        work.identityResult = std::move(job);
+        PostMessageW(work.hwnd, kMsgInlineIdentities, 0, 0);
+    }
+}
+// Asks the identity lane for the current selection's IDs, once per selection.
+// The selected rows' keys, in row order (InlineIdentityKey).
+std::vector<InlineIdentityKey> SelectedIdentityKeys(const ViewState& state) {
+    std::vector<InlineIdentityKey> keys;
+    for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size() && int(i) < state.total; ++i)
+        if (state.selectedFlags[i]) {
+            const Entry& e = state.entries[i];
+            keys.push_back({e.path, e.created, e.lastWrite, e.byteSize, e.shellIdentity.get(), e.shellChild.get()});
+        }
+    return keys;
+}
+void QueueInlineIdentities(ViewState& state, std::vector<InlineIdentityKey> keys) {
+    auto& cache = state.inlineSelectionCache;
+    if (keys.empty() || state.presentationOnly) return;
+    if (cache.pending && cache.pendingDirectory == state.directoryToken && cache.pendingKeys == keys) return;
+    auto job = std::make_shared<InlineIdentityJob>();
+    PIDLIST_ABSOLUTE folder = state.directoryFolderIdentity ? ILCloneFull(state.directoryFolderIdentity.get()) : nullptr;
+    if (!folder && state.folder) SHGetIDListFromObject(state.folder.Get(), &folder);
+    job->folder.reset(folder);
+    for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size(); ++i) {
+        if (!state.selectedFlags[i]) continue;
+        const Entry& e = state.entries[i];
+        job->rows.push_back({e.path, e.name, e.treeDepth, IsTargetPath(e.path), e.shellIdentity, e.shellChild});
+    }
+    job->keys = keys;
+    job->directoryToken = state.directoryToken;
+    job->generation = g_nextToken.fetch_add(1, std::memory_order_relaxed);
+    auto& work = *state.background;
+    if (!work.hwnd) work.hwnd = state.hwnd; // The result's notification address.
+    if (!StartTabWorker(state.background, work.identities, InlineIdentityWorkerProc, THREAD_PRIORITY_NORMAL)) return;
+    cache.pending = job->generation;
+    cache.pendingDirectory = state.directoryToken;
+    cache.pendingKeys = std::move(keys);
+    std::shared_ptr<InlineIdentityJob> superseded;
+    {
+        ExclusiveSrwLock lock(work.selectionLock);
+        superseded = std::move(work.identityJob); // Never started: its rows are only copies.
+        work.identityGeneration.store(job->generation, std::memory_order_release);
+        work.identityJob = std::move(job);
+    }
+    SetEvent(work.identities.wake);
+}
+// Forgets the selection's IDs: its rows were rebuilt (a child folder listed
+// again can give an item a new identity at the same path).
+void ResetInlineIdentities(ViewState& state) {
+    auto& cache = state.inlineSelectionCache;
+    cache.items.clear(); cache.keys.clear(); cache.failed = false;
+    cache.pending = 0; cache.pendingKeys.clear();
+    if (state.background) state.background->identityGeneration.store(0, std::memory_order_release);
+}
+void ContextMenu(ViewState& state, int index, POINT screen, bool keyboard);
+void StartNativeShellDrag(ViewState& state, int row);
+int GpuRowForNativePath(const ViewState& state, const std::wstring& path);
+bool InvokeInlineSelectionCommand(ViewState& state, const char* verb, DWORD modifiers, POINT* at);
+void RenameInlineSelection(ViewState& state, const std::wstring& text);
+// The identity lane's result: installed only for the job last asked for. Then
+// Explorer's listeners ask again (they were refused), and a menu or rename
+// that waited for these items runs if its selection is still the one shown.
+// Installs the identity lane's published result, if it is the job last asked
+// for. Any reader takes it (the notification only runs what waits for it).
+bool InstallInlineIdentities(ViewState& state) {
+    auto& cache = state.inlineSelectionCache;
+    if (!cache.pending || !state.background) return false;
+    std::shared_ptr<InlineIdentityJob> job;
+    {
+        ExclusiveSrwLock lock(state.background->selectionLock);
+        if (state.background->identityResult && state.background->identityResult->generation == cache.pending)
+            job = std::move(state.background->identityResult);
+    }
+    if (!job) return false;
+    cache.pending = 0; cache.pendingKeys.clear();
     if (g_perf.load(std::memory_order_relaxed)) {
-        LARGE_INTEGER ended{}, frequency{}; QueryPerformanceCounter(&ended); QueryPerformanceFrequency(&frequency);
-        Wh_Log(L"[GPU tree] selection identities built: %zu items in %.2f ms", built.size(),
-            (ended.QuadPart - started.QuadPart) * 1000.0 / frequency.QuadPart);
+        if (job->failed) Wh_Log(L"[GPU tree] selected item has no Shell identity: %s", job->missing.c_str());
+        else Wh_Log(L"[GPU tree] selection identities built: %zu items in %.2f ms (identity lane)", job->items.size(), job->milliseconds);
     }
-    for (const auto& item : built) items.emplace_back(ILCloneFull(item.get()));
-    cache.items = std::move(built);
-    cache.paths = std::move(paths);
-    cache.directory = state.directoryToken;
-    cache.failed = false;
+    cache.items = std::move(job->items);
+    cache.keys = std::move(job->keys);
+    cache.directory = job->directoryToken;
+    cache.failed = job->failed;
+    QueueInlineSelectionNotice(state); // Explorer's listeners were refused: they ask again.
+    return true;
+}
+void ReceiveInlineIdentities(ViewState& state) {
+    InstallInlineIdentities(state);
+    auto& cache = state.inlineSelectionCache;
+    if (cache.pending) return; // A newer lookup is on its way.
+    const HWND owner = state.hwnd;
+    const auto lifetime = state.lifetimeToken;
+    const auto alive = [&] { auto* live = State(owner); return live == &state && live->lifetimeToken == lifetime; };
+    // Runs `action` in the column it was asked in, if that column still shows
+    // the same selection and the tab is the one in front.
+    const auto replay = [&](int column, const std::vector<std::wstring>& paths, auto action) {
+        std::optional<ColumnBinding> bound;
+        if (column >= 0) {
+            if (!MillerLayout(state) || size_t(column) >= state.miller.columns.size()) return;
+            // Already bound to that column (a caller inside it): nothing to swap.
+            if (ListColumn(state) != size_t(column)) {
+                bound.emplace(state, size_t(column), true);
+                if (!bound->Active()) return;
+            }
+        }
+        if (SelectedRowPaths(state) != paths || !TabOwnsActiveView(state) || !IsWindowVisible(state.hwnd)) return;
+        action();
+    };
+    if (cache.menu) {
+        cache.menu = false;
+        const auto paths = std::move(cache.menuPaths);
+        const POINT point{GET_X_LPARAM(cache.menuPoint), GET_Y_LPARAM(cache.menuPoint)};
+        const bool keyboard = cache.menuKeyboard;
+        replay(cache.menuColumn, paths, [&] {
+            int row = state.selected >= 0 && size_t(state.selected) < state.selectedFlags.size() &&
+                state.selectedFlags[size_t(state.selected)] ? state.selected : -1;
+            for (size_t i = 0; row < 0 && i < state.selectedFlags.size(); ++i) if (state.selectedFlags[i]) row = int(i);
+            if (row >= 0) ContextMenu(state, row, point, keyboard);
+        });
+        if (!alive()) return;
+    }
+    if (!cache.dragItem.empty()) {
+        const auto item = std::move(cache.dragItem);
+        cache.dragItem.clear();
+        const auto paths = std::move(cache.dragPaths);
+        const bool held = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
+        if (held) replay(cache.dragColumn, paths, [&] {
+            const int row = GpuRowForNativePath(state, item);
+            if (row >= 0 && size_t(row) < state.entries.size() && state.entries[size_t(row)].path == item)
+                StartNativeShellDrag(state, row);
+        });
+        if (!alive()) return;
+    }
+    if (cache.command) {
+        const std::string verb = std::move(*cache.command);
+        cache.command.reset();
+        const auto paths = std::move(cache.commandPaths);
+        std::optional<POINT> at = cache.commandAt;
+        const DWORD modifiers = cache.commandModifiers;
+        replay(cache.commandColumn, paths, [&] {
+            InvokeInlineSelectionCommand(state, verb.empty() ? nullptr : verb.c_str(), modifiers, at ? &*at : nullptr);
+        });
+        if (!alive()) return;
+    }
+    if (cache.rename) {
+        const auto text = std::move(*cache.rename);
+        cache.rename.reset();
+        const auto paths = std::move(cache.renamePaths);
+        replay(cache.renameColumn, paths, [&] { RenameInlineSelection(state, text); });
+    }
+}
+// Whether the selection's IDs are ready (resolved, or known to fail); when
+// they are not, asks the identity lane for them.
+bool InlineIdentitiesSettled(ViewState& state) {
+    auto& cache = state.inlineSelectionCache;
+    InstallInlineIdentities(state);
+    auto keys = SelectedIdentityKeys(state);
+    if (cache.directory == state.directoryToken && cache.keys == keys && (cache.failed || !cache.items.empty())) return true;
+    QueueInlineIdentities(state, std::move(keys));
+    return false;
+}
+// The Miller column a request was made in (-1: no Miller columns).
+int RequestColumn(const ViewState& state) {
+    if (!MillerLayout(state)) return -1;
+    return state.listClient ? int(ListColumn(state)) : 0;
+}
+// The selection's absolute Shell IDs, resolved once per selection (and row set)
+// and reused by every request: Explorer's listeners, the command bar, menus and
+// data objects ask many times per change. False until they are resolved.
+bool InlineSelectionPidls(ViewState& state, std::vector<OwnedPidl>& items) {
+    // Keyed on the selected items as listed (InlineIdentityKey), so a row
+    // renamed or replaced in place is never handed out with its old identity.
+    // Not resolved yet: the identity lane resolves them (a slow share never
+    // blocks this thread). Readers refuse until then; Explorer's listeners
+    // are told again when they arrive (ReceiveInlineIdentities).
+    const auto& cache = state.inlineSelectionCache;
+    if (!InlineIdentitiesSettled(state) || cache.failed) return false;
+    for (const auto& item : cache.items) items.emplace_back(ILCloneFull(item.get()));
     return true;
 }
 // Several items (one folder or several, as in search results), renamed
@@ -38273,6 +38687,15 @@ void RenameInlineSelection(ViewState& state, const std::wstring& text) {
     std::vector<Row> rows;
     for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size(); ++i)
         if (state.selectedFlags[i]) rows.push_back({state.entries[i].path, state.entries[i].name, state.entries[i].folder});
+    // Items still resolving (a slow share): the rename runs when they arrive,
+    // if the selection is still the same (ReceiveInlineIdentities).
+    if (!InlineIdentitiesSettled(state)) {
+        auto& cache = state.inlineSelectionCache;
+        cache.rename = text;
+        cache.renameColumn = RequestColumn(state);
+        cache.renamePaths = SelectedRowPaths(state);
+        return;
+    }
     if (!InlineSelectionPidls(state, items) || items.size() != rows.size()) {
         ReportMultipleRenameFailure(state, L"the selected items have no Shell identity", text, E_FAIL);
         return;
@@ -38412,7 +38835,7 @@ void ApplyNativeInlineReveal(ViewState& state) {
         FAILED(view.As(&folderView)) || FAILED(folderView->GetFolder(IID_PPV_ARGS(&persist))) ||
         FAILED(persist->GetCurFolder(&current)) || !current) return;
     const OwnedPidl currentFolder(current);
-    if (!ILIsEqual(currentFolder.get(), state.nativeRevealFolder.get())) return;
+    if (!SameShellFolderIdentity(currentFolder.get(), state.nativeRevealFolder.get())) return;
     // The view can exist before its items do; a refused first item means it
     // is still enumerating, so a later navigation signal tries again.
     UINT flags = SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_FOCUSED | SVSI_ENSUREVISIBLE;
@@ -38443,7 +38866,7 @@ HRESULT InlineSelectionObject(ViewState& state, const std::vector<OwnedPidl>& it
     bool shared = true;
     for (const auto& item : items) {
         OwnedPidl other(ILCloneFull(item.get()));
-        if (!other || !ILRemoveLastID(other.get()) || !ILIsEqual(other.get(), parent.get())) { shared = false; break; }
+        if (!other || !ILRemoveLastID(other.get()) || !SameShellFolderIdentity(other.get(), parent.get())) { shared = false; break; }
     }
     ComPtr<IShellFolder> folder;
     std::vector<PCUITEMID_CHILD> children;
@@ -38467,7 +38890,7 @@ bool InlineSelectionMenu(ViewState& state, ComPtr<IContextMenu>& menu) {
     for (const auto& item : items) {
         if (!shared) break;
         OwnedPidl other(ILCloneFull(item.get()));
-        shared = other && ILRemoveLastID(other.get()) && ILIsEqual(other.get(), parent.get());
+        shared = other && ILRemoveLastID(other.get()) && SameShellFolderIdentity(other.get(), parent.get());
     }
     HRESULT hr = E_FAIL;
     if (!shared) {
@@ -38523,6 +38946,19 @@ bool InvokeInlineSelectionCommand(ViewState& state, const char* verb, DWORD modi
             }
         Wh_Log(L"[GPU tree] command '%S' on %zu selected items (rows=%d, own rows=%d)", verb ? verb : "default",
             count, state.total, state.rootTotal);
+    }
+    // Items still resolving: the command runs when they arrive, on the same
+    // selection (ReceiveInlineIdentities).
+    if (!InlineIdentitiesSettled(state)) {
+        auto& cache = state.inlineSelectionCache;
+        cache.command = verb ? std::string(verb) : std::string();
+        cache.commandModifiers = modifiers;
+        cache.commandAt = at ? std::optional<POINT>(*at) : std::nullopt;
+        cache.commandColumn = RequestColumn(state);
+        cache.commandPaths = SelectedRowPaths(state);
+        if (g_perf.load(std::memory_order_relaxed))
+            Wh_Log(L"[GPU tree] command '%S' waits for %zu selected item identities", verb ? verb : "default", cache.commandPaths.size());
+        return true;
     }
     ComPtr<IContextMenu> menu;
     if (!InlineSelectionMenu(state, menu)) return false;
@@ -39384,6 +39820,19 @@ void ContextMenu(ViewState& state, int index, POINT screen, bool keyboard = fals
     const bool clickedSelected = index < static_cast<int>(state.selectedFlags.size()) &&
         state.selectedFlags[static_cast<size_t>(index)] != 0;
     if (!clickedSelected) Select(state, index);
+    // A selection with inline children opens once its items' Shell IDs are
+    // resolved (on the tab's identity lane, never here): the menu waits for
+    // them and opens if the selection is still the same (ReceiveInlineIdentities).
+    if (InlineSelectionDetached(state) && !InlineIdentitiesSettled(state)) {
+        auto& cache = state.inlineSelectionCache;
+        cache.menu = true; cache.menuKeyboard = keyboard;
+        cache.menuPoint = MAKELPARAM(screen.x, screen.y);
+        cache.menuColumn = RequestColumn(state);
+        cache.menuPaths = SelectedRowPaths(state);
+        if (g_perf.load(std::memory_order_relaxed))
+            Wh_Log(L"[GPU menu] item menu waits for %zu selected item identities", cache.menuPaths.size());
+        return;
+    }
     // A selection with inline children takes Explorer's own (modern) item menu
     // through the same request below (InstallInlineNativeMenu). Without its
     // symbols, the items' own Shell menu as a classic menu.
@@ -41379,8 +41828,11 @@ class ShellDropBridge final : public IDropTarget {
         ComPtr<IDropTarget> target;
         if (row >= 0 && static_cast<size_t>(row) < s.entries.size() && s.entries[size_t(row)].treeDepth) {
             // An inline child belongs to its own folder, not the open one. A
-            // file without a drop handler takes the drop into that folder,
-            // which is where it appears to sit in the tree.
+            // file without a drop handler (the Shell answers E_NOTIMPL for
+            // ordinary files, measured in 1.1.41) takes the drop into that
+            // folder, where it appears to sit in the tree. Any other failure
+            // is a handler that did not start (an application or shortcut):
+            // the drop is refused, never sent to the folder instead.
             // Copied before the Shell calls below, which can pump and replace
             // the rows (a reference would then dangle).
             const bool folder = s.entries[size_t(row)].folder;
@@ -41389,10 +41841,12 @@ class ShellDropBridge final : public IDropTarget {
                 ComPtr<IShellFolder> parent;
                 PCUITEMID_CHILD leaf = nullptr;
                 if (SUCCEEDED(SHBindToParent(item.get(), IID_PPV_ARGS(&parent), &leaf)) && parent) {
-                    parent->GetUIObjectOf(s.nativeHwnd, 1, &leaf, IID_IDropTarget, nullptr,
+                    const HRESULT hr = parent->GetUIObjectOf(s.nativeHwnd, 1, &leaf, IID_IDropTarget, nullptr,
                         reinterpret_cast<void**>(target.GetAddressOf()));
-                    if (!target && !folder)
+                    if (!target && !folder && (hr == E_NOTIMPL || hr == E_NOINTERFACE))
                         parent->CreateViewObject(s.nativeHwnd, IID_PPV_ARGS(&target));
+                    else if (!target && g_perf.load(std::memory_order_relaxed))
+                        Wh_Log(L"[GPU dragdrop] item drop target failed hr=0x%08X folder=%d; drop refused", unsigned(hr), int(folder));
                 }
             }
             return target;
@@ -42227,6 +42681,17 @@ void StartNativeShellDrag(ViewState& state, int row) {
         !state.shellOleInitialized || state.shellDragRunning) return;
     // The row under the pointer, before any Shell call can relist the rows.
     const auto originItem=state.entries[static_cast<size_t>(row)].path;
+    // Inline items still resolving (a slow share): the drag starts when they
+    // arrive, if the button is still held (ReceiveInlineIdentities).
+    if ((InlineSelectionDetached(state) || NativeSelectionUnconfirmed(state)) && !InlineIdentitiesSettled(state)) {
+        auto& cache = state.inlineSelectionCache;
+        cache.dragItem = originItem;
+        cache.dragColumn = RequestColumn(state);
+        cache.dragPaths = SelectedRowPaths(state);
+        if (g_perf.load(std::memory_order_relaxed))
+            Wh_Log(L"[GPU dragdrop] drag waits for %zu selected item identities", cache.dragPaths.size());
+        return;
+    }
     // GUI selection has already been committed by the ordinary click/marquee
     // path (or native Ctrl+A). Never construct an unbounded PIDL list here.
     int nativeCount = 0;
@@ -50109,6 +50574,9 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         return 0;
     case kMsgInlineSelectionNotice:
         if (s && wParam == WPARAM(s->lifetimeToken)) DeliverInlineSelectionNotice(*s);
+        return 0;
+    case kMsgInlineIdentities:
+        if (s) ReceiveInlineIdentities(*s);
         return 0;
     case kMsgInlineTreeReopen:
         if(s && wParam==WPARAM(s->lifetimeToken)) {

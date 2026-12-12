@@ -547,6 +547,7 @@ static void TestMillerCopyAsPath(const std::wstring& fixture) {
         Regression::Scope scope(column ? "later column" : "first column");
         strip.Select(column, {name});
         if (!column) Check(SyncNativeSelection(s), "PRECONDITION: Explorer's list holds the selection");
+        AwaitSelectionIdentities(s);
         Check(SUCCEEDED(OleSetClipboard(nullptr)) && realOpen(nullptr) && EmptyClipboard() && realClose(),
             "PRECONDITION: empty the clipboard");
         const auto [fileKey, handled] = press('C', true);
@@ -671,6 +672,7 @@ static void TestMillerFileCommandSelectionsDisagree(const std::wstring& fixture)
     Check(std::filesystem::exists(strip.Path(L"zeta.txt")), "Delete ran on Explorer's view's selection");
     // Once both agree (Explorer's view lets its item go), the same key deletes.
     Check(SUCCEEDED(s.folderView->SelectItem(zeta, SVSI_DESELECT)), "PRECONDITION: Explorer's view lets zeta.txt go");
+    AwaitSelectionIdentities(s);
     Check(MillerShownSelection::ShiftDelete(s, strip.live.host.frame), "PRECONDITION: Shift+Delete was not handled");
     Check(!std::filesystem::exists(strip.Path(L"alpha/sub/deep.txt")), "Delete did not run once both selections agreed");
     std::cout << "PASS: a file command does not run while Explorer's view and the column in use hold different selections\n";
@@ -709,6 +711,7 @@ static void TestInlineFileCommandSameCountOtherItems(const std::wstring& fixture
     // Once both hold the same items, the same key deletes the selection.
     Check(SUCCEEDED(s.folderView->SelectItem(zeta, SVSI_SELECT | SVSI_DESELECTOTHERS)),
         "PRECONDITION: Explorer's view selects zeta.txt again");
+    AwaitSelectionIdentities(s);
     Check(MillerShownSelection::ShiftDelete(s, live.host.frame), "PRECONDITION: Shift+Delete was not handled");
     Check(!std::filesystem::exists(live.Path(L"zeta.txt")) && !std::filesystem::exists(live.Path(L"alpha/a.txt")),
         "Delete did not run once both held the same items");

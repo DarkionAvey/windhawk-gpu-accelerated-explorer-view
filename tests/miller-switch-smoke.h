@@ -391,3 +391,68 @@ static void TestUnfocusedSelectionFill(const std::wstring& fixture) {
     Check(dominant(active)==dominant(inactive),"the unfocused selection changed hue");
     std::cout<<"PASS: an unfocused selection keeps its fill, in the same hue, at the theme's inactive strength\n";
 }
+
+// Fitting This PC's Miller column to its content keeps the drives' storage
+// bars: the fit leaves room for the narrowest bar it draws. A column dragged
+// narrower than that still hides them (the bars have no minimum of their own).
+// Whether the shared width shows them depends on the drives' names; the fit
+// shows them either way.
+static void TestMillerFitKeepsStorageBars(const std::wstring& fixture) {
+    using namespace InlineLive;
+    OptionEffects::Settings settings;
+    settings.Set(L"Columns.millerColumns",L"1");
+    const auto root=MakeTree(fixture,L"miller-fit-drives");
+    wchar_t longPath[MAX_PATH*2]{};
+    Check(GetLongPathNameW(root.c_str(),longPath,ARRAYSIZE(longPath))>0,"PRECONDITION: the fixture's long path");
+    const std::wstring drive=std::wstring(longPath).substr(0,3);
+    // This PC's own Shell ID (FOLDERID_ComputerFolder), not a fixed string.
+    PIDLIST_ABSOLUTE computer=nullptr;
+    Check(SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_ComputerFolder,0,nullptr,&computer)) && computer,"PRECONDITION: This PC");
+    OwnedPidl computerId(computer);
+    PWSTR parsing=nullptr;
+    Check(SUCCEEDED(SHGetNameFromIDList(computer,SIGDN_DESKTOPABSOLUTEPARSING,&parsing)) && parsing,"PRECONDITION: This PC's parsing name");
+    const std::wstring thisPc=parsing; CoTaskMemFree(parsing);
+    Live live(thisPc,-1);
+    auto& s=live.state;
+    Check(s.thisPcGpu,"PRECONDITION: This PC did not open as This PC");
+    FOLDERSETTINGS list{FVM_LIST,FWF_NOBROWSERVIEWSTATE};
+    Check(SUCCEEDED(live.host.browser->SetFolderSettings(&list)) && s.folderView &&
+        SUCCEEDED(s.folderView->SetCurrentViewMode(FVM_LIST)),"PRECONDITION: This PC's view takes List");
+    RefreshNativeViewMode(s,true); ApplyNativePresentation(s); FinishColumnTransition(s); StopRowTransition(s);
+    live.Settle("This PC did not settle in List");
+    // The drives' sizes have arrived (Settle); the next frame merges them into
+    // the rows. That frame's own merge, as it runs before painting:
+    Check(s.loaded && s.nativeRowsComplete && !s.nativeRowsPending,"PRECONDITION: This PC's rows are not complete");
+    if(s.thisPcRowsDirty) RefreshThisPcRows(s,false);
+    Check(MillerLayout(s),"PRECONDITION: List did not present Miller columns in This PC");
+    int row=-1;
+    {
+        ColumnBinding bound(s,0,true);
+        for(int i=0;i<s.total && size_t(i)<s.entries.size();++i)
+            if(!_wcsicmp(s.entries[size_t(i)].path.c_str(),drive.c_str())) row=i;
+    }
+    Check(row>=0,"PRECONDITION: the fixture's drive is not listed in This PC");
+    // The drive opens as column 1, so column 0 is not the last (which fills the view).
+    OpenMillerFolder(s,0,row); live.Settle("the drive's column did not list");
+    Check(s.miller.columns.size()==2,"PRECONDITION: the drive did not open as a column");
+    AnimationClockFixture::Freeze clock;
+    LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency);
+    const auto settle=[&] { AnimationClockFixture::instant.QuadPart+=frequency.QuadPart*10; FitMillerColumns(s); };
+    settle();
+    const auto barShown=[&] {
+        ColumnBinding bound(s,0,true);
+        return LayoutDriveBar(s,row,LayoutItem(s,LayoutRowVisual(s,row,1.f))).visible;
+    };
+    FitMillerColumnToContent(s,0);
+    settle();
+    Check(s.miller.columns[0].userWidth>0.f,"PRECONDITION: the fit did not size the column");
+    Check(barShown(),"fitting This PC's column to its content hid the storage bars");
+    const float fitted=s.miller.columns[0].width;
+    // Narrowed by hand as far as it goes: the bars give way, the names stay.
+    s.miller.columns[0].userWidth=1.f;
+    FitMillerColumns(s);
+    settle();
+    Check(s.miller.columns[0].width<fitted,"PRECONDITION: the column did not narrow");
+    Check(!barShown(),"a narrowed column kept its storage bars (they have a minimum of their own)");
+    std::cout<<"PASS: fitting This PC's Miller column keeps the storage bars; narrowing it further hides them\n";
+}

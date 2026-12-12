@@ -24,6 +24,7 @@ static void TestInlineBridgeRefusesPartialSelection(const std::wstring& fixture)
     // The hooks answer whatever the bridge reports unless it is E_NOINTERFACE
     // (an interface it does not provide): a failure here is a refusal there.
     // Their bodies cannot run in this process (its callers are this module).
+    AwaitSelectionIdentities(s);
     Check(!InlineSelectionItemArray(s),"a selection with an unresolved item was answered (with a smaller set)");
     for(const IID* riid:{&IID_IShellItemArray,&IID_IObjectArray,&IID_IDataObject,&IID_IContextMenu}) {
         ComPtr<IUnknown> object;
@@ -204,6 +205,7 @@ static void TestRenamedRowOpensNewName(const std::wstring& fixture) {
             // Open then runs the default command on the rows' own Shell items.
             if(!s.nativeSelectionLagging) return L"(Open refuses)";
             std::vector<OwnedPidl> own; PWSTR path=nullptr; std::wstring result;
+            AwaitSelectionIdentities(s);
             if(InlineSelectionPidls(s,own) && own.size()==1 && SUCCEEDED(SHGetNameFromIDList(own[0].get(),SIGDN_FILESYSPATH,&path)) && path)
                 result=path;
             CoTaskMemFree(path);

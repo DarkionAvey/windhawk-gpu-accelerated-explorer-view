@@ -202,6 +202,7 @@ static void TestNewItemFolderMenu(const std::wstring& fixture, bool nested) {
     const auto itemMenu = [&](const std::wstring& relative) {
         live.SelectOnly({relative.c_str()});
         Check(SyncNativeSelection(s), "menu selection");
+        AwaitSelectionIdentities(s);
         ComPtr<IContextMenu> menu;
         if (s.entries[size_t(live.Row(relative))].treeDepth) {
             // Explorer builds the menu inside the mod's request for this tab.

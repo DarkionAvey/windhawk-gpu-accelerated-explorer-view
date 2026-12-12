@@ -112,6 +112,40 @@ inline BOOL WINAPI End(HWND hwnd,BOOL animate) {
     if(!enabled) return ::EndPanningFeedback(hwnd,animate);
     ++ends; animatedEnd=animate; return TRUE;
 }
+// Windows' pointer queries for a test contact delivered as WM_POINTER
+// messages: its latest packet (and contact area, when the digitizer would
+// report one). Other ids, and every query off this thread, reach USER.
+struct Contact {POINTER_INFO info{}; bool area=false; RECT contact{};};
+inline thread_local std::map<UINT32,Contact> contacts;
+inline const Contact* Known(UINT32 id) {
+    const auto found=contacts.find(id);
+    return enabled && found!=contacts.end() ? &found->second : nullptr;
+}
+inline BOOL WINAPI PointerType(UINT32 id,POINTER_INPUT_TYPE* type) {
+    if(const auto c=Known(id)) {*type=c->info.pointerType; return TRUE;}
+    return ::GetPointerType(id,type);
+}
+inline BOOL WINAPI PointerInfo(UINT32 id,POINTER_INFO* info) {
+    if(const auto c=Known(id)) {*info=c->info; return TRUE;}
+    return ::GetPointerInfo(id,info);
+}
+inline BOOL WINAPI PointerTouchInfo(UINT32 id,POINTER_TOUCH_INFO* info) {
+    if(const auto c=Known(id)) {
+        *info={}; info->pointerInfo=c->info;
+        info->touchMask=c->area ? TOUCH_MASK_CONTACTAREA : TOUCH_MASK_NONE;
+        info->rcContact=c->contact;
+        return TRUE;
+    }
+    return ::GetPointerTouchInfo(id,info);
+}
+inline BOOL WINAPI PointerHistory(UINT32 id,UINT32* entries,UINT32* count,POINTER_INFO* info) {
+    if(const auto c=Known(id)) {
+        if(info) *info=c->info;
+        *entries=1; *count=1;
+        return TRUE;
+    }
+    return ::GetPointerFrameInfoHistory(id,entries,count,info);
+}
 struct Session {
     bool previous=enabled;
     Session() {
@@ -119,10 +153,14 @@ struct Session {
         begins=updates=ends=processCalls=promotions=drags=0; owner=GetCurrentThreadId();
         recognized.clear(); tapRecognized.clear(); dragPaths.clear(); duringDrag={};
     }
-    ~Session() {enabled=previous; recognized.clear(); tapRecognized.clear(); duringDrag={};}
+    ~Session() {enabled=previous; contacts.clear(); recognized.clear(); tapRecognized.clear(); duringDrag={};}
 };
 }
 #define CreateInteractionContext TouchFixture::Create
+#define GetPointerType TouchFixture::PointerType
+#define GetPointerInfo TouchFixture::PointerInfo
+#define GetPointerTouchInfo TouchFixture::PointerTouchInfo
+#define GetPointerFrameInfoHistory TouchFixture::PointerHistory
 #define RegisterOutputCallbackInteractionContext2 TouchFixture::Register
 #define DestroyInteractionContext TouchFixture::Destroy
 #define ProcessPointerFramesInteractionContext TouchFixture::Process

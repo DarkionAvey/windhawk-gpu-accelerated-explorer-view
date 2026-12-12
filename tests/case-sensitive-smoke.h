@@ -741,3 +741,126 @@ static void TestCaseNewRecordKeepsItsFolder(const std::wstring& fixture) {
     Check(!wrong, "the New record for REPORT answered for its case sibling report");
     std::cout << "PASS: the New record answers only for its own folder, not its case sibling\n";
 }
+
+// Files from "REPORT" and "report" selected together (both expanded inline,
+// each holding a "same.txt"): the selection's Shell object names each file
+// in its own folder, never one folder's twice.
+static void TestCaseMixedParentsKeepEachFile(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto root=MakeRoot(fixture,L"case-mixed-parents");
+    InlineDirs::MakeFile(JoinPath(root,L"REPORT\\same.txt"));
+    InlineDirs::MakeFile(JoinPath(root,L"report\\same.txt"));
+    Live live(root,3);
+    auto& s=live.state;
+    Toggle(live,L"REPORT","expanding REPORT did not settle");
+    Toggle(live,L"report","expanding report did not settle");
+    const int upper=Row(live,L"REPORT\\same.txt"),lower=Row(live,L"report\\same.txt");
+    if(upper<0 || lower<0) PrintRows(live);
+    Check(upper>=0 && lower>=0,"PRECONDITION: both same.txt rows are not listed");
+    SelectWithModifiers(s,upper,false,false);
+    SelectWithModifiers(s,lower,true,false);
+    Check(s.selectedFlags[size_t(upper)] && s.selectedFlags[size_t(lower)],"PRECONDITION: both rows are not selected");
+    int count=0;
+    AwaitSelectionIdentities(s);
+    const auto data=InlineSelectionDataObject(s,&count);
+    Check(data && count==2,"PRECONDITION: the selection has no Shell data object");
+    // The file list a paste or a drop reads (CF_HDROP). Not
+    // SHCreateShellItemArrayFromDataObject: it folds case itself and reads
+    // "report\same.txt" as "REPORT\same.txt" from a correct object.
+    FORMATETC format{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};
+    STGMEDIUM medium{};
+    Check(SUCCEEDED(data->GetData(&format,&medium)),"PRECONDITION: the data object has no file list");
+    std::vector<std::wstring> paths;
+    const auto drop=static_cast<HDROP>(medium.hGlobal);
+    for(UINT i=0,n=DragQueryFileW(drop,0xFFFFFFFF,nullptr,0);i<n;++i) {
+        std::wstring path(DragQueryFileW(drop,i,nullptr,0),L'\0');
+        DragQueryFileW(drop,i,path.data(),UINT(path.size()+1));
+        paths.push_back(path);
+    }
+    ReleaseStgMedium(&medium);
+    std::sort(paths.begin(),paths.end());
+    std::vector<std::wstring> expected{live.Path(L"REPORT\\same.txt"),live.Path(L"report\\same.txt")};
+    std::sort(expected.begin(),expected.end());
+    if(paths!=expected) for(const auto& p:paths) std::cout<<"CASE item "<<Regression::Narrow(p)<<std::endl;
+    Check(paths==expected,"a selection from both case-sibling folders named one folder's file twice");
+    std::cout<<"PASS: a selection from both case-sibling folders keeps each file in its own folder\n";
+}
+
+// Explorer's view with "REPORT" selected does not verify an expectation of
+// "report": the check that confirms a selection tells case siblings apart.
+static void TestCaseVerifierTellsSiblingsApart(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto root=MakeRoot(fixture,L"case-verifier");
+    Live live(root,3);
+    auto& s=live.state;
+    Check(s.folderView && s.folder,"PRECONDITION: Explorer's view is not bound");
+    // Explorer's own IDs for both, from its view.
+    OwnedPidl upper,lower; int upperIndex=-1;
+    int total=0; s.folderView->ItemCount(SVGIO_ALLVIEW,&total);
+    for(int i=0;i<total;++i) {
+        PITEMID_CHILD child=nullptr;
+        if(FAILED(s.folderView->Item(i,&child)) || !child) continue;
+        const auto name=NativeChildName(s.folder.Get(),child);
+        if(name==L"REPORT") { upper.reset(reinterpret_cast<PIDLIST_ABSOLUTE>(child)); upperIndex=i; }
+        else if(name==L"report") lower.reset(reinterpret_cast<PIDLIST_ABSOLUTE>(child));
+        else CoTaskMemFree(child);
+    }
+    Check(upper && lower && upperIndex>=0,"PRECONDITION: Explorer's view does not list both siblings");
+    Check(SUCCEEDED(s.folderView->SelectItem(upperIndex,SVSI_SELECT|SVSI_DESELECTOTHERS)),"PRECONDITION: select REPORT in Explorer's view");
+    PidlSelection same; same.children.push_back(reinterpret_cast<PCUITEMID_CHILD>(upper.get()));
+    Check(VerifyNativeSelection(s,same),"PRECONDITION: the selected REPORT does not verify");
+    PidlSelection sibling; sibling.children.push_back(reinterpret_cast<PCUITEMID_CHILD>(lower.get()));
+    Check(!VerifyNativeSelection(s,sibling),"Explorer's selected REPORT verified an expectation of report");
+    std::cout<<"PASS: a selection check tells case siblings apart\n";
+}
+
+// A selection prepared for "report" does not authorize a command on the
+// selected "REPORT" when "report" is gone (a case-only rename): the lookup
+// that finds its row must not settle for the other spelling.
+static void TestCasePreparedSelectionExact(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto root=MakeRoot(fixture,L"case-prepared");
+    Check(DeleteFileW(JoinPath(root,L"report\\lower.txt").c_str()) && RemoveDirectoryW(JoinPath(root,L"report").c_str()),
+        "PRECONDITION: remove report");
+    Live live(root,2);
+    auto& s=live.state;
+    const int upper=Row(live,L"REPORT");
+    Check(upper>=0 && Row(live,L"report")<0,"PRECONDITION: only REPORT is listed");
+    SelectWithModifiers(s,upper,false,false);
+    PreparedNativeSelection prepared;
+    prepared.viewToken=s.token; prepared.directoryToken=s.directoryToken; prepared.native=s.nativeHwnd;
+    prepared.entries.push_back(s.entries[size_t(upper)]);
+    Check(GpuSelectionMatches(s,prepared),"PRECONDITION: a selection prepared for REPORT does not match it");
+    prepared.entries.front().path=live.Path(L"report");
+    prepared.entries.front().name=L"report";
+    Check(!GpuSelectionMatches(s,prepared),"a selection prepared for report authorized the selected REPORT");
+    std::cout<<"PASS: a prepared selection matches only the item spelled exactly so\n";
+}
+
+// Cut of report (Explorer's CF_HDROP with a Move effect) marks report alone
+// as cut, never its case sibling REPORT; the same path spelled with other
+// case in its folders (a typed path) still marks report (audit 1.1.40 #28).
+static void TestCaseCutDimsOnlyItself(const std::wstring& fixture) {
+    using namespace CaseSensitive;
+    const auto root=MakeRoot(fixture,L"case-cut");
+    Live live(root,3);
+    auto& s=live.state;
+    const auto report=live.Path(L"report"), upper=live.Path(L"REPORT");
+    Check(Row(live,L"report")>=0 && Row(live,L"REPORT")>=0,"PRECONDITION: both siblings are listed");
+    // The folders above it in other case: the fixture's own folder name uppercased.
+    std::wstring typed=report;
+    const size_t leaf=typed.find_last_of(L'\\');
+    CharUpperBuffW(typed.data(),DWORD(leaf));
+    Check(typed!=report && !_wcsicmp(typed.c_str(),report.c_str()),"PRECONDITION: the typed spelling differs only in its folders' case");
+    for(const auto& clipboard:{report,typed}) {
+        Regression::Scope scope(clipboard==report ? "exact path" : "typed path");
+        testClipboard.Seed(DROPEFFECT_MOVE,clipboard);
+        RefreshClipboardItems(s);
+        Check(s.clipboardIsCut && s.clipboardPaths.size()==1,"PRECONDITION: the cut was not read");
+        Check(IsCutClipboardItem(s,report),"the cut folder is not shown as cut");
+        Check(!IsCutClipboardItem(s,upper),"the cut folder's case sibling is shown as cut too");
+    }
+    testClipboard.SeedNonFiles(); RefreshClipboardItems(s);
+    std::cout<<"PASS: a cut item is dimmed alone, not with its case sibling\n";
+}
+

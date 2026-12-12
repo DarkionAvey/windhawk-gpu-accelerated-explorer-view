@@ -34,6 +34,7 @@ static void TestInlineDirsLiveSelectionObjects(const std::wstring& fixture) {
         bool first=true;
         for(const auto* item:selection) { SelectWithModifiers(s,live.Row(item),!first,false); first=false; }
         Check(InlineSelectionDetached(s),"PRECONDITION: the selection includes items of expanded folders");
+        AwaitSelectionIdentities(s);
         for(const IID* riid:{&IID_IShellItemArray,&IID_IObjectCollection,&IID_IObjectArray}) {
             ComPtr<IUnknown> object;
             Check(SUCCEEDED(InlineSelectionViewObject(s,*riid,reinterpret_cast<void**>(object.GetAddressOf()))) && object,
@@ -137,16 +138,20 @@ static void TestInlineDirsLiveDeleteImmediate(const std::wstring& fixture) {
     // The selection's identities, then one item disappears unannounced.
     live.SelectOnly({L"alpha\\a.txt",L"alpha\\b.txt"});
     std::vector<OwnedPidl> items;
+    AwaitSelectionIdentities(s);
     Check(InlineSelectionPidls(s,items) && items.size()==2,"the selection has no identities");
     Check(DeleteFileW(live.Path(L"alpha\\b.txt").c_str()),"remove a selected item");
     s.inlineSelectionCache.items.clear(); // As after any change of the selection's rows.
     items.clear();
+    AwaitSelectionIdentities(s);
     Check(!InlineSelectionPidls(s,items) && s.inlineSelectionCache.failed,"a vanished item was handed to Explorer");
+    AwaitSelectionIdentities(s);
     Check(!InlineSelectionPidls(s,items),"the missing identity was answered on a later poll");
     // The Shell's report: the row leaves at once, before its folder's re-list.
     NoteInlineTreeChange(s,live.Path(L"alpha\\b.txt"),L"",true);
     Check(live.Row(L"alpha\\b.txt")<0,"the deleted row waited for its folder's re-list");
     Check(!s.inlineSelectionCache.failed,"the missing identity outlived the rows' change");
+    AwaitSelectionIdentities(s);
     Check(InlineSelectionPidls(s,items) && items.size()==1,"the remaining selection has no identity");
     // A rename report is not a removal: the row stays until its new name arrives.
     Check(MoveFileW(live.Path(L"gamma\\c.txt").c_str(),live.Path(L"gamma\\moved.txt").c_str()),"rename outside");
@@ -284,6 +289,7 @@ static void TestInlineDirsLiveSelectAllNotice(const std::wstring& fixture) {
         live.NativeSelectAll();
         live.Settled([&] {return !s.inlineSelectionNoticeQueued && live.NativeSelected()==4;},"Ctrl+A did not settle");
         std::vector<OwnedPidl> items;
+        AwaitSelectionIdentities(s);
         Check(InlineSelectionDetached(s) ? InlineSelectionPidls(s,items) : true,"the readers' selection");
         return InlineSelectionDetached(s) ? int(items.size()) : live.NativeSelected();
     };
@@ -300,6 +306,54 @@ static void TestInlineDirsLiveSelectAllNotice(const std::wstring& fixture) {
     SyncNativeSelection(s);
     live.Settled([&] {return !s.inlineSelectionNoticeQueued;},"the full selection did not settle");
     std::vector<OwnedPidl> marquee;
+    AwaitSelectionIdentities(s);
     Check(InlineSelectionPidls(s,marquee) && int(marquee.size())==expanded,"Ctrl+A and selecting every row disagree");
     std::cout<<"PASS: Ctrl+A with an expanded folder selects and announces its rows like selecting everything; collapsed it stays Explorer's\n";
+}
+
+// A file replaced at the same path (another size) and listed again: the
+// selection's Shell ID is the new file's, as Windows reads it from the ID
+// itself (SHGetDataFromIDList), not the one resolved before the relist.
+static void TestInlineIdentitiesFollowRelist(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=MakeTree(fixture,L"live-identity-relist");
+    Live live(root,4);
+    auto& s=live.state;
+    live.Open(L"alpha");
+    const auto path=live.Path(L"alpha\\a.txt");
+    const auto sizeOf=[](const OwnedPidl& item) {
+        WIN32_FIND_DATAW data{};
+        ComPtr<IShellFolder> parent; PCUITEMID_CHILD child=nullptr;
+        Check(SUCCEEDED(SHBindToParent(item.get(),IID_PPV_ARGS(&parent),&child)) &&
+            SUCCEEDED(SHGetDataFromIDListW(parent.Get(),child,SHGDFIL_FINDDATA,&data,sizeof(data))),
+            "PRECONDITION: the ID carries its file's data");
+        return (ULONGLONG(data.nFileSizeHigh)<<32)|data.nFileSizeLow;
+    };
+    live.SelectOnly({L"alpha\\a.txt"});
+    std::vector<OwnedPidl> before;
+    AwaitSelectionIdentities(s);
+    Check(InlineSelectionPidls(s,before) && before.size()==1,"PRECONDITION: the selection's identity");
+    const auto oldSize=sizeOf(before[0]);
+    // Replaced at the same path with other contents.
+    Check(DeleteFileW(path.c_str()),"PRECONDITION: remove the file");
+    {
+        const HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(file!=INVALID_HANDLE_VALUE,"PRECONDITION: create the replacement");
+        const std::string text(4096+size_t(oldSize),'x'); DWORD written=0;
+        WriteFile(file,text.data(),DWORD(text.size()),&written,nullptr);
+        CloseHandle(file);
+    }
+    WIN32_FILE_ATTRIBUTE_DATA disk{};
+    Check(GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&disk),"PRECONDITION: the replacement on disk");
+    const auto newSize=(ULONGLONG(disk.nFileSizeHigh)<<32)|disk.nFileSizeLow;
+    Check(newSize!=oldSize,"PRECONDITION: the replacement differs");
+    live.Flush({L"alpha"});
+    live.Settle("the folder did not list again");
+    Check(live.Row(L"alpha\\a.txt")>=0,"PRECONDITION: the replaced file is listed");
+    live.SelectOnly({L"alpha\\a.txt"});
+    std::vector<OwnedPidl> after;
+    AwaitSelectionIdentities(s);
+    Check(InlineSelectionPidls(s,after) && after.size()==1,"the replaced file has no identity");
+    Check(sizeOf(after[0])==newSize,"the selection kept the replaced file's old identity after the folder listed again");
+    std::cout<<"PASS: a file replaced at the same path takes its new Shell identity after its folder lists again\n";
 }

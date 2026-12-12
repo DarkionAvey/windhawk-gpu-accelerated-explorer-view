@@ -14,6 +14,7 @@ inline std::vector<std::wstring> SelectedRelative(Live& live) {
 }
 inline void RenameSet(Live& live,std::initializer_list<const wchar_t*> items,const wchar_t* text) {
     live.SelectOnly(items);
+    AwaitSelectionIdentities(live.state);
     BeginRename(live.state,live.Row(*items.begin()),false,items.size()>1);
     Check(live.state.rename.editor!=nullptr,"no rename editor for the selection inside expanded folders");
     Check(SetWindowTextW(live.state.rename.editor,text),"rename text");
@@ -42,6 +43,7 @@ static void TestInlineDirsLiveRename(const std::wstring& fixture) {
     // Middle-click target: the child folder's own menu.
     live.SelectOnly({L"alpha\\sub"});
     ComPtr<IContextMenu> menu;
+    AwaitSelectionIdentities(s);
     Check(InlineSelectionMenu(s,menu),"child folder menu");
     if(!HasVerb(MenuVerbs(menu.Get()),L"opennewtab"))
         std::cout<<"NOTE: this Windows build's folder menu has no opennewtab verb"<<std::endl;
@@ -130,6 +132,7 @@ static void TestInlineDirsLiveRenameFailure(const std::wstring& fixture) {
     Check(SetWindowTextW(s.rename.editor,L"gone"),"rename text");
     // Removed by another program, before the Shell reported it.
     Check(DeleteFileW(live.Path(L"alpha\\b.txt").c_str()),"remove a selected item");
+    AwaitSelectionIdentities(s); // Looked up after the removal, as before Explorer catches up.
     FinishRename(s,true);
     MSG notice{};
     Check(PeekMessageW(&notice,s.hwnd,kMsgRenameFailureNotice,kMsgRenameFailureNotice,PM_REMOVE),
@@ -210,6 +213,7 @@ static void TestInlineDirsLiveRenameSelectionChanged(const std::wstring& fixture
         Regression::Scope scope("classic menu Rename");
         live.SelectOnly({L"alpha\\a.txt",L"gamma\\c.txt"});
         ComPtr<IContextMenu> menu;
+        AwaitSelectionIdentities(s);
         Check(InlineSelectionMenu(s,menu) && menu,"PRECONDITION: the selection's Shell menu");
         MenuFixture::Session session(s.hwnd);
         MenuFixture::choose=[&](HMENU popup) -> UINT {

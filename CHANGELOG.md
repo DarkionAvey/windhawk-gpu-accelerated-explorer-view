@@ -11,9 +11,17 @@
 - **FIXED** In Miller columns, after cancelling a column's classic right-click menu (or its "Show more options" menu), New from the command bar or a later header menu could still target that column instead of the open folder.
 - **FIXED** In Miller columns, choosing another folder in the same column slides the next column up or down again (depending on which way you moved), also when the folder takes a while to list. It no longer slides in sideways.
 - **FIXED** In Miller columns wider than the window, clicking a folder no longer makes the horizontal scroll jump back and forth.
-- **FIXED** In Miller columns with square selection corners (corner rounding 0) and side margins, the small highlight behind an open folder's arrow now sits on the arrow instead of past it.
+- **FIXED** Selecting files inside expanded folders (or in a later Miller column) on a slow network share no longer freezes Explorer while the files are looked up. The lookup runs in the background; a right-click menu, a drag, Copy, Cut, Delete or a rename of several files waits for it and then goes ahead (a drag only while the button is still held). A folder that was listed again (for example after a file was replaced) no longer hands out the old file.
+- **IMPROVED** Miller column dividers now use the same color and thickness as the line beside Explorer's navigation pane, in light and dark mode.
+- **FIXED** In case-sensitive folders, cutting `Report.txt` no longer dims `REPORT.txt` too.
+- **FIXED** In Miller columns with square selection corners (corner rounding 0) and side margins, the highlight behind an open folder's arrow now starts at the arrow and runs to the row's edge, like the selection beside it, instead of floating short of the edge.
 - **FIXED** Each Miller column's divider line now belongs to that column: it moves, resizes, appears and disappears together with it. The last column shows its divider only while its width is animating, so it no longer looks like a border at the edge of the view.
 - **FIXED** Some folder icons could show a black square behind them when zoomed above the largest standard icon size. Windows sometimes keeps a copy of a folder's large preview without transparency; the mod now uses that folder's transparent art instead.
+- **FIXED** Dragging files over a broken item inside an expanded folder (for example a damaged shortcut) no longer drops them into that folder instead. The drop is refused.
+- **FIXED** In case-sensitive folders, where `Report` and `REPORT` can sit side by side, menus, commands and selection checks no longer mix up the two. Selecting files from both folders used to show a menu for the wrong file.
+- **FIXED** The divider between Miller columns can now be dragged with touch or a pen. With touch, a sideways drag that starts near the divider (on the scroll bar or just inside the next column) resizes the column; vertical drags and taps there still go to the scroll bar or the list. Double-tap the divider to fit the column, as a double-click does.
+- **FIXED** A Miller column can no longer be dragged so narrow that only its icon shows. It stops at half the standard column width, which follows text size and zoom.
+- **FIXED** Double-clicking a Miller divider to fit This PC's column now leaves room for the drives' storage bars instead of hiding them. Narrowing the column further by hand still hides the bars.
 
 ## 1.1.40
 - **ADDED** In Miller columns, you can drag the divider between two columns to resize the column before it, and double-click it to fit that column to its names, with the same animation as in Details. The width lasts while the column stays open and is not saved.

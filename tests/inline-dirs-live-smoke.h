@@ -5,6 +5,29 @@
 // view hand-off, the guide tooltip, and stress from rapid or careless use.
 // Every file lives under the private fixture; nothing reaches the user's
 // clipboard, desktop input, Recycle Bin or Explorer windows.
+// A detached selection's Shell IDs resolve on the tab's identity lane: asks
+// for them and pumps this thread as Explorer's loop does (the Shell may call
+// into this apartment meanwhile) until the lane's answer is installed.
+inline void AwaitSelectionIdentities(ViewState& s) {
+    {
+        // Miller: the focused column's selection, as the bridge answers. Explorer's
+        // own confirmed selection has nothing to resolve (its view answers).
+        ShownSelection shown(s);
+        if (shown.Bridged() || NativeSelectionUnconfirmed(s)) InlineIdentitiesSettled(s);
+    }
+    // Also a lookup an action already asked for (a drag or menu in any column).
+    // The lane's result is taken as published (its notification may have been
+    // consumed by a loop that ran meanwhile), then what waited for it runs.
+    while (s.inlineSelectionCache.pending) {
+        ReceiveInlineIdentities(s);
+        if (!s.inlineSelectionCache.pending) break;
+        MSG message{};
+        if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.hwnd == s.hwnd && message.message == kMsgInlineIdentities) ReceiveInlineIdentities(s);
+            else { TranslateMessage(&message); DispatchMessageW(&message); }
+        } else MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
 namespace InlineLive {
 using InlineDirs::MakeFile;
 using InlineDirs::MakeFolder;
@@ -300,11 +323,13 @@ static void TestInlineDirsLiveShellObjects(const std::wstring& fixture) {
         bool first=true;
         for(const auto* item:selection) { SelectWithModifiers(s,live.Row(item),!first,false); first=false; }
         ComPtr<IContextMenu> menu;
+        AwaitSelectionIdentities(s);
         Check(InlineSelectionMenu(s,menu),"no Shell menu for the selection");
         const auto verbs=MenuVerbs(menu.Get());
         for(const auto* verb:{L"delete",L"copy",L"cut",L"properties"})
             Check(HasVerb(verbs,verb),"the selection's menu lacks a standard file command");
         int count=0;
+        AwaitSelectionIdentities(s);
         const auto objects=InlineSelectionDataObject(s,&count);
         Check(objects && count==int(selection.size()),"no data object for the selection");
         auto paths=DropPaths(objects.Get());
@@ -377,6 +402,7 @@ static void TestInlineDirsLiveDelete(const std::wstring& fixture) {
     Regression::Claim(Regression::RecycleBin,"the Shell's delete verb recycles the fixture items");
     // Also on a failure path; never throws from the destructor.
     struct Purge { std::wstring root; ~Purge() { try { RecycledFixtureItems(root,true); } catch(...) {} } } purge{root};
+    AwaitSelectionIdentities(s);
     Check(InvokeInlineSelectionCommand(s,"delete",CMIC_MASK_FLAG_NO_UI),"Shell delete was not invoked");
     Check(Eventually([&] {live.Pump(); return !std::filesystem::exists(live.Path(L"alpha\\a.txt")) &&
         !std::filesystem::exists(live.Path(L"alpha\\sub\\deep.txt")) && !std::filesystem::exists(live.Path(L"gamma")) &&
@@ -496,6 +522,56 @@ static void TestInlineDirsLiveDrop(const std::wstring& fixture) {
     std::cout<<"PASS: drops onto child folders and child files land in their own folders; holding a drag opens a folder\n";
 }
 
+// A drop over an inline file goes to the file's folder only when the file
+// takes no drops (the Shell answers E_NOTIMPL, as for a plain text file). An
+// item whose drop handler fails to start (a corrupt shortcut: the Shell's
+// shortcut handler answers E_FAIL) refuses the drop instead of sending it to
+// the folder (audit 1.1.40 #25). Judged by the effect the bridge reports.
+static void TestInlineDirsLiveFailedItemDropRefused(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=MakeTree(fixture,L"live-drop-failed");
+    {
+        std::ofstream corrupt(std::filesystem::path(JoinPath(root,L"alpha\\broken.lnk")),std::ios::binary);
+        corrupt<<"not a shortcut";
+    }
+    const auto outside=JoinPath(fixture,L"live-drop-failed-source");
+    MakeFolder(outside);
+    const auto payload=JoinPath(outside,L"payload.txt");
+    MakeFile(payload);
+    Live live(root,4);
+    auto& s=live.state;
+    InitializeShellDragDrop(s);
+    Check(s.shellDropBridge!=nullptr,"PRECONDITION: drop target unavailable");
+    live.Open(L"alpha");
+    Check(live.Row(L"alpha\\broken.lnk")>=0 && live.Row(L"alpha\\a.txt")>=0,"PRECONDITION: alpha's files are not listed");
+    ComPtr<IShellItem> item;
+    Check(SUCCEEDED(SHCreateItemFromParsingName(payload.c_str(),nullptr,IID_PPV_ARGS(&item))),"PRECONDITION: payload item");
+    ComPtr<IDataObject> objects;
+    Check(SUCCEEDED(item->BindToHandler(nullptr,BHID_DataObject,IID_PPV_ARGS(&objects))),"PRECONDITION: payload data object");
+    const auto over=[&](const std::wstring& relative) {
+        const int row=live.Row(relative);
+        const auto shown=LayoutItem(s,LayoutRowVisual(s,row,1.f));
+        POINT point{LONG((shown.text.left+shown.text.right)*.5f),LONG((shown.text.top+shown.text.bottom)*.5f)};
+        if(s.rtlLayout) point.x=LONG(s.paintWidth)-point.x;
+        ClientToScreen(s.hwnd,&point);
+        return POINTL{point.x,point.y};
+    };
+    auto& target=*s.shellDropBridge.Get();
+    const auto effectOver=[&](const wchar_t* relative) {
+        DWORD effect=DROPEFFECT_COPY;
+        Check(SUCCEEDED(target.DragEnter(objects.Get(),0,over(relative),&effect)),"drag enter");
+        effect=DROPEFFECT_COPY;
+        target.DragOver(0,over(relative),&effect);
+        target.DragLeave();
+        return effect;
+    };
+    Check(effectOver(L"alpha\\a.txt")!=DROPEFFECT_NONE,"PRECONDITION: a plain file no longer passes the drop to its folder");
+    const DWORD broken=effectOver(L"alpha\\broken.lnk");
+    if(broken!=DROPEFFECT_NONE) std::cout<<"CASE effect over the corrupt shortcut="<<broken<<std::endl;
+    Check(broken==DROPEFFECT_NONE,"a drop over an item whose handler failed was offered to its folder");
+    std::cout<<"PASS: a drop over an item whose handler failed is refused, not sent to its folder\n";
+}
+
 // Back/Up into a folder left with expanded folders reopens them and selects
 // the folder the user came from, at once from the cache; repeated
 // round trips, collapsing everything and turning the option off all hold.
@@ -558,11 +634,14 @@ static void TestInlineDirsLiveNativeHandoff(const std::wstring& fixture) {
     live.Open(L"alpha"); live.Open(L"gamma");
     // Mixed origins: no hand-off.
     live.SelectOnly({L"alpha\\a.txt",L"gamma\\c.txt"});
+    AwaitSelectionIdentities(s);
     Check(!PrepareNativeInlineReveal(s) && !s.nativeRevealFolder,"a mixed-origin selection prepared a hand-off");
     live.SelectOnly({L"alpha\\a.txt",L"zeta.txt"});
+    AwaitSelectionIdentities(s);
     Check(!PrepareNativeInlineReveal(s),"a selection with a root row prepared a hand-off");
     // One folder: hand off.
     live.SelectOnly({L"alpha\\a.txt",L"alpha\\b.txt"});
+    AwaitSelectionIdentities(s);
     Check(PrepareNativeInlineReveal(s),"a single-folder child selection did not prepare a hand-off");
     s.visible=false; // As SetActive does when switching to the native view.
     live.host.sink->navigationComplete=false;

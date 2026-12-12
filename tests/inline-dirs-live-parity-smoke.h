@@ -416,6 +416,7 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
                 SelectionLogFixture::Session session(lines);
                 struct Scope { const bool perf=g_perf.exchange(true); ~Scope() {g_perf=perf; SelectionLogFixture::prefix=nullptr;} } scope;
                 SelectionLogFixture::prefix=L"[GPU tree] command";
+                AwaitSelectionIdentities(s);
                 if(InvokeInlineSelectionCommand(s,"paste",kQuiet)) return;
             }
             const bool busy=std::any_of(lines.begin(),lines.end(),[](const std::wstring& line) {
@@ -425,6 +426,7 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
         for(const auto& line:lines) std::cout<<"PARITY mod: "<<Narrow(line)<<std::endl;
         // GAP report: Explorer's own menu object for the same target and verb.
         ComPtr<IContextMenu> menu;
+        AwaitSelectionIdentities(s);
         Check(InlineSelectionMenu(s,menu),"the target folder's menu");
         HMENU popup=CreatePopupMenu();
         menu->QueryContextMenu(popup,0,1,0x7FFF,CMF_NORMAL);
@@ -438,6 +440,7 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
     };
     // Copy from one expanded folder, paste onto a folder nested in another.
     live.SelectOnly({L"alpha\\a.txt"});
+    AwaitSelectionIdentities(s);
     Check(InvokeInlineSelectionCommand(s,"copy",kQuiet),"Copy was not run");
     if(const auto held=clipboard(); held!=lowered({L"alpha\\a.txt"})) {
         ComPtr<IDataObject> probe;
@@ -457,6 +460,7 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
     live.Settled([&] {return live.Row(L"gamma\\inner\\a.txt")>=0;},"the copied item's row did not appear");
     // Cut two items of different folders, paste onto another expanded folder's subfolder.
     live.SelectOnly({L"alpha\\b.txt",L"gamma\\c.txt"});
+    AwaitSelectionIdentities(s);
     Check(InvokeInlineSelectionCommand(s,"cut",kQuiet),"Cut was not run");
     Check(clipboard()==lowered({L"alpha\\b.txt",L"gamma\\c.txt"}),"the Shell's Cut did not put exactly the cut items on the clipboard");
     paste(L"alpha\\sub");

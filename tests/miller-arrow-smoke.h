@@ -212,6 +212,41 @@ static void TestMillerDividerDragResizes(const std::wstring& fixture) {
     std::cout<<"PASS: a Miller divider drag resizes the column before it\n";
 }
 
+// Dragging a Miller divider far toward its column stops at half the shared
+// column width (the width every column has before it is sized), not at a
+// sliver that shows only the icon; the column then widens again freely.
+static void TestMillerDividerMinimumWidth(const std::wstring& fixture) {
+    const auto root=MillerStripFixture::Tree(fixture,L"miller-divider-min");
+    {
+        const bool previous=g_millerColumns.exchange(true);
+        struct Restore { bool value; ~Restore() { g_millerColumns=value; } } restore{previous};
+        AnimationClockFixture::Freeze clock;
+        InlineLive::Live live(root,2);
+        auto& s=live.state;
+        MillerDividerFixture::Open(live);
+        Check(s.miller.columns[0].userWidth==0.f,"PRECONDITION: column 0 is already sized");
+        const float shared=s.miller.columns[0].width;
+        const POINT at=MillerDividerFixture::Divider(s);
+        const LONG distance=Scale96(2000,ViewDpi(s));
+        const LONG to=at.x+(s.rtlLayout ? distance : -distance);
+        OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(at.x,at.y));
+        OverlayProc(s.hwnd,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(to,at.y));
+        OverlayProc(s.hwnd,WM_LBUTTONUP,0,MAKELPARAM(to,at.y));
+        const float narrowest=s.miller.columns[0].width;
+        if(std::fabs(narrowest-std::ceil(shared*.5f))>1.f)
+            std::cout<<"CASE shared="<<shared<<" narrowest="<<narrowest<<std::endl;
+        Check(std::fabs(narrowest-std::ceil(shared*.5f))<=1.f,"a Miller column did not stop at half the shared width");
+        const POINT back=MillerDividerFixture::Divider(s);
+        const LONG wider=Scale96(30,ViewDpi(s));
+        const LONG out=back.x+(s.rtlLayout ? -wider : wider);
+        OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(back.x,back.y));
+        OverlayProc(s.hwnd,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(out,back.y));
+        OverlayProc(s.hwnd,WM_LBUTTONUP,0,MAKELPARAM(out,back.y));
+        Check(std::fabs(s.miller.columns[0].width-(narrowest+float(wider)))<=1.f,"a Miller column at its minimum did not widen again");
+    }
+    std::cout<<"PASS: a Miller column narrows to half the shared width and no further\n";
+}
+
 // Double-clicking the divider fits the column before it to its names: the
 // longest name shows whole (its DirectWrite width in the view's text format).
 static void TestMillerDividerDoubleClickFits(const std::wstring& fixture) {
@@ -299,59 +334,74 @@ static void TestMillerOpenFolderShrinksBesideSelection(const std::wstring& fixtu
     std::cout<<"PASS: a Miller column's open folder shrinks to its chevron beside the selection\n";
 }
 
-// With square selections (List view corner rounding 0) a selection runs edge
-// to edge, past the side margins; the open folder's chevron square still
-// sits on its chevron, inside the margin: its end is the column's end less
-// the side margin. Pixels of the view's own Paint, the selection in a known
-// color; the margin from the option and the DPI alone.
-static void TestMillerOpenFolderSquareInsideMargin(const std::wstring& fixture) {
-    const auto root=MillerStripFixture::Tree(fixture,L"miller-square-margin");
-    OptionEffects::Settings settings;
-    settings.Set(L"Columns.millerColumns",L"1");
-    settings.Set(L"Selection.selectionColor",L"#00C800");
-    settings.Set(L"Selection.selectionOpacity",L"100");
-    settings.Set(L"Selection.selectionRadius",L"0");
-    settings.Set(L"Appearance.edgeMargin",L"24");
-    LoadSettings();
-    AnimationClockFixture::Freeze clock;
-    InlineLive::Live live(root,2);
-    auto& s=live.state;
-    MillerDividerFixture::Open(live);
-    const int alpha=MillerStripFixture::RowIn(s,0,L"alpha"), zeta=MillerStripFixture::RowIn(s,0,L"zeta.txt");
-    Check(alpha>=0 && zeta>=0 && s.millerPathRow==alpha,"PRECONDITION: alpha is not column 0's open folder");
-    {
-        POINT at{};
+// The open folder's chevron square beside the selection, with side margins.
+// Square selections (corner rounding 0) run edge to edge past the margins:
+// the square then reaches that same edge (the selected row's, measured), from
+// where it starts on the chevron. Rounded selections stay inside the margin,
+// and so does the square: it ends at the column's end less the margin.
+// Pixels of the view's own Paint, the selection in a known color; the margin
+// from the option and the DPI alone.
+static void TestMillerOpenFolderSquareMargin(const std::wstring& fixture) {
+    for(const int radius:{0,4}) {
+        Regression::Scope scope(radius ? "rounded selections" : "square selections");
+        const auto root=MillerStripFixture::Tree(fixture,radius ? L"miller-square-rounded" : L"miller-square-margin");
+        OptionEffects::Settings settings;
+        settings.Set(L"Columns.millerColumns",L"1");
+        settings.Set(L"Selection.selectionColor",L"#00C800");
+        settings.Set(L"Selection.selectionOpacity",L"100");
+        settings.Set(L"Selection.selectionRadius",std::to_wstring(radius).c_str());
+        settings.Set(L"Appearance.edgeMargin",L"24");
+        LoadSettings();
+        AnimationClockFixture::Freeze clock;
+        InlineLive::Live live(root,2);
+        auto& s=live.state;
+        MillerDividerFixture::Open(live);
+        const int alpha=MillerStripFixture::RowIn(s,0,L"alpha"), zeta=MillerStripFixture::RowIn(s,0,L"zeta.txt");
+        Check(alpha>=0 && zeta>=0 && s.millerPathRow==alpha,"PRECONDITION: alpha is not column 0's open folder");
         {
-            ColumnBinding bound(s,0,true);
-            const auto item=LayoutItem(s,LayoutRowVisual(s,zeta,1.f));
-            const float x=(item.text.left+item.text.right)*.5f;
-            at=ListToClient(s,POINT{LONG(s.rtlLayout ? s.paintWidth-x : x),LONG((item.cell.top+item.cell.bottom)*.5f)});
+            POINT at{};
+            {
+                ColumnBinding bound(s,0,true);
+                const auto item=LayoutItem(s,LayoutRowVisual(s,zeta,1.f));
+                const float x=(item.text.left+item.text.right)*.5f;
+                at=ListToClient(s,POINT{LONG(s.rtlLayout ? s.paintWidth-x : x),LONG((item.cell.top+item.cell.bottom)*.5f)});
+            }
+            OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(at.x,at.y));
+            OverlayProc(s.hwnd,WM_LBUTTONUP,0,MAKELPARAM(at.x,at.y));
         }
-        OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(at.x,at.y));
-        OverlayProc(s.hwnd,WM_LBUTTONUP,0,MAKELPARAM(at.x,at.y));
+        live.Settle("the click did not settle");
+        Check(s.millerPathCollapsed,"PRECONDITION: the open folder's highlight did not shrink beside the selection");
+        MillerStripFixture::Advance(s,1.5);
+        Check(MillerPathCollapse(s)==1.f,"PRECONDITION: the shrink did not finish");
+        ChevronInk::Frame shot(s);
+        // A row's middle line, in client pixels.
+        const auto middle=[&](int row) {
+            ColumnBinding bound(s,0,true);
+            const auto item=LayoutItem(s,LayoutRowVisual(s,row,1.f));
+            return (float(ListToClient(s,POINT{0,LONG(item.cell.top)}).y)+float(ListToClient(s,POINT{0,LONG(item.cell.bottom)}).y))*.5f;
+        };
+        // Column 0 alone: its last whole pixel, short of column 1.
+        const float start=MillerColumnOriginX(s,0), end=std::floor(start+s.miller.columns[0].width)-1.f;
+        const auto span=[&](float y) {
+            float left=-1.f,right=-1.f;
+            for(float x=start;x<end;x+=1.f)
+                if(ChevronInk::Tinted(shot.pixels,shot.width,D2D1::RectF(x,y-1.f,x+1.f,y+1.f))) { if(left<0.f) left=x; right=x; }
+            return std::pair{left,right};
+        };
+        const auto [squareLeft,squareRight]=span(middle(alpha));
+        const auto [rowLeft,rowRight]=span(middle(zeta));
+        Check(squareRight>=0.f && rowRight>=0.f,"PRECONDITION: the square or the selection did not draw");
+        const float inside=end-float(Scale96(24,ViewDpi(s)));
+        const float expected=radius ? inside : rowRight;
+        if(squareRight<expected-3.f || squareRight>expected+1.f)
+            std::cout<<"CASE square "<<squareLeft<<".."<<squareRight<<", expected end "<<expected<<", row ends "<<rowRight<<std::endl;
+        Check(squareRight<=expected+1.f && squareRight>=expected-3.f,radius ?
+            "a rounded selection's open-folder square left the side margin" :
+            "a square selection's open-folder square stops short of the row's edge");
+        // It still starts on the chevron: about a row's height before the margin.
+        Check(squareLeft<inside-4.f && squareLeft>rowLeft+4.f,"the open folder's square does not start on its chevron");
     }
-    live.Settle("the click did not settle");
-    Check(s.millerPathCollapsed,"PRECONDITION: the open folder's highlight did not shrink beside the selection");
-    MillerStripFixture::Advance(s,1.5);
-    Check(MillerPathCollapse(s)==1.f,"PRECONDITION: the shrink did not finish");
-    ChevronInk::Frame shot(s);
-    float top=0.f,bottom=0.f;
-    {
-        ColumnBinding bound(s,0,true);
-        const auto item=LayoutItem(s,LayoutRowVisual(s,alpha,1.f));
-        top=float(ListToClient(s,POINT{0,LONG(item.cell.top)}).y); bottom=float(ListToClient(s,POINT{0,LONG(item.cell.bottom)}).y);
-    }
-    // Column 0 alone: its last whole pixel, short of column 1.
-    const float start=MillerColumnOriginX(s,0), end=std::floor(start+s.miller.columns[0].width)-1.f;
-    const float expected=end-float(Scale96(24,ViewDpi(s)));
-    float rightmost=-1.f;
-    for(float x=start;x<end;x+=1.f)
-        if(ChevronInk::Tinted(shot.pixels,shot.width,D2D1::RectF(x,(top+bottom)*.5f-1.f,x+1.f,(top+bottom)*.5f+1.f))) rightmost=x;
-    if(rightmost<expected-3.f || rightmost>expected+1.f)
-        std::cout<<"CASE square ends at "<<rightmost<<", expected "<<expected<<" (column "<<start<<".."<<end<<")"<<std::endl;
-    Check(rightmost>=0.f,"PRECONDITION: the open folder's square did not draw");
-    Check(rightmost<=expected+1.f && rightmost>=expected-3.f,"the open folder's square is not on its chevron inside the side margin");
-    std::cout<<"PASS: the open folder's square stays on its chevron with square selections and side margins\n";
+    std::cout<<"PASS: the open folder's square reaches the edge with square selections and stays inside the margin with rounded ones\n";
 }
 
 // Each Miller column has its own divider at its end, drawn with it. The last

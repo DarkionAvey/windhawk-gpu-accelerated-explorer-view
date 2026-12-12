@@ -64,9 +64,14 @@ inline DWORD DragTo(Live& live,POINT from,POINT to) {
     };
     const POINT moved{from.x+GetSystemMetrics(SM_CXDRAG)+2,from.y+GetSystemMetrics(SM_CYDRAG)+2};
     TouchFixture::promoted=true;
+    // The button stays held until the release below; the drop happens at `to`.
+    PointerFixture::Session pointer;
+    PointerFixture::At(s.hwnd,to);
     const unsigned before=TouchFixture::drags;
     OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,At(from));
     OverlayProc(s.hwnd,WM_MOUSEMOVE,MK_LBUTTON,At(moved));
+    // The drag starts once the items' Shell IDs arrive from the identity lane.
+    AwaitSelectionIdentities(s);
     OverlayProc(s.hwnd,WM_LBUTTONUP,0,At(moved));
     TouchFixture::duringDrag={};
     Check(TouchFixture::drags==before+1,"pressing and moving an item did not start a drag");

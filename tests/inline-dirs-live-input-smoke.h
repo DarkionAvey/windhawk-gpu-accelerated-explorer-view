@@ -277,6 +277,7 @@ static void TestInlineDirsLiveParityDragOut(const std::wstring& fixture) {
         std::string label; for(const auto* item:selection) label+=Narrow(item)+" ";
         Regression::Scope scope("drag "+label);
         SelectList(live,selection);
+        AwaitSelectionIdentities(s);
         // Press on a selected item's name and move past the drag threshold.
         const POINT from=NamePoint(live,selection.front());
         const POINT to{from.x+GetSystemMetrics(SM_CXDRAG)+2,from.y+GetSystemMetrics(SM_CYDRAG)+2};
@@ -366,6 +367,7 @@ static void TestInlineDirsLiveParityFileKeys(const std::wstring& fixture) {
     Check(SetWindowSubclass(live.host.frame,Watch::Owner,7,reinterpret_cast<DWORD_PTR>(&asked)),"confirmation observer");
     live.SelectOnly({L"alpha\\a.txt",L"gamma\\c.txt"});
     FocusFixture::focus=s.nativeHwnd;
+    AwaitSelectionIdentities(s);
     Check(key(VK_DELETE,true),"Shift+Delete on a selection inside expanded folders was not handled");
     RemoveWindowSubclass(live.host.frame,Watch::Owner,7);
     if(!asked.empty()) std::cout<<"NOTE: the Shell showed a dialog: "<<Narrow(asked)<<std::endl;
@@ -572,7 +574,7 @@ static void TestInlineDirsLiveParityTouch(const std::wstring& fixture) {
     // button release into WM_CONTEXTMENU on this window (touch-input's Owner).
     const auto owner=+[](HWND hwnd,UINT message,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR)->LRESULT {
         if((message==WM_TIMER && wp==kTouchHoldTimerId) || message==kMsgTouchDrag || message==WM_CAPTURECHANGED ||
-            message==WM_CONTEXTMENU) return OverlayProc(hwnd,message,wp,lp);
+            message==WM_CONTEXTMENU || message==kMsgInlineIdentities) return OverlayProc(hwnd,message,wp,lp);
         return DefSubclassProc(hwnd,message,wp,lp);
     };
     Check(SetWindowSubclass(s.hwnd,owner,9,0),"overlay touch procedure");
@@ -599,6 +601,7 @@ static void TestInlineDirsLiveParityTouch(const std::wstring& fixture) {
         Held(s);
         input.Next(); input.Send(s,{input.Packet(s,input.primary,point,up)});
         Pump(s); live.Settle("hold");
+        AwaitSelectionIdentities(s); // The held item's menu opens once its Shell ID arrives.
         Check(MenuFixture::calls>0,"press and hold did not ask for the item's menu");
         Check(s.selectedFlags[size_t(live.Row(item))],"the held item is not the menu's selection");
     }
@@ -642,4 +645,53 @@ static void TestInlineDirsLiveParityZoom(const std::wstring& fixture) {
         Check(step>width(a.icon) && std::fabs(step-next)<.01f,"indentation is not one equal level per depth");
     }
     std::cout<<"PASS: items inside expanded folders keep the open folder's row, icon and text size and one level per depth at every zoom and with Compact rows\n";
+}
+
+// Pressing an item inside an expanded folder and dragging it at once: its
+// Shell ID is not looked up on Explorer's thread (a slow share would freeze
+// it). The drag starts when the identity lane answers, while the button is
+// still held; a button released before then starts none.
+static void TestInlineDragWaitsForIdentities(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=MakeTree(fixture,L"live-drag-identities");
+    ModifierFixture::Session modifiers;
+    TouchFixture::Session drags;
+    PointerFixture::Session pointer;
+    Live live(root,4);
+    FocusFixture::Session focus(live.host.frame,live.state.hwnd);
+    auto& s=live.state;
+    InitializeShellDragDrop(s);
+    Check(s.shellOleInitialized,"PRECONDITION: drag and drop unavailable");
+    live.Open(L"alpha");
+    for(const bool held:{true,false}) {
+        Regression::Scope scope(held ? "button held" : "button released");
+        const wchar_t* pressed=held ? L"alpha\\a.txt" : L"alpha\\b.txt"; // Each one not looked up yet.
+        live.SelectOnly({L"zeta.txt"});
+        AwaitSelectionIdentities(s);
+        const POINT from=NamePoint(live,pressed);
+        const POINT to{from.x+GetSystemMetrics(SM_CXDRAG)+2,from.y+GetSystemMetrics(SM_CYDRAG)+2};
+        PointerFixture::At(s.hwnd,to);
+        PointerFixture::held=true;
+        TouchFixture::promoted=true; TouchFixture::dragPaths.clear();
+        const unsigned before=TouchFixture::drags;
+        OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,At(from));
+        OverlayProc(s.hwnd,WM_MOUSEMOVE,MK_LBUTTON,At(to));
+        Check(SelectedRows(live)==std::vector<std::wstring>{pressed},"PRECONDITION: the pressed item is the selection");
+        std::vector<OwnedPidl> items;
+        Check(!InlineSelectionPidls(s,items),"the pressed item's Shell ID was looked up on Explorer's thread");
+        Check(TouchFixture::drags==before,"a drag started without the item's Shell ID");
+        PointerFixture::held=held;
+        AwaitSelectionIdentities(s);
+        Check(TouchFixture::drags==before+(held ? 1u : 0u),
+            held ? "the drag did not start once the item's Shell ID arrived" : "a drag started after its button was released");
+        if(held) {
+            Check(TouchFixture::dragPaths.size()==1 && !_wcsicmp(TouchFixture::dragPaths[0].c_str(),live.Path(pressed).c_str()),
+                "the drag carried other items than the pressed one");
+        }
+        OverlayProc(s.hwnd,WM_LBUTTONUP,0,At(to));
+        PointerFixture::held=true;
+        live.Settle("after the drag");
+    }
+    std::cout<<"PASS: an item pressed and dragged inside an expanded folder starts its drag once its Shell ID arrives, "
+        "only while the button is held\n";
 }
