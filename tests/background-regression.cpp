@@ -2090,6 +2090,7 @@ static void TestPreviewInput() {
 #include "miller-ink-smoke.h"
 #include "miller-switch-smoke.h"
 #include "miller-new-smoke.h"
+#include "native-selection-target-smoke.h"
 #include "miller-sequence-smoke.h"
 #include "miller-audit-smoke.h"
 #include "miller-arrangement-save-smoke.h"

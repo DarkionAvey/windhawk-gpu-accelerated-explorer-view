@@ -201,3 +201,36 @@ static void TestSelectionUiWork(const std::wstring& fixture) {
     std::cout<<"PASS: small 1/2/64-item selection resolves on independent tab workers; one initial count plus snapshot/completion fences; unchanged idle avoids repaint; silent equal-count replacement, deferred Delete, empty and navigation cancellation\n";
     TestSelectionUiModeReads();
 }
+
+// A selection larger than the direct limit (64), replaced silently by another
+// of the same size while its worker resolves it (audit 1.1.40 #22): the import
+// must not install the old set. Explorer's own change notice has not been
+// handled yet, so only the members themselves tell the sets apart.
+static void TestLargeSelectionSilentReplacement(const std::wstring& fixture) {
+    PresentationFixture::Tab tab(L"large replacement",120);
+    auto& a=tab.state;
+    auto* native=SelectionUiFixture::Setup(tab,fixture);
+    FocusFixture::Session focus(tab.frame,a.hwnd);
+    ModifierFixture::Session modifiers;
+    std::vector<int> before,after;
+    for(int i=0;i<70;++i) { before.push_back(i); after.push_back(i+40); }
+    SelectionUiFixture::SelectNative(a,*native,before);
+    SelectionUiFixture::Hold held(a.hwnd);
+    Check(CaptureNativeSelection(a,true) && a.pendingNativeSelection,"PRECONDITION: the large selection import did not start");
+    // The capture lane takes Explorer's items in slices on this thread.
+    for(MSG m{}; a.nativeSelectionCaptureJob && PeekMessageW(&m,a.hwnd,kMsgPreparedSelection,kMsgPreparedSelection,PM_REMOVE);)
+        OverlayProc(a.hwnd,m.message,m.wParam,m.lParam);
+    Check(!a.nativeSelectionCaptureJob,"PRECONDITION: the capture did not reach the worker");
+    Check(Eventually([&]{return WaitForSingleObject(SelectionUiFixture::entered,0)==WAIT_OBJECT_0;}),
+        "PRECONDITION: the selection worker did not start");
+    SelectionUiFixture::SelectNative(a,*native,after); // Same size, other items.
+    held.Release(); WaitForPreparedSelection(a);
+    // The completion either takes the captured set as Explorer's selection
+    // (its paths become the import) or marks it stale for a fresh look.
+    const std::wstring oldOnly=a.entries[0].path;
+    const bool tookOld=std::find(a.nativeSelectionPaths.begin(),a.nativeSelectionPaths.end(),oldOnly)!=a.nativeSelectionPaths.end();
+    if(tookOld) std::cout<<"CASE stale import accepted: paths="<<a.nativeSelectionPaths.size()<<" import="<<a.nativeSelectionImportPending<<std::endl;
+    Check(!tookOld && !a.nativeSelectionImportPending,"a same-size replacement was imported as the old large selection");
+    Check(a.nativeSelectionUnsafe && a.nativeSelectionDirty,"the stale capture was not marked for a fresh observation");
+    std::cout<<"PASS: a same-size large replacement is not installed from a stale capture\n";
+}

@@ -299,6 +299,118 @@ static void TestMillerOpenFolderShrinksBesideSelection(const std::wstring& fixtu
     std::cout<<"PASS: a Miller column's open folder shrinks to its chevron beside the selection\n";
 }
 
+// With square selections (List view corner rounding 0) a selection runs edge
+// to edge, past the side margins; the open folder's chevron square still
+// sits on its chevron, inside the margin: its end is the column's end less
+// the side margin. Pixels of the view's own Paint, the selection in a known
+// color; the margin from the option and the DPI alone.
+static void TestMillerOpenFolderSquareInsideMargin(const std::wstring& fixture) {
+    const auto root=MillerStripFixture::Tree(fixture,L"miller-square-margin");
+    OptionEffects::Settings settings;
+    settings.Set(L"Columns.millerColumns",L"1");
+    settings.Set(L"Selection.selectionColor",L"#00C800");
+    settings.Set(L"Selection.selectionOpacity",L"100");
+    settings.Set(L"Selection.selectionRadius",L"0");
+    settings.Set(L"Appearance.edgeMargin",L"24");
+    LoadSettings();
+    AnimationClockFixture::Freeze clock;
+    InlineLive::Live live(root,2);
+    auto& s=live.state;
+    MillerDividerFixture::Open(live);
+    const int alpha=MillerStripFixture::RowIn(s,0,L"alpha"), zeta=MillerStripFixture::RowIn(s,0,L"zeta.txt");
+    Check(alpha>=0 && zeta>=0 && s.millerPathRow==alpha,"PRECONDITION: alpha is not column 0's open folder");
+    {
+        POINT at{};
+        {
+            ColumnBinding bound(s,0,true);
+            const auto item=LayoutItem(s,LayoutRowVisual(s,zeta,1.f));
+            const float x=(item.text.left+item.text.right)*.5f;
+            at=ListToClient(s,POINT{LONG(s.rtlLayout ? s.paintWidth-x : x),LONG((item.cell.top+item.cell.bottom)*.5f)});
+        }
+        OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(at.x,at.y));
+        OverlayProc(s.hwnd,WM_LBUTTONUP,0,MAKELPARAM(at.x,at.y));
+    }
+    live.Settle("the click did not settle");
+    Check(s.millerPathCollapsed,"PRECONDITION: the open folder's highlight did not shrink beside the selection");
+    MillerStripFixture::Advance(s,1.5);
+    Check(MillerPathCollapse(s)==1.f,"PRECONDITION: the shrink did not finish");
+    ChevronInk::Frame shot(s);
+    float top=0.f,bottom=0.f;
+    {
+        ColumnBinding bound(s,0,true);
+        const auto item=LayoutItem(s,LayoutRowVisual(s,alpha,1.f));
+        top=float(ListToClient(s,POINT{0,LONG(item.cell.top)}).y); bottom=float(ListToClient(s,POINT{0,LONG(item.cell.bottom)}).y);
+    }
+    // Column 0 alone: its last whole pixel, short of column 1.
+    const float start=MillerColumnOriginX(s,0), end=std::floor(start+s.miller.columns[0].width)-1.f;
+    const float expected=end-float(Scale96(24,ViewDpi(s)));
+    float rightmost=-1.f;
+    for(float x=start;x<end;x+=1.f)
+        if(ChevronInk::Tinted(shot.pixels,shot.width,D2D1::RectF(x,(top+bottom)*.5f-1.f,x+1.f,(top+bottom)*.5f+1.f))) rightmost=x;
+    if(rightmost<expected-3.f || rightmost>expected+1.f)
+        std::cout<<"CASE square ends at "<<rightmost<<", expected "<<expected<<" (column "<<start<<".."<<end<<")"<<std::endl;
+    Check(rightmost>=0.f,"PRECONDITION: the open folder's square did not draw");
+    Check(rightmost<=expected+1.f && rightmost>=expected-3.f,"the open folder's square is not on its chevron inside the side margin");
+    std::cout<<"PASS: the open folder's square stays on its chevron with square selections and side margins\n";
+}
+
+// Each Miller column has its own divider at its end, drawn with it. The last
+// column's (not draggable: it fills the view) shows only while its width
+// animates: from the animation's first frame to its last, never when settled.
+// The width animation is a real one: Left in the first column closes the
+// columns after it, and that column widens to fill the view.
+// Frames are the view's own Paint at the frozen clock, mid-animation.
+static void TestMillerLastColumnDivider(const std::wstring& fixture) {
+    using namespace ChevronInk;
+    ThemeRegression::Fonts();
+    OptionEffects::Settings settings;
+    settings.Set(L"Columns.millerColumns",L"1");
+    ThemeRegression::Load(settings,
+        L"<theme><element name=\"DrawMillerColumnDivider\" border-width=\"2px\" border-color=\"#00c800\" border-opacity=\"100%\" /></theme>");
+    const auto root=MillerStripFixture::Tree(fixture,L"miller-last-divider");
+    AnimationClockFixture::Freeze clock;
+    InlineLive::Live live(root,2);
+    auto& s=live.state;
+    ApplyTheme(live);
+    MillerDividerFixture::Open(live);
+    size_t last=s.miller.columns.size()-1;
+    // Paints as it is now (Frame would finish the animation first).
+    const auto dividerAtEnd=[&] {
+        StopRowTransition(s);
+        auto swap=std::move(s.swapChain);
+        Paint(s);
+        s.swapChain=std::move(swap);
+        const auto size=s.backbuffer->GetPixelSize();
+        ComPtr<ID2D1Bitmap1> cpu;
+        const auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ|D2D1_BITMAP_OPTIONS_CANNOT_DRAW,s.backbuffer->GetPixelFormat());
+        Check(SUCCEEDED(s.target->CreateBitmap(size,nullptr,0,&props,&cpu)) && SUCCEEDED(cpu->CopyFromBitmap(nullptr,s.backbuffer.Get(),nullptr)),"readback");
+        D2D1_MAPPED_RECT map{}; Check(SUCCEEDED(cpu->Map(D2D1_MAP_OPTIONS_READ,&map)),"map");
+        std::vector<BYTE> pixels(size_t(size.width)*size.height*4);
+        for(UINT32 y=0;y<size.height;++y) memcpy(pixels.data()+size_t(y)*size.width*4,map.bits+y*map.pitch,size.width*4);
+        cpu->Unmap();
+        const float edge=MillerDividerX(s,last), height=float(size.height);
+        return Tinted(pixels,size.width,D2D1::RectF(edge-4.f,height*.5f,edge,height*.5f+40.f))>0;
+    };
+    Check(!dividerAtEnd(),"the settled last column shows a divider");
+    // Left into column 0, then Left again: the columns after it close and
+    // column 0, now the last, widens to fill the view.
+    MillerArrow(s,false);
+    MillerArrow(s,false);
+    Check(s.miller.columns.size()==1,"PRECONDITION: Left in column 0 did not close the columns after it");
+    last=0;
+    const auto& motion=s.miller.columns[last].motion;
+    Check(MillerColumnProgress(s,last)<1.f && std::fabs((motion.toEnd-motion.toStart)-(motion.fromEnd-motion.fromStart))>=.5f,
+        "PRECONDITION: the last column's width is not animating");
+    Check(dividerAtEnd(),"the last column's divider did not show on its width animation's first frame");
+    MillerStripFixture::Advance(s,.5);
+    Check(dividerAtEnd(),"the last column's divider did not stay during its width animation");
+    MillerStripFixture::Advance(s,1.5);
+    FitMillerColumns(s);
+    Check(MillerColumnProgress(s,last)>=1.f,"PRECONDITION: the width animation did not end");
+    Check(!dividerAtEnd(),"the last column's divider stayed after its width settled");
+    std::cout<<"PASS: the last Miller column shows its divider only while its width animates\n";
+}
+
 // A Miller folder's column waits for its listing (item 13): choosing another
 // folder in column 1 of a three-column strip keeps the strip's room (the old
 // column 2 fades in place, column 1 keeps its divider) until the new folder
@@ -336,6 +448,105 @@ static void TestMillerColumnWaitsForListing(const std::wstring& fixture) {
         Check(MillerStripFixture::RowIn(s,2,L"g.txt")>=0,"gamma's column opened without its rows");
     }
     std::cout<<"PASS: a Miller column waits for its folder's listing, keeping the strip's room\n";
+}
+
+// Another folder chosen in the column before a held one replaces that column
+// along it (shared axis Y), as when its listing is immediate: the old column
+// leaves along the column at once, the new one comes in along it once it
+// lists, never across. A folder further down comes up from below, one
+// further up from above. The strip's horizontal scroll stays where it is
+// while the column is held (it does not ease back to the shorter columns
+// and forward again).
+namespace MillerHeldReplace {
+struct Strip {
+    std::wstring root;
+    std::unique_ptr<InlineLive::Live> live;
+    bool previous;
+    AnimationClockFixture::Freeze clock;
+    Strip(const std::wstring& fixture,const wchar_t* name) : previous(g_millerColumns.exchange(true)) {
+        root=MillerStripFixture::Tree(fixture,name);
+        for(const auto* folder:{L"alpha\\aleph",L"alpha\\gamma"}) {
+            InlineLive::MakeFolder(JoinPath(root,folder));
+            InlineLive::MakeFile(JoinPath(root,std::wstring(folder)+L"\\inside.txt"));
+        }
+        live=std::make_unique<InlineLive::Live>(root,2);
+        auto& s=live->state;
+        MillerStripFixture::Strip(*live);
+        OpenMillerFolder(s,0,MillerStripFixture::RowIn(s,0,L"alpha"));
+        live->Settle("alpha did not list");
+        OpenMillerFolder(s,1,MillerStripFixture::RowIn(s,1,L"beta"));
+        live->Settle("beta did not list");
+        Settled();
+        Check(s.miller.columns.size()==3,"PRECONDITION: beta did not open as column 2");
+    }
+    ~Strip() { live.reset(); g_millerColumns=previous; }
+    void Settled() {
+        MillerStripFixture::Advance(live->state,1.5);
+        FitMillerColumns(live->state);
+    }
+    // Chooses `name` in column 1; its folder has not listed yet.
+    void Choose(const wchar_t* name) {
+        auto& s=live->state;
+        const int row=MillerStripFixture::RowIn(s,1,name);
+        Check(row>=0,"PRECONDITION: the folder is not in column 1");
+        OpenMillerFolder(s,1,row);
+        const auto* node=FindInlineTreeScope(s,s.miller.path.back());
+        Check(node && !node->loaded && s.miller.columns.size()==2 && s.miller.heldEnd>0.f,
+            "PRECONDITION: the chosen folder's column was not held for its listing");
+    }
+};
+}
+static void TestMillerHeldReplacementSharedAxis(const std::wstring& fixture) {
+    MillerHeldReplace::Strip strip(fixture,L"miller-held-replace");
+    auto& s=strip.live->state;
+    const float slide=float(Scale96(SharedAxis::kSlideDistance96,ViewDpi(s)));
+    // dir: +1 = the new folder is further down (its column comes up from below).
+    const auto replace=[&](const wchar_t* name,int dir) {
+        Regression::Scope scope(dir>0 ? "further down" : "further up");
+        const std::wstring old=s.miller.columns[2].scope;
+        strip.Choose(name);
+        const auto gone=std::find_if(s.miller.leaving.begin(),s.miller.leaving.end(),[&](const auto& l) {return l.column.scope==old;});
+        Check(gone!=s.miller.leaving.end(),"the replaced column did not leave");
+        const auto& out=gone->column.motion;
+        if(std::fabs(out.toOffsetY+dir*slide)>.5f || std::fabs(out.toStart-out.fromStart)>.5f)
+            std::cout<<"CASE leaving dx="<<(out.toStart-out.fromStart)<<" dy="<<out.toOffsetY<<" slide="<<slide<<std::endl;
+        Check(std::fabs(out.toStart-out.fromStart)<.5f && std::fabs(out.toEnd-out.fromEnd)<.5f,"the replaced column left across the strip");
+        Check(std::fabs(out.toOffsetY+dir*slide)<.5f,"the replaced column did not leave along the column, away from the new folder");
+        strip.live->Settle("the chosen folder did not list");
+        Check(s.miller.columns.size()==3 && s.miller.heldEnd==0.f,"PRECONDITION: the chosen folder's column did not open");
+        const auto& in=s.miller.columns[2].motion;
+        const bool across=std::fabs(in.fromStart-in.toStart)>.5f || std::fabs(in.fromEnd-in.toEnd)>.5f;
+        if(std::fabs(in.fromOffsetY-dir*slide)>.5f || across)
+            std::cout<<"CASE entering across="<<across<<" fromStart="<<in.fromStart<<" toStart="<<in.toStart<<" dy="<<in.fromOffsetY<<std::endl;
+        Check(!across,"the new column came in across the strip");
+        Check(std::fabs(in.fromOffsetY-dir*slide)<.5f,"the new column did not come in along the column from the chosen folder's side");
+        strip.Settled();
+    };
+    replace(L"gamma",1);
+    replace(L"aleph",-1);
+    std::cout<<"PASS: a held Miller column replaces the old one along the column, in the list's direction\n";
+}
+static void TestMillerHeldReplacementKeepsScroll(const std::wstring& fixture) {
+    MillerHeldReplace::Strip strip(fixture,L"miller-held-scroll");
+    auto& s=strip.live->state;
+    RECT full{}; FullClientRect(s,&full);
+    const float viewport=float(full.right-full.left);
+    // Column 1 as wide as the view: the strip runs past it, scrolled to its end.
+    s.miller.columns[1].userWidth=viewport;
+    FitMillerColumns(s);
+    const float limit=s.miller.stripWidth-viewport;
+    Check(limit>1.f,"PRECONDITION: the strip is not wider than the view");
+    SetHorizontalScroll(s,limit);
+    Check(std::fabs(s.horizontalScroll-limit)<.5f,"PRECONDITION: the strip did not scroll to its end");
+    strip.Choose(L"gamma");
+    FitMillerColumns(s);
+    if(std::fabs(s.horizontalTarget-limit)>.5f) std::cout<<"CASE target="<<s.horizontalTarget<<" scroll="<<s.horizontalScroll<<" limit="<<limit<<std::endl;
+    Check(std::fabs(s.horizontalScroll-limit)<.5f && std::fabs(s.horizontalTarget-limit)<.5f,
+        "the strip's scroll moved while the new column was held");
+    strip.live->Settle("gamma did not list");
+    FitMillerColumns(s);
+    Check(std::fabs(s.horizontalTarget-limit)<.5f,"the strip's scroll moved when the held column came in");
+    std::cout<<"PASS: a held Miller column keeps the strip's horizontal scroll\n";
 }
 
 // Explorer's selection queries answer for the focused Miller column even when

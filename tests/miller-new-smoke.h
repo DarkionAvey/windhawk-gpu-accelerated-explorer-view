@@ -221,6 +221,107 @@ static void TestMillerColumnMenuWindow(const std::wstring& fixture) {
     std::cout << "PASS: only the column menu's own window keeps the column's folder\n";
 }
 
+// CDefView's popup call for a column's menu shows a classic menu inside the
+// call (the classic menu in use, or Show more options) and the user cancels
+// it: a real TrackPopupMenuEx menu, closed by EndMenu once Windows' menu loop
+// idles (WM_ENTERIDLE). The column's menu is then over (audit 1.1.40 #6, #8):
+// no later request, popup or classic menu of the thread gets its folder.
+namespace MillerClassicPopup {
+inline HWND visibleClassic = nullptr;
+inline LRESULT CALLBACK Owner(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_ENTERIDLE && wParam == MSGF_MENU) {
+        visibleClassic = FindWindowW(L"#32768", nullptr);
+        EndMenu(); // The user's Escape.
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+// Explorer's popup step, substituted: its classic menu, cancelled.
+inline HRESULT ShowCancelled(void*, IUnknown*, UINT, POINT point, int) {
+    static const ATOM atom = [] {
+        WNDCLASSW wc{}; wc.lpfnWndProc = Owner; wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"MillerClassicPopupOwner"; return RegisterClassW(&wc);
+    }();
+    Check(atom != 0, "PRECONDITION: classic menu owner class");
+    const HWND owner = CreateWindowExW(WS_EX_TOOLWINDOW, L"MillerClassicPopupOwner", L"", WS_POPUP,
+        -32000, -32000, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    HMENU popup = CreatePopupMenu();
+    AppendMenuW(popup, MF_STRING, 1, L"item");
+    const BOOL chosen = TrackPopupMenuEx(popup, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, owner, nullptr);
+    DestroyMenu(popup); DestroyWindow(owner);
+    Check(!chosen && visibleClassic, "PRECONDITION: the classic menu was not shown and cancelled");
+    return S_OK;
+}
+} // namespace MillerClassicPopup
+static void TestMillerColumnClassicPopup(const std::wstring& fixture, bool showMoreOptions) {
+    using namespace MillerNew;
+    MillerMenu::Strip strip(fixture, showMoreOptions ? L"miller-classic-more" : L"miller-classic-direct", true);
+    auto& s = strip.s;
+    ActivateMillerColumn(s, 2);
+    POINT screen = strip.Point(1, nullptr);
+    Check(MapUiPoint(s.hwnd, nullptr, screen), "PRECONDITION: map the point to the screen");
+    BindNativeViewInput(s.nativeHwnd, s.hwnd);
+    struct Unbind { HWND native, overlay; ~Unbind() { UnbindNativeViewInput(native, overlay); } }
+        unbind{s.nativeHwnd, s.hwnd};
+    MillerMenuWindow::frame = s.frameHwnd;
+    struct Presenter { InvokeMenuPresenter_t previous = std::exchange(g_invokeMenuPresenterOriginal, &MillerMenuWindow::Present);
+        ~Presenter() { g_invokeMenuPresenterOriginal = previous; } } presenter;
+    struct Popup { DefViewPopup_t previous = std::exchange(g_defViewPopupOriginal, &MillerClassicPopup::ShowCancelled);
+        ~Popup() { g_defViewPopupOriginal = previous; } } popupStep;
+    MillerClassicPopup::visibleClassic = nullptr;
+    const auto answer = [&] {
+        ComPtr<IFolderView> view; ComPtr<IPersistFolder2> folder; PIDLIST_ABSOLUTE current = nullptr;
+        std::wstring path;
+        if (SUCCEEDED(s.folderView.As(&view)) && ColumnMenuViewFolder(view.Get(), IID_PPV_ARGS(&folder)) == S_OK &&
+            folder && SUCCEEDED(folder->GetCurFolder(&current))) { path = PathOf(current); CoTaskMemFree(current); }
+        return path;
+    };
+    ComPtr<IContextMenu> items; ComPtr<IShellView> shell;
+    Check(SUCCEEDED(s.folderView.As(&shell)) && SUCCEEDED(shell->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&items))),
+        "PRECONDITION: the view's menu");
+    MenuFixture::Session menu(s.hwnd);
+    std::wstring during;
+    MenuFixture::during = [&] {
+        if (showMoreOptions) {
+            // Windows 11's menu is shown; the popup step after Show more
+            // options comes later, from that menu.
+            NoteColumnMenuPopup(items.Get());
+            InvokeMenuPresenterHook(nullptr, nullptr, 0, {}, {}, {});
+        } else {
+            // The classic menu in use: CDefView's popup step shows it directly.
+            DefViewPopupHook(nullptr, items.Get(), 0, screen, 0);
+        }
+    };
+    OverlayProc(s.hwnd, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(s.hwnd), MAKELPARAM(screen.x, screen.y));
+    Check(MenuFixture::calls == 1, "PRECONDITION: the column's menu was not requested");
+    if (showMoreOptions) {
+        Check(MillerMenuWindow::shown && ColumnMenuOwner() == &s, "PRECONDITION: Windows 11's column menu was not shown");
+        NoteColumnMenuWindow(s, MillerMenuWindow::shown);
+        ShowWindow(MillerMenuWindow::shown, SW_HIDE); // Show more options closes it.
+        // Windows 11's menu has the view build its classic menu
+        // (ColumnMenuClassicRequest, from that menu's module): then the
+        // popup step shows it.
+        t_columnMenu.classic = t_columnMenu.repost = true;
+        during = answer();
+        DefViewPopupHook(nullptr, items.Get(), 0, screen, 0);
+    }
+    const bool recordEnded = ColumnMenuOwner() == nullptr;
+    const std::wstring afterCancel = answer();
+    // An unrelated classic menu of the thread afterwards (a header menu).
+    const HWND classic = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"#32768", L"", WS_POPUP,
+        -32000, -32000, 100, 100, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(classic != nullptr, "PRECONDITION: a classic menu window");
+    ShowWindow(classic, SW_SHOWNA);
+    const std::wstring afterClassic = answer();
+    DestroyWindow(classic);
+    if (MillerMenuWindow::shown) { DestroyWindow(MillerMenuWindow::shown); MillerMenuWindow::shown = nullptr; }
+    EndColumnMenu();
+    if (showMoreOptions) Check(SamePath(during, strip.Path(L"alpha")), "PRECONDITION: Show more options did not build as the column's menu");
+    Check(recordEnded, "the column's menu was still open after its classic menu was cancelled");
+    Check(afterCancel.empty(), "after the classic menu was cancelled, the view still answered with the column's folder");
+    Check(afterClassic.empty(), "an unrelated classic menu got the column's folder");
+    std::cout << "PASS: a cancelled classic column menu ends the column's menu\n";
+}
+
 // A change of the column in use calls the window's command bar again (it
 // evaluates New only on navigation), once per change, with the column it
 // describes; the adapter is recorded for every tab of its thread.

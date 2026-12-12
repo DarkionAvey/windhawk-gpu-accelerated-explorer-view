@@ -176,3 +176,59 @@ static void TestInlineDirsLiveRenameEditedItemRemoved(const std::wstring& fixtur
     live.CheckConsistent("after the edited item was removed");
     std::cout<<"PASS: removing the edited item inside an expanded folder closes the field; unrelated removals do not\n";
 }
+
+// A set's rename and the classic menu's Rename act on the set they were
+// opened for (audit 1.1.40 #27, #3). The selection changes meanwhile (as a
+// Shell notification or another input does) while keeping the edited row:
+// nothing is renamed, and Rename from the menu opens no editor.
+static void TestInlineDirsLiveRenameSelectionChanged(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=MakeTree(fixture,L"live-rename-changed");
+    Live live(root,4);
+    auto& s=live.state;
+    live.Open(L"alpha"); live.Open(L"gamma");
+    const auto unchanged=[&] {
+        return std::filesystem::exists(live.Path(L"alpha\\a.txt")) && std::filesystem::exists(live.Path(L"alpha\\b.txt")) &&
+            std::filesystem::exists(live.Path(L"gamma\\c.txt"));
+    };
+    {
+        Regression::Scope scope("set rename");
+        live.SelectOnly({L"alpha\\a.txt",L"alpha\\b.txt"});
+        BeginRename(s,live.Row(L"alpha\\a.txt"),false,true);
+        Check(s.rename.editor!=nullptr && s.rename.multiple,"PRECONDITION: no rename editor for the set");
+        // The edited row stays selected; the rest of the set changes.
+        SelectWithModifiers(s,live.Row(L"alpha\\b.txt"),true,false);
+        SelectWithModifiers(s,live.Row(L"gamma\\c.txt"),true,false);
+        Check(s.rename.editor!=nullptr,"PRECONDITION: the selection change closed the editor");
+        Check(SetWindowTextW(s.rename.editor,L"changed"),"rename text");
+        FinishRename(s,true);
+        Check(!s.rename.editor,"the editor stayed open");
+        Check(unchanged() && !std::filesystem::exists(live.Path(L"gamma\\changed (2).txt")),
+            "a set rename renamed a selection other than the one it was opened for");
+    }
+    {
+        Regression::Scope scope("classic menu Rename");
+        live.SelectOnly({L"alpha\\a.txt",L"gamma\\c.txt"});
+        ComPtr<IContextMenu> menu;
+        Check(InlineSelectionMenu(s,menu) && menu,"PRECONDITION: the selection's Shell menu");
+        MenuFixture::Session session(s.hwnd);
+        MenuFixture::choose=[&](HMENU popup) -> UINT {
+            // While the menu is open the selection changes.
+            live.SelectOnly({L"alpha\\b.txt",L"gamma\\c.txt"});
+            for(int i=0;i<GetMenuItemCount(popup);++i) {
+                const UINT id=GetMenuItemID(popup,i);
+                wchar_t verb[64]{};
+                if(id>=1 && id<0x8000 && SUCCEEDED(menu->GetCommandString(id-1,GCS_VERBW,nullptr,reinterpret_cast<LPSTR>(verb),ARRAYSIZE(verb))) &&
+                    !_wcsicmp(verb,L"rename")) return id;
+            }
+            return 0;
+        };
+        TrackShellMenu(s,menu,POINT{},true,CMF_NORMAL|CMF_ITEMMENU|CMF_EXPLORE|CMF_CANRENAME);
+        Check(MenuFixture::calls==1,"PRECONDITION: the classic menu was not shown");
+        const bool opened=s.rename.editor!=nullptr;
+        if(opened) FinishRename(s,false);
+        Check(!opened,"the menu's Rename opened an editor for a selection other than the menu's");
+    }
+    live.CheckConsistent("after refused renames");
+    std::cout<<"PASS: a set rename and the menu's Rename keep to the set they were opened for\n";
+}

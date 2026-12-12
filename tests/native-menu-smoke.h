@@ -574,9 +574,13 @@ static void TestNativeMenuInteraction(const wchar_t* provider) {
 // WM_COMMAND reaches DefView and no recognized input precedes it. The GPU
 // layout must follow DefView's own ViewModeChanged/IconSizeChanged events,
 // including size-only changes within one mode and native-only modes.
-static void TestComViewModeChange(const std::wstring& fixture) {
+// Unsubscribed: the tab lost (or never got) the view-event subscription, as
+// a This PC tab did in the field. The view change then shows up only through
+// the other Explorer change it makes (the sort the command bar switches with
+// it), observed the way the tab observes it; the layout must still follow.
+static void TestComViewModeChange(const std::wstring& fixture, bool subscribed = true) {
     using NativeMenuFixture::Commands;
-    const auto root = std::filesystem::path(fixture) / L"com-view-mode";
+    const auto root = std::filesystem::path(fixture) / (subscribed ? L"com-view-mode" : L"com-view-mode-unsubscribed");
     std::filesystem::create_directories(root / L"folder");
     for (const wchar_t* name : {L"first.txt", L"second.txt"}) {
         HANDLE file = CreateFileW((root / name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
@@ -590,8 +594,13 @@ static void TestComViewModeChange(const std::wstring& fixture) {
         reinterpret_cast<IUnknown**>(g_writeFactory.ReleaseAndGetAddressOf()))) && EnsureTarget(state), "view mode GPU target");
     Check(SetWindowSubclass(state.hwnd, Commands::Receive, 302, 0), "view mode observation receiver");
     struct Unsubclass { HWND hwnd; ~Unsubclass() { RemoveWindowSubclass(hwnd, Commands::Receive, 302); } } unsubclass{state.hwnd};
-    Check(AttachShellSelectionEvents(state, nullptr) && state.selectionEventCookie,
+    if (subscribed) Check(AttachShellSelectionEvents(state, nullptr) && state.selectionEventCookie,
         "native folder automation event subscription");
+    else {
+        DetachShellSelectionEvents(state);
+        state.selectionEventBindAttempts = 0; state.selectionEventBindNext = 0;
+    }
+    bool descending = false;
     FolderViewMode initial;
     Check(SUCCEEDED(state.folderView->SetViewModeAndIconSize(FVM_DETAILS, 16)) && ReadNativeViewMode(state, initial),
         "view mode initial native mode");
@@ -607,6 +616,14 @@ static void TestComViewModeChange(const std::wstring& fixture) {
             Step{FVM_DETAILS, 16, "details again"}}) {
         Regression::Scope scope(step.name);
         Check(SUCCEEDED(state.folderView->SetViewModeAndIconSize(step.mode, step.size)), "COM view mode change");
+        if (!subscribed) {
+            Check(!state.selectionEventConnection, "PRECONDITION: no view-event subscription");
+            descending = !descending;
+            const SORTCOLUMN sort{PKEY_ItemNameDisplay, descending ? SORT_DESCENDING : SORT_ASCENDING};
+            Check(SUCCEEDED(state.folderView->SetSortColumns(&sort, 1)), "Explorer sort change");
+            host.Pump();
+            RefreshSortFromExplorer(state, true); // The tab's own observation of Explorer's state.
+        }
         const bool icons = step.mode == FVM_ICON || step.mode == FVM_SMALLICON || step.mode == FVM_TILE;
         Check(Eventually([&] {
             host.Pump(); ReceiveDirectoryResults(state);

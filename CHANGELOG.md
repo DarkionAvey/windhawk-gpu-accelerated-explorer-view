@@ -1,5 +1,20 @@
  # Changelog
 
+## 1.1.41
+- **FIXED** Delete, Cut, Copy and dragging no longer act on a previously selected file when you pick a file Explorer has not listed yet (for example a new file on a network or SSHFS drive). They act on the file you see selected.
+- **FIXED** A Delete, Cut or Copy pressed while a large selection is still being prepared no longer runs on fewer files when one of them could not be confirmed. It is cancelled, and you can press it again on what is still selected.
+- **FIXED** A view could stop following View changes made from the command bar (right-click View still worked), for example in This PC. The view now picks up the change, and the mod keeps trying to connect to Explorer's view events instead of giving up.
+- **FIXED** Renaming several files at once, or choosing Rename from the classic right-click menu, no longer renames a different set of files when the selection changed while the box or menu was open. Nothing is renamed and Windows beeps.
+- **FIXED** With more than 64 files selected, the list could briefly take an older selection of the same size as Explorer's current one.
+- **FIXED** Ctrl+A right after a file was replaced by another (before Explorer caught up) could mark the new file as selected while Explorer selected the old one, so Delete or Cut could act on a file you did not see selected.
+- **FIXED** Pressing the menu key (or Shift+F10) after moving with Ctrl+arrow no longer replaces your selection with the focused file. The menu is for the selected files, as in Explorer, or for the folder when nothing is selected.
+- **FIXED** In Miller columns, after cancelling a column's classic right-click menu (or its "Show more options" menu), New from the command bar or a later header menu could still target that column instead of the open folder.
+- **FIXED** In Miller columns, choosing another folder in the same column slides the next column up or down again (depending on which way you moved), also when the folder takes a while to list. It no longer slides in sideways.
+- **FIXED** In Miller columns wider than the window, clicking a folder no longer makes the horizontal scroll jump back and forth.
+- **FIXED** In Miller columns with square selection corners (corner rounding 0) and side margins, the small highlight behind an open folder's arrow now sits on the arrow instead of past it.
+- **FIXED** Each Miller column's divider line now belongs to that column: it moves, resizes, appears and disappears together with it. The last column shows its divider only while its width is animating, so it no longer looks like a border at the edge of the view.
+- **FIXED** Some folder icons could show a black square behind them when zoomed above the largest standard icon size. Windows sometimes keeps a copy of a folder's large preview without transparency; the mod now uses that folder's transparent art instead.
+
 ## 1.1.40
 - **ADDED** In Miller columns, you can drag the divider between two columns to resize the column before it, and double-click it to fit that column to its names, with the same animation as in Details. The width lasts while the column stays open and is not saved.
 - **ADDED** In Miller columns, when you select an item in a column that also has a folder open in the next column, the open folder's highlight shrinks to a small square around its arrow. This makes the real selection clear. The highlight grows back when you select that folder again.
