@@ -154,6 +154,44 @@ static void TestMillerItemTipInLaterColumn(const std::wstring& fixture) {
     std::cout<<"PASS: a file in a later Miller column shows its tooltip\n";
 }
 
+
+// Single-click mode in Miller columns: a mouse resting on a folder selects it
+// and opens its column, as an arrow key's selection does. A rest is a still
+// pointer, so a move alone selects and opens nothing.
+static void TestMillerRestOpensColumn(const std::wstring& fixture) {
+    const auto root=MillerStripFixture::Tree(fixture,L"miller-rest");
+    const bool previous=g_millerColumns.exchange(true);
+    struct Restore { bool value; ~Restore() { g_millerColumns=value; } } restore{previous};
+    AnimationClockFixture::Freeze clock;
+    InlineLive::Live live(root,2);
+    auto& s=live.state;
+    MillerStripFixture::Strip(live);
+    s.clickPolicy.singleClick=true;
+    s.clickPolicy.itemTips=false;
+    s.pointerHoverSuppressed=false;
+    const auto pointAt=[&](const wchar_t* name) {
+        const int row=MillerStripFixture::RowIn(s,0,name);
+        Check(row>=0,"PRECONDITION: the item is not in column 0");
+        ColumnBinding bound(s,0,true);
+        const auto item=LayoutItem(s,LayoutRowVisual(s,row,1.f));
+        const float x=(item.cell.left+item.cell.right)*.5f;
+        const POINT at=ListToClient(s,POINT{LONG(s.rtlLayout ? s.paintWidth-x : x),LONG((item.cell.top+item.cell.bottom)*.5f)});
+        return MAKELPARAM(at.x,at.y);
+    };
+    const auto selectedName=[&] {
+        ColumnBinding bound(s,0,true);
+        return s.selected>=0 && size_t(s.selected)<s.entries.size() ? s.entries[size_t(s.selected)].name : std::wstring();
+    };
+    const LPARAM alpha=pointAt(L"alpha");
+    OverlayProc(s.hwnd,WM_MOUSEMOVE,0,alpha);
+    Check(s.miller.columns.size()==1 && selectedName().empty(),"a move alone selected or opened");
+    OverlayProc(s.hwnd,WM_MOUSEHOVER,0,alpha);
+    Check(selectedName()==L"alpha","the rest did not select the folder");
+    live.Settle("alpha did not list");
+    FinishColumnTransition(s); StopRowTransition(s);
+    Check(s.miller.columns.size()==2,"the rest selected the folder but did not open its column");
+    std::cout<<"PASS: a rest in a Miller column selects and opens like an arrow key\n";
+}
 namespace MillerDividerFixture {
 // The live strip with alpha opened as column 1.
 inline void Open(InlineLive::Live& live) {

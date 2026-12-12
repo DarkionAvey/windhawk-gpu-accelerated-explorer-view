@@ -1383,12 +1383,25 @@ static void TestSingleClickHover() {
 
     StyleFixture::singleClick = true;
     StyleFixture::browserUnderline = L"yes";
-    bool selectionPreserved = true;
+    // Explorer's "point to select": a mouse at rest (WM_MOUSEHOVER, the
+    // system hover time) selects the item, with item tips off as well. With
+    // Ctrl or Shift held the rest leaves the selection alone.
     for (const DWORD mode : {3u, 2u}) {
         Regression::Scope scope(mode == 3 ? "browser underline" : "point-only underline");
         StyleFixture::iconUnderline = mode;
         state.clickPolicy = ReadShellClickPolicy();
         state.clickPolicy.itemTips = false;
+        for (const int modifier : {VK_CONTROL, VK_SHIFT}) {
+            Regression::Scope held(modifier == VK_CONTROL ? "Ctrl held" : "Shift held");
+            Select(state, 0);
+            ClearPointerHover(state, false);
+            UpdatePointerHover(state, rowPoint);
+            modifiers.keys[modifier] = 0x80;
+            HandlePointerHover(state, rowPoint, 0);
+            modifiers.keys[modifier] = 0;
+            Check(state.selected == 0 && state.selectedFlags[0] && !state.selectedFlags[1],
+                "a rest with a modifier held changed the selection");
+        }
         Select(state, 0);
         ClearPointerHover(state, false);
         Check(state.selected == 0 && state.selectedFlags[0] && !state.selectedFlags[1],
@@ -1397,9 +1410,21 @@ static void TestSingleClickHover() {
         UpdatePointerHover(state, rowPoint);
         Check(state.hovered == 1, "pointer did not hover the second item");
         HandlePointerHover(state, rowPoint, 0);
-        selectionPreserved &= state.selected == 0 && state.selectedFlags[0] && !state.selectedFlags[1];
+        Check(state.selected == 1 && state.selectedFlags[1] && !state.selectedFlags[0],
+            "resting the mouse on an item did not select it in single-click mode");
         checkLabels(mode == 3, true);
     }
+    // Double-click mode: a rest selects nothing.
+    StyleFixture::singleClick = false;
+    state.clickPolicy = ReadShellClickPolicy();
+    Select(state, 0);
+    ClearPointerHover(state, false);
+    UpdatePointerHover(state, rowPoint);
+    HandlePointerHover(state, rowPoint, 0);
+    Check(state.selected == 0 && state.selectedFlags[0] && !state.selectedFlags[1],
+        "resting the mouse changed the selection in double-click mode");
+    StyleFixture::singleClick = true;
+    state.clickPolicy = ReadShellClickPolicy();
 
     Device input;
     ++input.primary;
@@ -1410,10 +1435,57 @@ static void TestSingleClickHover() {
     StopTouch(state);
     state.touchRecognizer.reset();
     SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, 0);
-    Check(selectionPreserved, "resting the mouse over another item changed the selection in single-click mode");
 }
 
 
+
+// The rest that shows an item tip or selects in single-click mode is armed
+// once (TrackMouseEvent TME_HOVER) and left to Windows, which ignores small
+// moves inside its hover rectangle: further moves never restart it. Once it
+// fired or Windows cancelled it (as a settings change does), the next move
+// arms it again (TrackMouseEvent substituted: no real pointer is used).
+static void TestHoverArmedOnce() {
+    using namespace TouchInputTest;
+    WorkerComApartment apartment;
+    StyleFixture::Session style;
+    TouchFixture::Session touch;
+    ModifierFixture::Session modifiers;
+    Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g_writeFactory.ReleaseAndGetAddressOf()))), "filename fonts");
+    PresentationFixture::Tab tab(L"hover armed once", 2);
+    auto& state = tab.state;
+    FocusFixture::Session focus(tab.frame, state.hwnd);
+    Install(state);
+    const POINT at{LONG((ListStartX(state) + ListEndX(state)) * .5f),
+        LONG(state.headerPx + DocumentRowTop(state, 1) + DisplayRowHeight(state, 1) * .5f)};
+    const auto move = [&](int dx) {
+        OverlayProc(state.hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(at.x + dx, at.y));
+    };
+    for (const bool singleClick : {false, true}) {
+        Regression::Scope scope(singleClick ? "single-click select" : "item tips");
+        HoverTrackFixture::Session tracking;
+        StyleFixture::singleClick = singleClick;
+        state.clickPolicy = ReadShellClickPolicy();
+        state.clickPolicy.itemTips = !singleClick;
+        Check(TabOwnsActiveView(state) && !PointerHoverSuppressed(state), "PRECONDITION: the view takes pointer hover");
+        move(0); move(1); move(2); move(1);
+        if (HoverTrackFixture::hoverArms != 1)
+            std::cout << "HOVER arms after four moves: " << HoverTrackFixture::hoverArms << std::endl;
+        Check(HoverTrackFixture::hoverArms == 1, "a move restarted the pending rest");
+        // It fired: the next move arms the next rest.
+        HoverTrackFixture::Fired();
+        OverlayProc(state.hwnd, WM_MOUSEHOVER, 0, MAKELPARAM(at.x + 1, at.y));
+        move(3);
+        Check(HoverTrackFixture::hoverArms == 2, "the rest was not armed again after it fired");
+        // Cancelled by Windows' own call (the click-settings change makes it).
+        TRACKMOUSEEVENT cancel{sizeof(cancel), TME_CANCEL | TME_HOVER, state.hwnd, 0};
+        HoverTrackFixture::Track(&cancel);
+        move(4);
+        Check(HoverTrackFixture::hoverArms == 3, "the rest was not armed again after it was cancelled");
+    }
+    SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, 0);
+    std::cout << "PASS: the pointer rest is armed once and again only after it fired or was cancelled\n";
+}
 static void TestTouchInput(const std::wstring& fixture) {
     using namespace TouchInputTest;
     WorkerComApartment apartment;

@@ -1,6 +1,11 @@
  # Changelog
 
 ## 1.1.41
+- **ADDED** With "Single-click to open an item (point to select)" on, resting the mouse on an item selects it, as in Explorer. This now works in expanded folders and Miller columns too. In Miller columns the selected folder opens, as with the arrow keys. Holding Ctrl or Shift leaves the selection as it is.
+
+- **IMPROVED** Miller column dividers now use the same color and thickness as the line beside Explorer's navigation pane, in light and dark mode.
+- **IMPROVED** The file info tooltip now appears after the same steady delay each time. Small mouse movements no longer keep pushing it back.
+
 - **FIXED** Delete, Cut, Copy and dragging no longer act on a previously selected file when you pick a file Explorer has not listed yet (for example a new file on a network or SSHFS drive). They act on the file you see selected.
 - **FIXED** A Delete, Cut or Copy pressed while a large selection is still being prepared no longer runs on fewer files when one of them could not be confirmed. It is cancelled, and you can press it again on what is still selected.
 - **FIXED** A view could stop following View changes made from the command bar (right-click View still worked), for example in This PC. The view now picks up the change, and the mod keeps trying to connect to Explorer's view events instead of giving up.
@@ -12,7 +17,6 @@
 - **FIXED** In Miller columns, choosing another folder in the same column slides the next column up or down again (depending on which way you moved), also when the folder takes a while to list. It no longer slides in sideways.
 - **FIXED** In Miller columns wider than the window, clicking a folder no longer makes the horizontal scroll jump back and forth.
 - **FIXED** Selecting files inside expanded folders (or in a later Miller column) on a slow network share no longer freezes Explorer while the files are looked up. The lookup runs in the background; a right-click menu, a drag, Copy, Cut, Delete or a rename of several files waits for it and then goes ahead (a drag only while the button is still held). A folder that was listed again (for example after a file was replaced) no longer hands out the old file.
-- **IMPROVED** Miller column dividers now use the same color and thickness as the line beside Explorer's navigation pane, in light and dark mode.
 - **FIXED** In case-sensitive folders, cutting `Report.txt` no longer dims `REPORT.txt` too.
 - **FIXED** In Miller columns with square selection corners (corner rounding 0) and side margins, the highlight behind an open folder's arrow now starts at the arrow and runs to the row's edge, like the selection beside it, instead of floating short of the edge.
 - **FIXED** Each Miller column's divider line now belongs to that column: it moves, resizes, appears and disappears together with it. The last column shows its divider only while its width is animating, so it no longer looks like a border at the edge of the view.

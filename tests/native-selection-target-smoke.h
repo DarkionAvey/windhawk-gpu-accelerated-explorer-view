@@ -72,6 +72,7 @@ static void TestUnlistedSelectionTarget(const std::wstring& fixture) {
     state.folderView->ItemCount(SVGIO_ALLVIEW,&nativeItems);
     Check(row>=0 && nativeItems==1,"PRECONDITION: only the mod lists the new file");
     SelectWithModifiers(state,row,false,false);
+    AwaitSelectionIdentities(state); // Explorer's view does not hold it: its Shell ID is looked up first.
     Check(state.nativeSelectionLagging && state.selectedFlags[size_t(row)],
         "PRECONDITION: Explorer's view does not hold the clicked file yet");
     {
@@ -91,6 +92,7 @@ static void TestUnlistedSelectionTarget(const std::wstring& fixture) {
         const int clicked=GpuRowForNativePath(state,next);
         Check(clicked>=0,"PRECONDITION: the third new file");
         SelectWithModifiers(state,clicked,false,false);
+    AwaitSelectionIdentities(state); // Explorer's view does not hold it: its Shell ID is looked up first.
         Check(state.nativeSelectionLagging,"PRECONDITION: Explorer's view does not hold the third file yet");
         ModifierFixture::Session modifiers;
         modifiers.keys[VK_SHIFT]=0x80;
@@ -111,6 +113,7 @@ static void TestUnlistedSelectionTarget(const std::wstring& fixture) {
         const int next=GpuRowForNativePath(state,dragged);
         Check(next>=0,"PRECONDITION: the second new file");
         SelectWithModifiers(state,next,false,false);
+    AwaitSelectionIdentities(state); // Explorer's view does not hold it: its Shell ID is looked up first.
         Check(state.nativeSelectionLagging,"PRECONDITION: Explorer's view does not hold the second file yet");
         int count=0;
         const auto objects=ShellDragObjects(state,count);
@@ -340,7 +343,10 @@ static void TestSelectAllSameCountReplacement(const std::wstring& fixture) {
     // keeps its old listing (its change notices wait).
     Check(Eventually([&] {
         for(MSG m{}; PeekMessageW(&m,state.hwnd,WM_APP,0xBFFF,PM_REMOVE);) OverlayProc(m.hwnd,m.message,m.wParam,m.lParam);
-        return !state.pendingNativeSelection && !state.nativeSelectionCaptureJob;
+        // Until the import is decided: an item the list lacks (b.txt) makes it
+        // list the folder again first, and only then is the import judged.
+        return !state.pendingNativeSelection && !state.nativeSelectionCaptureJob &&
+            !state.nativeSelectionImportPending && !state.nativeSelectionAwaitingRefresh && !state.directoryPending;
     },30000),"the select-all did not settle");
     const int cRow=GpuRowForNativePath(state,c);
     const bool cTaken=cRow>=0 && state.selectedFlags[size_t(cRow)] && !state.nativeSelectionUnsafe;

@@ -43303,6 +43303,18 @@ void HandlePointerHover(ViewState& state, POINT at, WPARAM buttons) {
         if (row >= 0 && row == state.hovered) ShowInlineGuideTip(state, at, owner);
         return;
     }
+    // Explorer's single-click mode ("point to select"): a mouse resting on an
+    // item for the system hover time selects it, as the native list does.
+    // Nothing opens (a Miller column follows the selection as for a key). With
+    // Ctrl or Shift held, over a checkbox, while renaming or dragging, or
+    // before the folder is shown, the rest leaves the selection alone.
+    if (state.clickPolicy.singleClick && state.pointingDevice == PointingDevice::Mouse &&
+        row >= 0 && row == state.hovered && !state.rename.editor && SelectionCheckboxAt(state,at) == -1 &&
+        state.visible && !state.emptyNative && !state.optimisticStartedAt && !PointerDragActive(state) &&
+        !state.shellDragRunning && TabOwnsActiveView(state) &&
+        !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000) &&
+        !(state.selected == row && std::count(state.selectedFlags.begin(), state.selectedFlags.end(), true) == 1))
+        SelectWithModifiers(state, row, false, false);
     if (row >= 0 && row == state.hovered && SelectionCheckboxAt(state,at)==-1) ShowItemTip(state,at);
 }
 
@@ -47698,6 +47710,13 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         selectionChanged = State(hwnd) == s && MillerSelectionMark(*s) != mark;
         if (State(hwnd) == s) UpdateMillerPathCollapse(*s);
     }
+    // A rest that selected (single-click mode) is a click without the press:
+    // its column takes the focus and the selection opens, as an arrow key's
+    // does. The rest needs a still pointer, so passing over rows opens nothing.
+    if (msg == WM_MOUSEHOVER && selectionChanged && State(hwnd) == s) {
+        if (m.focus != column) ActivateMillerColumn(*s, column);
+        MillerSelectionChanged(*s, size_t(column));
+    }
     if (State(hwnd) != s) return result;
     if ((release && !(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) ||
         msg == WM_CAPTURECHANGED || (msg == WM_POINTERUP && !IS_POINTER_INCONTACT_WPARAM(wParam)))
@@ -49709,11 +49728,21 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (s && s->columnWiggleAwaitRelease) return 0;
         if (s) UpdateInlineTreeBranchHover(*s, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)},
             !(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)));
-        // Hover re-arms on every move, so WM_MOUSEHOVER means the pointer
-        // rested for the system hover time before showing an item tip.
+        // Hover is armed once and then left to Windows: it fires after the
+        // system hover time with the pointer inside the system hover
+        // rectangle, and restarts by itself when the pointer leaves it. Arming
+        // it again on every move restarted the time at each small jitter, so
+        // a rest (item tip, single-click select) took an uneven time. It is
+        // armed again once it is no longer armed: it fired (WM_MOUSEHOVER),
+        // or was cancelled (a settings change, touch, typing, a modal dialog).
+        // Windows' own tracking state answers that (TME_QUERY), never a copy
+        // that one of those paths could leave stale.
         if (s && !PointerHoverSuppressed(*s)) {
-            const bool hover = s->clickPolicy.itemTips;
-            if (!s->mouseTracking || hover) {
+            TRACKMOUSEEVENT armed{sizeof(armed),TME_QUERY};
+            const bool mine = TrackMouseEvent(&armed) && armed.hwndTrack == hwnd;
+            const bool hover = (s->clickPolicy.itemTips || s->clickPolicy.singleClick) &&
+                !(mine && (armed.dwFlags & TME_HOVER));
+            if (!(mine && (armed.dwFlags & TME_LEAVE)) || hover) {
                 TRACKMOUSEEVENT tme{sizeof(tme),TME_LEAVE | (hover ? TME_HOVER : 0u),hwnd,HOVER_DEFAULT};
                 if (TrackMouseEvent(&tme)) s->mouseTracking = true;
             }

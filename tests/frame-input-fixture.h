@@ -60,3 +60,36 @@ struct Session {
 }
 #define GetKeyState ModifierFixture::Key
 #define TranslateMessage ModifierFixture::Translate
+
+// TrackMouseEvent for the overlay's hover/leave requests, answered from a
+// private record of what is armed (TME_QUERY included) instead of the real
+// pointer: the arming calls are counted and Windows' own cancels emulated.
+namespace HoverTrackFixture {
+inline thread_local bool enabled=false;
+inline thread_local HWND window=nullptr;
+inline thread_local DWORD armed=0;
+inline thread_local unsigned hoverArms=0;
+inline BOOL WINAPI Track(LPTRACKMOUSEEVENT event) {
+    if(!enabled || !event || event->cbSize!=sizeof(*event)) return ::TrackMouseEvent(event);
+    if(event->dwFlags & TME_QUERY) {
+        event->hwndTrack=armed ? window : nullptr; event->dwFlags=armed; event->dwHoverTime=HOVER_DEFAULT;
+        return TRUE;
+    }
+    if(event->dwFlags & TME_CANCEL) {
+        if(event->hwndTrack==window) armed&=~(event->dwFlags&(TME_HOVER|TME_LEAVE));
+        return TRUE;
+    }
+    if(window!=event->hwndTrack) armed=0;
+    window=event->hwndTrack;
+    if(event->dwFlags & TME_HOVER) ++hoverArms;
+    armed|=event->dwFlags&(TME_HOVER|TME_LEAVE);
+    return TRUE;
+}
+// Windows ends hover tracking once it posts WM_MOUSEHOVER.
+inline void Fired() { armed&=~DWORD(TME_HOVER); }
+struct Session {
+    Session() { enabled=true; window=nullptr; armed=0; hoverArms=0; }
+    ~Session() { enabled=false; }
+};
+}
+#define TrackMouseEvent HoverTrackFixture::Track
