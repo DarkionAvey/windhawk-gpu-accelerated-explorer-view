@@ -612,6 +612,16 @@ static void TestThemeVariables() {
         try {(void)Theme::Parser{}.ParseXml(xml);} catch(const Theme::ParseError&) {rejected=true;}
         Check(rejected,"variables inside an element, or with light/dark children, were accepted");
     }
+    // Item gaps: px, 0 to 400 as the margins (drawing stops them at the
+    // item's content), each on its own.
+    const auto gaps=variables(LR"(<variables view-item-gap="10px" view-item-gap-compact="3" />)");
+    Check(gaps.viewItemGap96==10 && gaps.viewItemGapCompact96==3,"item gap variables were not read with their units");
+    const auto gapHigh=variables(LR"(<variables view-item-gap="900px" view-item-gap-compact="900px" />)");
+    const auto gapLow=variables(LR"(<variables view-item-gap="-4px" view-item-gap-compact="-4px" />)");
+    Check(gapHigh.viewItemGap96==400 && gapHigh.viewItemGapCompact96==400 &&
+        gapLow.viewItemGap96==0 && gapLow.viewItemGapCompact96==0,"item gap variables were not limited to 0 to 400");
+    const auto gapInvalid=variables(LR"(<variables view-item-gap="wide" view-item-gap-compact="2px" />)");
+    Check(!gapInvalid.viewItemGap96 && gapInvalid.viewItemGapCompact96==2,"an invalid item gap was used or discarded its sibling");
     const auto recovered=variables(LR"(<theme><variables view-edge-margin-start="12px" broken=unquoted view-edge-margin-end="6px" />)");
     Check(recovered.viewEdgeMarginStart96==12 && recovered.viewEdgeMarginEnd96==6,"recovery lost intact variables");
 

@@ -370,6 +370,7 @@ inline const SurfaceStyle defaultGroupHeading{.autoTextColor=true};
 // values keep the mod option or the built-in value.
 struct Variables {
     std::optional<int> viewEdgeMarginStart96, viewEdgeMarginEnd96;
+    std::optional<int> viewItemGap96, viewItemGapCompact96;
     std::optional<double> globalAnimationDurationScale;
 };
 struct Document {
@@ -1116,6 +1117,9 @@ void CompileVariables(Document& document) {
         try {
             if (name == L"view-edge-margin-start") compiled.viewEdgeMarginStart96 = pixels(text);
             else if (name == L"view-edge-margin-end") compiled.viewEdgeMarginEnd96 = pixels(text);
+            // Item gaps stop at the item's content when drawn (ItemGapLimit).
+            else if (name == L"view-item-gap") compiled.viewItemGap96 = pixels(text);
+            else if (name == L"view-item-gap-compact") compiled.viewItemGapCompact96 = pixels(text);
             else if (name == L"global-animation-duration-scale")
                 compiled.globalAnimationDurationScale = std::clamp(double(Number(text)), 0., 10.);
             else Wh_Log(L"[GPU theme] Unknown variable %s; ignored", name.c_str());
@@ -1993,6 +1997,12 @@ std::atomic<int> g_edgeMargin96{10};
 // Per-side overrides, in reading order, from the view-edge-margin-start/-end
 // theme variables; -1 keeps Appearance.edgeMargin for that side.
 std::atomic<int> g_edgeMarginStart96{-1}, g_edgeMarginEnd96{-1};
+// Theme variable view-item-gap: the space between neighbouring item
+// backgrounds in px at 96 DPI; -1 keeps the built-in 4 px.
+// view-item-gap-compact: the same between list rows in Explorer's Compact
+// view; -1 keeps the built-in 0 px (compact rows drop the gap).
+std::atomic<int> g_itemGap96{-1};
+std::atomic<int> g_itemGapCompact96{-1};
 int EdgeMargin96(const std::atomic<int>& side) {
     const int value = side.load(std::memory_order_relaxed);
     return value >= 0 ? value : g_edgeMargin96.load(std::memory_order_relaxed);
@@ -6415,6 +6425,7 @@ struct ViewState : FolderModel {
     float fontPx = 17.f;
     // Cap height per em of textFormat's face; 0 = not yet read, < 0 = unavailable.
     mutable float bodyCapRatio = 0.f; // Lazily read cache; paint may hold const state.
+    mutable float bodyInkRatio = 0.f; // Ink half-height per font px (ItemGapLimit), the same cache.
     float iconPx = 19.f;
     float listIconPx = 19.f; // Retain the header's Name inset while a grid is active.
     bool visible = true;
@@ -7946,11 +7957,27 @@ float CompactReveal(const ViewState& state) {
     return state.zoomFromCompact +
         (to - state.zoomFromCompact) * ZoomProgress(state);
 }
-// The gap a list row leaves above and below its highlight. Compact rows drop
-// it, as they drop their padding; grid cells keep it between items.
+// The gap a list row leaves above and below its highlight: half the space
+// between neighbouring highlights (4 px, or the theme's view-item-gap).
+// Compact rows drop it, as they drop their padding (or take the theme's
+// view-item-gap-compact), easing between the two as Compact turns on or
+// off; grid cells keep the normal gap between items, on every side.
+float ItemGapLimit(const ViewState& state);
 float RowInset(const ViewState& state) {
-    const float inset = static_cast<float>(Scale96(2, ViewDpi(state)));
-    return state.gridView ? inset : inset * (1.f - CompactReveal(state));
+    const int gap = g_itemGap96.load(std::memory_order_relaxed);
+    const int compactGap = g_itemGapCompact96.load(std::memory_order_relaxed);
+    // The built-in gap keeps its rounding (2 px scaled, on each side).
+    const float builtIn = static_cast<float>(Scale96(2, ViewDpi(state)));
+    const float inset = gap >= 0 ? static_cast<float>(Scale96(gap, ViewDpi(state))) * .5f : builtIn;
+    float result = inset;
+    if (!state.gridView) {
+        const float compact = compactGap > 0 ? static_cast<float>(Scale96(compactGap, ViewDpi(state))) * .5f : 0.f;
+        result = inset + (compact - inset) * CompactReveal(state);
+    }
+    // A theme's gap stops where the item's own content begins: its highlight
+    // keeps every element whole at any zoom, DPI and mode. The built-in gap is
+    // left exactly as it was.
+    return gap >= 0 || compactGap > 0 ? std::min(result, std::max(ItemGapLimit(state), 0.f)) : result;
 }
 
 bool AdvanceGroupAnimation(ViewState& state, LARGE_INTEGER sampled = {}) {
@@ -10602,9 +10629,13 @@ bool LoadSettings() {
         const Theme::Variables variables = theme ? theme->compiledVariables : Theme::Variables{};
         g_edgeMarginStart96.store(variables.viewEdgeMarginStart96.value_or(-1));
         g_edgeMarginEnd96.store(variables.viewEdgeMarginEnd96.value_or(-1));
+        g_itemGap96.store(variables.viewItemGap96.value_or(-1));
+        g_itemGapCompact96.store(variables.viewItemGapCompact96.value_or(-1));
         g_animationDurationScale.store(variables.globalAnimationDurationScale.value_or(1.0));
         observed.emplace(L"variables.view-edge-margin-start", g_edgeMarginStart96.load());
         observed.emplace(L"variables.view-edge-margin-end", g_edgeMarginEnd96.load());
+        observed.emplace(L"variables.view-item-gap", g_itemGap96.load());
+        observed.emplace(L"variables.view-item-gap-compact", g_itemGapCompact96.load());
         observed.emplace(L"variables.global-animation-duration-scale",
             std::to_wstring(g_animationDurationScale.load()));
     }
@@ -21875,11 +21906,16 @@ ItemGeometry LayoutItem(ViewState& state, const RowVisual& visual) {
     const float start = ListStartX(state), end = ListEndX(state);
     ItemGeometry g;
     const float inset = RowInset(state); // Between rows and grid items.
-    g.cell = D2D1::RectF(start, visual.top + inset, end, visual.top + visual.height - inset);
+    // A grid item's content (icon, caption, checkbox) is laid out from the
+    // built-in gap; a theme's view-item-gap moves only its highlight, at the
+    // end (ItemGapLimit keeps it outside the content), so captions never
+    // narrow or wrap differently.
+    const float contentInset = state.gridView ? static_cast<float>(Scale96(2, dpi)) : inset;
+    g.cell = D2D1::RectF(start, visual.top + contentInset, end, visual.top + visual.height - contentInset);
     if (state.gridView) {
         const float pad = static_cast<float>(Scale96(6, dpi));
-        g.cell.left = start + visual.left + inset;
-        g.cell.right = start + visual.left + (visual.width > 0.f ? visual.width : state.itemWidth) - inset;
+        g.cell.left = start + visual.left + contentInset;
+        g.cell.right = start + visual.left + (visual.width > 0.f ? visual.width : state.itemWidth) - contentInset;
         const bool tiles = TileLayout(state);
         const bool compact = tiles || state.layoutNativeMode == FVM_SMALLICON;
         g.wrapped = !compact;
@@ -21895,7 +21931,7 @@ ItemGeometry LayoutItem(ViewState& state, const RowVisual& visual) {
         const bool drive = DriveTiles(state);
         if(drive) for(size_t part=0;part<g.usageHeights.size();++part)
             g.usageHeights[part]=StorageBarHeight(state,part,visual.height,
-                visual.height-2.f*inset-2.f*line-2.f*gap);
+                visual.height-2.f*contentInset-2.f*line-2.f*gap);
         const float bar = drive ? std::max(g.usageHeights[0],g.usageHeights[1]):nativeBar;
         // Hiding the bar keeps the capacity caption in its existing slot.
         const float reservedBar=bar>0.f ? bar:nativeBar;
@@ -22002,6 +22038,11 @@ ItemGeometry LayoutItem(ViewState& state, const RowVisual& visual) {
         const float left = (state.gridView ? g.cell.left : ColumnsPresented(state) ? NameColumnStart(state) : start) + inset - slide;
         const float top = corner ? g.cell.top + topInset : (g.cell.top+g.cell.bottom-size)*.5f;
         g.checkbox = D2D1::RectF(left,top,left+size,top+size);
+    }
+    // The highlight: the content cell moved to the themed gap.
+    if (state.gridView && inset != contentInset) {
+        const float d = inset - contentInset;
+        g.cell = D2D1::RectF(g.cell.left + d, g.cell.top + d, g.cell.right - d, g.cell.bottom - d);
     }
     return g;
 }
@@ -25255,7 +25296,7 @@ bool MakeTextFormats(ViewState& state, bool bodyOnly = false) {
             ConfigureTextFormat(format.Get(), state.rtlLayout, true);
             if(previous->GetReadingDirection()!=format->GetReadingDirection()) ++state.textFaceSerial;
             state.textFormat = std::move(format);
-            state.bodyCapRatio = 0.f;
+            state.bodyCapRatio = state.bodyInkRatio = 0.f;
             state.textFormatsDirty=false;
             return true;
         }
@@ -25318,7 +25359,7 @@ bool MakeTextFormats(ViewState& state, bool bodyOnly = false) {
         UpdateColumnHeaderHeight(state,CompactReveal(state));
         // Commit a complete set only. Failed refreshes retain usable formats.
         state.textFormat = std::move(body);
-        state.bodyCapRatio = 0.f;
+        state.bodyCapRatio = state.bodyInkRatio = 0.f;
         state.headerFormat = std::move(header);
         state.sortedHeaderFormat = std::move(sorted);
         state.textFormatDpi = dpi;
@@ -43009,6 +43050,41 @@ bool FontInkExtent(IDWriteTextFormat* format, float& above, float& below) {
     above = extent(tall, true, metrics.capHeight);
     below = extent(deep, false, metrics.descent);
     return true;
+}
+// The largest half-gap a theme's view-item-gap may take: the space between
+// an item's edge and its content, so the highlight never cuts through an
+// icon, a line of text, a selection checkbox or a tree chevron. List rows
+// keep the tallest of them (text by its ink, from the font's outlines);
+// icon views keep their content cell: the caption's side padding across, and
+// down the caption inset (large icons) or the centred block (small icons,
+// tiles). Grid content is laid out from the built-in gap (LayoutItem), so
+// only the highlight moves.
+float ItemGapLimit(const ViewState& state) {
+    const int dpi = ViewDpi(state);
+    const float side = IconPixelSize(state), line = ItemTextLinePitch(state.fontPx);
+    if (state.gridView) {
+        const float builtIn = static_cast<float>(Scale96(2, dpi));
+        const float across = builtIn + static_cast<float>(Scale96(6, dpi));
+        const float down = TileLayout(state) ?
+            (state.rowPx - std::max(side, TileTextHeight(state, state.fontPx, dpi))) * .5f :
+            state.layoutNativeMode == FVM_SMALLICON ? (state.rowPx - std::max(side, line)) * .5f :
+            GridCaptionInset(dpi);
+        return std::min(across, down);
+    }
+    if (state.bodyInkRatio == 0.f) {
+        float above = 0.f, below = 0.f;
+        const float size = state.textFormat ? state.textFormat->GetFontSize() : 0.f;
+        // Centred on the line: the larger of the two halves, both ways.
+        state.bodyInkRatio = size > 0.f && FontInkExtent(state.textFormat.Get(), above, below) ?
+            std::max(above, below) / size : -1.f;
+        if (state.bodyInkRatio < 0.f && g_perf.load(std::memory_order_relaxed))
+            Wh_Log(L"[GPU overlay] body font ink extent unavailable; item gaps keep the text's line height");
+    }
+    float content = ContentLayout(state) ? std::max(side, ContentTextHeight(state.fontPx, dpi)) :
+        std::max(side, state.bodyInkRatio > 0.f ? 2.f * state.bodyInkRatio * state.fontPx : line);
+    if (SelectionCheckboxReveal(state) > 0.f) content = std::max(content, SelectionCheckboxSize(state));
+    if (InlineTreeLayout(state)) content = std::max(content, InlineTreeChevronBox(state));
+    return (state.rowPx - content) * .5f;
 }
 
 // Fonts, ink extents and spacing for the tooltip. Measured only when the DPI,

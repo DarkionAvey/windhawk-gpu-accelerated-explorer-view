@@ -97,9 +97,22 @@ static void TestDenseIconLookup() {
     std::vector<std::wstring> paths{L"",L"C:\\Alpha",L"c:\\alpha",L"C:\\alpha\\Beta",L"C:\\álpha",
         L"wh:زهرة",L"wh:תמונה",std::wstring(1024,L'a')+L"A",std::wstring(1024,L'a')+L"b"};
     paths.emplace_back(L"same\0trailing",13); paths.emplace_back(L"same\0other",10);
+    paths.emplace_back(L"C:\\ALPHA\\Beta"); paths.emplace_back(L"c:\\alpha\\beta");
+    // Paths order ignoring case. Two that differ only in case are one item
+    // when their own names (after the last backslash) match exactly (folders
+    // typed in other case); else they are case siblings, ordered exactly.
+    const auto expected=[](const std::wstring& a,const std::wstring& b) {
+        if(const int folded=_wcsicmp(a.c_str(),b.c_str())) return folded<0;
+        const auto leaf=[](const wchar_t* p) { const wchar_t* slash=wcsrchr(p,L'\\'); return slash ? slash+1 : p; };
+        return wcscmp(leaf(a.c_str()),leaf(b.c_str()))<0;
+    };
     for(const auto& a:paths) for(const auto& b:paths)
-        Check(ClipboardPathLess{}(a,b)==(_wcsicmp(a.c_str(),b.c_str())<0),
+        Check(ClipboardPathLess{}(a,b)==expected(a,b),
             "fast identity comparison changed case, Unicode or terminator behavior");
+    Check(ClipboardPathLess{}(L"C:\\Alpha",L"c:\\alpha")!=ClipboardPathLess{}(L"c:\\alpha",L"C:\\Alpha"),
+        "case siblings compared as one item");
+    Check(!ClipboardPathLess{}(L"C:\\ALPHA\\beta",L"c:\\alpha\\beta") && !ClipboardPathLess{}(L"c:\\alpha\\beta",L"C:\\ALPHA\\beta"),
+        "a path with its folders typed in other case is not the same item");
     for(size_t length=0;length<40;++length) for(size_t position=0;position<=length;++position) {
         std::wstring a(length,L'א'),b=a;
         if(position<length) b[position]=L'B';

@@ -2,6 +2,7 @@
 
 ## 1.1.41
 - **ADDED** With "Single-click to open an item (point to select)" on, resting the mouse on an item selects it, as in Explorer. This now works in expanded folders and Miller columns too. In Miller columns the selected folder opens, as with the arrow keys. Holding Ctrl or Shift leaves the selection as it is.
+- **ADDED** Themes can set the space between the backgrounds of neighbouring items (selection, hover, zebra stripes) with the `view-item-gap` variable, and in Explorer's Compact view with `view-item-gap-compact`. See THEMING.md.
 
 - **IMPROVED** Miller column dividers now use the same color and thickness as the line beside Explorer's navigation pane, in light and dark mode.
 - **IMPROVED** The file info tooltip now appears after the same steady delay each time. Small mouse movements no longer keep pushing it back.

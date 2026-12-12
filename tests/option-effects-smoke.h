@@ -802,6 +802,132 @@ static void TestDpiScaledGeometry(const std::wstring& fixture) {
         "(96 vs 384) in details, list, small and medium icons\n";
 }
 
+
+// Theme variables view-item-gap and view-item-gap-compact: the unpainted
+// scanlines between two neighbouring selected rows equal the gap in px scaled
+// to the view's DPI (MulDiv, as Windows scales), with Explorer's Compact view
+// off (view-item-gap, built-in 4 px) and on (view-item-gap-compact, built-in
+// 0 px). Compact never takes view-item-gap and the other way round.
+static void TestItemGapVariables(const std::wstring& fixture) {
+    const std::vector<std::wstring> names={L"first.txt",L"second.txt",L"third.txt"};
+    const auto folder=std::filesystem::path(fixture)/L"option-item-gap";
+    MakeFiles(folder,names);
+    Settings settings;
+    struct ResetCompact { ~ResetCompact() { ExplorerSettingsFixture::compact=false; } } resetCompact;
+    for(const int dpi:{96,192}) for(const bool compact:{false,true}) {
+        Regression::Scope scope((std::to_string(dpi)+(compact ? " dpi, compact" : " dpi")).c_str());
+        ExplorerSettingsFixture::compact=compact;
+        Canvas canvas(folder,int(names.size()),dpi,false);
+        auto& state=canvas.state;
+        PrepareProbe(canvas,settings);
+        canvas.Apply(settings,L"Selection.filenameOnlySelection",L"alwaysOff");
+        canvas.Layout(FVM_DETAILS,16);
+        Check(state.compactRows==compact,"PRECONDITION: Explorer's Compact view setting was not taken");
+        const int first=canvas.Row(L"first.txt"), second=canvas.Row(L"second.txt");
+        Check(first>=0 && second==first+1,"PRECONDITION: two neighbouring rows");
+        RECT client{}; GetClientRect(state.hwnd,&client);
+        const auto gap=[&](const std::wstring& theme) {
+            canvas.Apply(settings,L"theme",theme);
+            canvas.Select({first,second}); const auto image=canvas.Render(); canvas.Select({});
+            const auto red=[](const BYTE* p) {return p[2]>=128 && p[1]<=8 && p[3]>=128;};
+            // A column without text: the end of the Name cell, past the short names.
+            const int x=int(canvas.NameArea(first).right)-Scale96(6,dpi);
+            const auto a=LayoutRowVisual(state,first,1.f), b=LayoutRowVisual(state,second,1.f);
+            int y=int(std::floor(a.top+a.height*.5f)), end=int(std::ceil(b.top+b.height*.5f));
+            Check(red(image.At(x,y)) && red(image.At(x,end)),"PRECONDITION: both rows are highlighted at the probe");
+            // Unpainted scanlines between the two highlights.
+            int empty=0;
+            for(;y<end;++y) if(image.At(x,y)[3]==0) ++empty;
+            return empty;
+        };
+        const auto both=[&](int normal,int compactGap) {
+            return L"<theme><variables view-item-gap=\""+std::to_wstring(normal)+L"px\" view-item-gap-compact=\""+
+                std::to_wstring(compactGap)+L"px\" /></theme>";
+        };
+        const int builtIn=gap(L"");
+        const int expectedBuiltIn=compact ? 0 : 2*MulDiv(2,dpi,96);
+        if(builtIn!=expectedBuiltIn) std::cout<<"GAP built-in="<<builtIn<<" expected="<<expectedBuiltIn<<std::endl;
+        Check(builtIn==expectedBuiltIn,"the built-in gap between rows changed");
+        for(const auto [normal,compactGap]:std::initializer_list<std::pair<int,int>>{{0,2},{8,0},{6,2}}) {
+            const int expected=MulDiv(compact ? compactGap : normal,dpi,96);
+            const int measured=gap(both(normal,compactGap));
+            if(std::abs(measured-expected)>1)
+                std::cout<<"GAP normal="<<normal<<" compact="<<compactGap<<" measured="<<measured<<" expected="<<expected<<std::endl;
+            Check(std::abs(measured-expected)<=1,compact ? "view-item-gap-compact did not set the gap between compact rows" :
+                "view-item-gap did not set the gap between rows");
+        }
+        // Each variable alone leaves the other mode's built-in gap.
+        const int other=gap(compact ? L"<theme><variables view-item-gap=\"12px\" /></theme>" :
+            L"<theme><variables view-item-gap-compact=\"12px\" /></theme>");
+        Check(other==expectedBuiltIn,"one mode's gap variable changed the other mode's gap");
+        canvas.Apply(settings,L"theme",L"");
+    }
+    std::cout<<"PASS: view-item-gap and view-item-gap-compact set the gap between rows, DPI-scaled, in each mode\n";
+}
+
+// A theme's item gap never cuts into an item: with a huge gap (400 px) the
+// highlight still spans everything the item draws (icon, name, selection
+// checkbox), and the item's own drawing does not move or change. List rows
+// with Compact view off and on, large and small icons and tiles, at 96 and
+// 192 DPI. What the
+// item draws is read from the frame itself (the selected item with an
+// invisible highlight), not from the mod's layout.
+static void TestItemGapKeepsContent(const std::wstring& fixture) {
+    const std::vector<std::wstring> names={L"first.txt",L"second.txt",L"third.txt"};
+    const auto folder=std::filesystem::path(fixture)/L"option-item-gap-content";
+    MakeFiles(folder,names);
+    Settings settings;
+    struct ResetCompact { ~ResetCompact() { ExplorerSettingsFixture::compact=false; } } resetCompact;
+    struct Mode { const char* name; UINT view; int size; bool compact; };
+    for(const int dpi:{96,192}) for(const Mode mode:{Mode{"details",FVM_DETAILS,16,false},Mode{"compact",FVM_DETAILS,16,true},
+                                                     Mode{"large icons",FVM_ICON,48,false},
+                                                     Mode{"small icons",FVM_SMALLICON,16,false},Mode{"tiles",FVM_TILE,48,false}}) {
+        Regression::Scope scope((std::to_string(dpi)+" dpi, "+mode.name).c_str());
+        ExplorerSettingsFixture::compact=mode.compact;
+        Canvas canvas(folder,int(names.size()),dpi,false);
+        auto& state=canvas.state;
+        PrepareProbe(canvas,settings);
+        canvas.Apply(settings,L"Selection.filenameOnlySelection",L"alwaysOff");
+        canvas.Layout(mode.view,mode.size);
+        Check(state.compactRows==mode.compact,"PRECONDITION: Explorer's Compact view setting was not taken");
+        // Explorer's "Item check boxes": the selected item shows its checkbox.
+        state.clickPolicy.checkSelect=true;
+        const int row=canvas.Row(L"first.txt");
+        Check(row>=0,"PRECONDITION: the item is listed");
+        const auto visual=LayoutRowVisual(state,row,1.f);
+        RECT client{}; GetClientRect(state.hwnd,&client);
+        const RECT band{state.gridView ? LONG(std::floor(ListStartX(state)+visual.left)) : 0,LONG(std::floor(visual.top)),
+            state.gridView ? LONG(std::ceil(ListStartX(state)+visual.left+(visual.width>0.f ? visual.width : state.itemWidth))) : client.right,
+            LONG(std::ceil(visual.top+visual.height))};
+        const auto frame=[&](const std::wstring& theme,int opacity) {
+            canvas.Apply(settings,L"theme",theme);
+            canvas.Apply(settings,L"Selection.selectionOpacity",std::to_wstring(opacity));
+            canvas.Select({row}); const auto image=canvas.Render(); canvas.Select({});
+            return image;
+        };
+        const auto drawn=[&](const Image& image) {return image.Find(band,[](const BYTE* p) {return p[3]>0;});};
+        const std::wstring huge=L"<theme><variables view-item-gap=\"400px\" view-item-gap-compact=\"400px\" /></theme>";
+        const auto content=drawn(frame(L"",0)), hugeContent=drawn(frame(huge,0));
+        Check(!content.Empty(),"PRECONDITION: the item drew nothing");
+        if(hugeContent.left!=content.left || hugeContent.right!=content.right ||
+           hugeContent.top!=content.top || hugeContent.bottom!=content.bottom)
+            std::cout<<"GAP content "<<content.left<<","<<content.top<<".."<<content.right<<","<<content.bottom<<" huge "
+                <<hugeContent.left<<","<<hugeContent.top<<".."<<hugeContent.right<<","<<hugeContent.bottom<<std::endl;
+        Check(hugeContent.left==content.left && hugeContent.right==content.right &&
+            hugeContent.top==content.top && hugeContent.bottom==content.bottom,"a huge item gap moved or cut the item's drawing");
+        const auto highlight=frame(huge,100).Find(band,[](const BYTE* p) {return p[2]>=128 && p[1]<=8 && p[3]>=128;});
+        if(highlight.Empty() || highlight.top>content.top || highlight.bottom<content.bottom ||
+           (state.gridView && (highlight.left>content.left || highlight.right<content.right)))
+            std::cout<<"GAP highlight "<<highlight.left<<","<<highlight.top<<".."<<highlight.right<<","<<highlight.bottom
+                <<" content "<<content.left<<","<<content.top<<".."<<content.right<<","<<content.bottom<<std::endl;
+        Check(!highlight.Empty() && highlight.top<=content.top && highlight.bottom>=content.bottom,
+            "a huge item gap cut the highlight into the item's icon, name or checkbox (height)");
+        Check(!state.gridView || (highlight.left<=content.left && highlight.right>=content.right),
+            "a huge item gap cut the highlight into the item's icon or caption (width)");
+        canvas.Apply(settings,L"theme",L"");
+    }
+    std::cout<<"PASS: a huge item gap leaves every item element whole and inside its highlight\n";
+}
 static void TestAppearance(const std::wstring& fixture) {
     const std::vector<std::wstring> names={L"HHHH.TXT",L"Wide WWWW name.txt",L".dotfile.txt",
         L"AAAAAAAAAAAAAAAAAAAAAAAA.WWWW"};

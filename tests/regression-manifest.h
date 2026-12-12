@@ -138,6 +138,8 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("option-effects-zoom", PARALLEL, OptionEffects::TestZoomInputs(fixture)),
     REGRESSION("dpi-scaled-geometry", PARALLEL, OptionEffects::TestDpiScaledGeometry(fixture)),
     REGRESSION("option-effects-appearance", PARALLEL, OptionEffects::TestAppearance(fixture)),
+    REGRESSION("option-effects-item-gap", PARALLEL, OptionEffects::TestItemGapVariables(fixture)),
+    REGRESSION("option-effects-item-gap-content", PARALLEL, OptionEffects::TestItemGapKeepsContent(fixture)),
     REGRESSION("option-live-sweep-details", PARALLEL,
         OptionEffects::TestLiveSweep(fixture,{{FVM_DETAILS,16}},L"details",false)),
     REGRESSION("option-live-sweep-details-startup-1", PARALLEL,
