@@ -3,10 +3,13 @@
 ## 1.1.41
 - **ADDED** With "Single-click to open an item (point to select)" on, resting the mouse on an item selects it, as in Explorer. This now works in expanded folders and Miller columns too. In Miller columns the selected folder opens, as with the arrow keys. Holding Ctrl or Shift leaves the selection as it is.
 - **ADDED** Themes can set the space between the backgrounds of neighbouring items (selection, hover, zebra stripes) with the `view-item-gap` variable, and in Explorer's Compact view with `view-item-gap-compact`. See THEMING.md.
+- **ADDED** Dragging items with the right mouse button, as in Explorer. When you drop them, Windows shows its menu with Copy here, Move here and Create shortcuts here (and any options other apps add). This also works when dropping into the same folder, on the items themselves or on another file there. A right click that does not move still opens the normal right-click menu.
 
 - **IMPROVED** Miller column dividers now use the same color and thickness as the line beside Explorer's navigation pane, in light and dark mode.
 - **IMPROVED** The file info tooltip now appears after the same steady delay each time. Small mouse movements no longer keep pushing it back.
 
+- **FIXED** A file that changed while the folder was open (for example a log still being written) kept showing its old size, date and attributes until you pressed F5.
+- **FIXED** After dragging something in the normal Explorer view and switching back to the mod, dragging in the mod showed two drag pictures on top of each other.
 - **FIXED** Delete, Cut, Copy and dragging no longer act on a previously selected file when you pick a file Explorer has not listed yet (for example a new file on a network or SSHFS drive). They act on the file you see selected.
 - **FIXED** A Delete, Cut or Copy pressed while a large selection is still being prepared no longer runs on fewer files when one of them could not be confirmed. It is cancelled, and you can press it again on what is still selected.
 - **FIXED** A view could stop following View changes made from the command bar (right-click View still worked), for example in This PC. The view now picks up the change, and the mod keeps trying to connect to Explorer's view events instead of giving up.

@@ -581,3 +581,66 @@ static void TestInlineDirsLiveParityItemTips(const std::wstring& fixture) {
     }
     std::cout<<"PASS: item tooltips inside expanded folders match the folder opened directly\n";
 }
+
+// A file written through an open handle (a log capture) lists with the size
+// the folder had when it was listed. When the writer closes it, the Shell's
+// item report (UPDATEITEM) makes the row show the file's size as Windows
+// reads it now, without a refresh of the folder.
+static void TestUpdatedItemShowsNewSize(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root = JoinPath(fixture, L"updated-size");
+    InlineDirs::MakeFolder(root);
+    const auto file = JoinPath(root, L"capture.txt");
+    InlineDirs::MakeFile(file);
+    Live live(root, 1);
+    auto& s = live.state;
+    live.Settle("the folder did not settle");
+    Present(live); // Details shown, as on screen.
+    const auto row = [&] { return GpuRowForNativePath(s, file); };
+    const auto shown = [&] { const int i = row(); return i >= 0 ? s.entries[size_t(i)].size : std::wstring(L"?"); };
+    Check(row() >= 0 && s.entries[size_t(row())].detailsReady, "PRECONDITION: the file's details were never shown");
+    const auto before = shown();
+    {
+        HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(h != INVALID_HANDLE_VALUE, "PRECONDITION: the file could not be opened");
+        std::string block(1 << 20, 'x');
+        DWORD written = 0;
+        for (int i = 0; i < 3; ++i) WriteFile(h, block.data(), DWORD(block.size()), &written, nullptr);
+        // Another modified date and attribute too: every listed fact changes.
+        SYSTEMTIME at{2001, 2, 0, 3, 4, 5, 6, 0}; FILETIME stamp{};
+        SystemTimeToFileTime(&at, &stamp);
+        SetFileTime(h, nullptr, nullptr, &stamp);
+        CloseHandle(h);
+        Check(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY), "PRECONDITION: the file's attribute was not set");
+    }
+    WIN32_FILE_ATTRIBUTE_DATA facts{};
+    Check(GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &facts), "PRECONDITION: the file's facts were not read");
+    // What Windows reports for the file now: the independent expectation.
+    std::wstring expected;
+    {
+        ComPtr<IShellItem2> item;
+        Check(SUCCEEDED(SHCreateItemFromParsingName(file.c_str(), nullptr, IID_PPV_ARGS(&item))),
+            "PRECONDITION: the file has no Shell item");
+        ComPtr<IPropertyStore> store;
+        PWSTR text = nullptr;
+        Check(SUCCEEDED(item->GetPropertyStore(GPS_DEFAULT, IID_PPV_ARGS(&store))) &&
+            SUCCEEDED(PSFormatForDisplayAlloc(PKEY_Size, [&] { PROPVARIANT v{}; store->GetValue(PKEY_Size, &v); return v; }(),
+                PDFF_DEFAULT, &text)), "PRECONDITION: Windows does not format the file's size");
+        expected = text; CoTaskMemFree(text);
+    }
+    Check(expected != before, "PRECONDITION: the written size formats as the listed one");
+    const unsigned hints = live.host.shellHints;
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, file.c_str(), nullptr);
+    live.Until([&] { return live.host.shellHints > hints; }, "PRECONDITION: the Shell's item report never arrived");
+    FlushShellChangeHints(s, GetTickCount64() + kShellVisualCoalesceMs + 1);
+    Present(live); // The mod's own completion: details shown again.
+    const auto after = shown();
+    if (after != expected)
+        std::wcout << L"CASE listed=" << before << L" shown=" << after << L" Windows=" << expected << std::endl;
+    Check(after == expected, "an updated file still shows the size it was listed with");
+    const auto& e = s.entries[size_t(row())];
+    Check(!CompareFileTime(&e.lastWrite, &facts.ftLastWriteTime), "an updated file keeps the modified date it was listed with");
+    Check((e.attributes & FILE_ATTRIBUTE_READONLY) != 0, "an updated file keeps the attributes it was listed with");
+    SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL);
+    std::cout << "PASS: a file's update report shows its new size, date and attributes\n";
+}

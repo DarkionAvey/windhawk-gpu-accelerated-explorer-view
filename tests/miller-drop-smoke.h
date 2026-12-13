@@ -139,6 +139,94 @@ static void TestMillerCrossColumnDrop(const std::wstring& fixture) {
     std::cout<<"PASS: items move between Miller columns both ways, onto empty space and onto folders; releases over their own column are no-ops\n";
 }
 
+// A right drag (as in Explorer): pressing the right button on an item and
+// moving past the drag distance starts the Shell drag of that item. The drag
+// follows the right button: releasing it drops, the left button cancels.
+// Released over its own items, a sibling file or its folder's empty space,
+// the drop goes to its folder (the target's Copy/Move/Create shortcuts menu),
+// in the first column and in a later one; a left drag there stays a no-op.
+// The menu itself is not opened: the drag leaves before the release.
+static void TestMillerRightDrag(const std::wstring& fixture) {
+    using namespace MillerDrop;
+    MillerOn miller;
+    const auto root=InlineLive::MakeTree(fixture,L"miller-right-drag");
+    InlineDirs::MakeFile(JoinPath(root,L"eta.txt")); // A sibling file in the first column.
+    ModifierFixture::Session modifiers;
+    TouchFixture::Session drags;
+    Live live(root,ListedCount(root));
+    FocusFixture::Session focus(live.host.frame,live.state.hwnd);
+    auto& s=live.state;
+    InitializeShellDragDrop(s);
+    Check(s.shellOleInitialized && s.shellDropBridge,"PRECONDITION: drag and drop unavailable");
+    PresentList(live);
+    const int alpha=Row(s,0,L"alpha");
+    Check(alpha>=0,"PRECONDITION: alpha is not listed");
+    OpenMillerFolder(s,0,alpha);
+    live.Settle("the folder's column did not list");
+    Check(s.miller.columns.size()==2,"PRECONDITION: the folder did not open as a column");
+    // What the overlay's drop target offers at a client point for a button.
+    const auto offered=[&](POINT to,DWORD button) {
+        POINT screen=to; ClientToScreen(s.hwnd,&screen);
+        auto& target=*s.shellDropBridge.Get();
+        DWORD effect=DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK;
+        Check(SUCCEEDED(target.DragEnter(TouchFixture::dragData,button,POINTL{screen.x,screen.y},&effect)),"drag enter");
+        effect=DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK;
+        Check(SUCCEEDED(target.DragOver(button,POINTL{screen.x,screen.y},&effect)),"drag over");
+        target.DragLeave();
+        return effect&(DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK);
+    };
+    struct Case { const char* name; size_t column; const wchar_t* item; const wchar_t* sibling; };
+    for(const Case& c:{Case{"first column",0,L"zeta.txt",L"eta.txt"},Case{"later column",1,L"a.txt",L"b.txt"}}) {
+        Regression::Scope scope(c.name);
+        const POINT from=ItemPoint(s,c.column,c.item);
+        const POINT moved{from.x+GetSystemMetrics(SM_CXDRAG)+2,from.y+GetSystemMetrics(SM_CYDRAG)+2};
+        const POINT sibling=ItemPoint(s,c.column,c.sibling), blank=BlankPoint(s,c.column);
+        bool ran=false;
+        TouchFixture::duringDrag=[&] {
+            ran=true;
+            Check(TouchFixture::dragPaths.size()==1 && TouchFixture::dragPaths[0]==live.Path(c.column ? std::wstring(L"alpha\\")+c.item : c.item),
+                "a right drag did not carry the pressed item");
+            for(POINT at:{from,sibling,blank})
+                Check(offered(at,MK_RBUTTON)!=DROPEFFECT_NONE,"a right drag over its own folder was refused (no menu)");
+            Check(offered(from,MK_LBUTTON)==DROPEFFECT_NONE && offered(sibling,MK_LBUTTON)==DROPEFFECT_NONE &&
+                offered(blank,MK_LBUTTON)==DROPEFFECT_NONE,"a left drag over its own folder was not a no-op");
+            // Asked last: releasing the right button ends the drag (as a drop).
+            auto* source=TouchFixture::dragSource;
+            Check(source!=nullptr,"PRECONDITION: the drag has no source");
+            Check(source->QueryContinueDrag(FALSE,MK_RBUTTON)==S_OK,"a right drag did not continue while the right button is held");
+            Check(source->QueryContinueDrag(FALSE,MK_RBUTTON|MK_LBUTTON)==DRAGDROP_S_CANCEL,"the left button did not cancel a right drag");
+            Check(source->QueryContinueDrag(TRUE,MK_RBUTTON)==DRAGDROP_S_CANCEL,"Esc did not cancel a right drag");
+            Check(source->QueryContinueDrag(FALSE,0)==DRAGDROP_S_DROP,"releasing the right button did not drop");
+        };
+        // A click on the sibling first (the column takes the focus, as the user's
+        // pointer gives it), so the dragged item is pressed unselected.
+        Click(live,sibling);
+        TouchFixture::promoted=true;
+        PointerFixture::Session pointer;
+        PointerFixture::held=false; PointerFixture::otherHeld=VK_RBUTTON;
+        PointerFixture::At(s.hwnd,moved);
+        const unsigned before=TouchFixture::drags;
+        OverlayProc(s.hwnd,WM_RBUTTONDOWN,MK_RBUTTON,At(from));
+        // Below the drag distance: still a right click.
+        OverlayProc(s.hwnd,WM_MOUSEMOVE,MK_RBUTTON,At(POINT{from.x+1,from.y}));
+        Check(TouchFixture::drags==before,"a right press started a drag before the drag distance");
+        OverlayProc(s.hwnd,WM_MOUSEMOVE,MK_RBUTTON,At(moved));
+        AwaitSelectionIdentities(s);
+        TouchFixture::duringDrag={};
+        Check(TouchFixture::drags==before+1 && ran,"pressing the right button on an item and moving did not start a drag");
+        Check(s.rightDragRow<0,"the right press was still armed after its drag");
+        {
+            const int item=Row(s,c.column,c.item), other=Row(s,c.column,c.sibling);
+            ColumnBinding bound(s,c.column,true);
+            Check(item>=0 && other>=0 && s.selectedFlags[size_t(item)] && !s.selectedFlags[size_t(other)],
+                "a right drag of an unselected item did not select it alone");
+        }
+        Check(Exists(live.Path(L"zeta.txt")) && Exists(live.Path(L"alpha\\a.txt")),"a right drag moved an item without a drop");
+    }
+    std::cout<<"PASS: a right drag starts the Shell drag, follows the right button, and drops into its own folder\n";
+}
+
+
 namespace MillerZipDrop {
 // An archive's item names as the Shell lists them (sorted).
 inline std::vector<std::wstring> ArchiveNames(const std::wstring& zip) {

@@ -25,6 +25,7 @@ inline thread_local std::function<void()> duringDrag;
 // The drag loop's data object while duringDrag runs, and the effect the
 // drop it performs reports back (OLE's DoDragDrop result). No drop: cancel.
 inline thread_local IDataObject* dragData=nullptr;
+inline thread_local IDropSource* dragSource=nullptr; // The drag's source while duringDrag runs.
 inline thread_local DWORD dropEffect=DROPEFFECT_NONE;
 inline thread_local std::vector<std::wstring> dragPaths;
 struct Binding {INTERACTION_CONTEXT_OUTPUT_CALLBACK2 callback=nullptr; void* client=nullptr; float deceleration=0.f; bool tapsOnly=false;};
@@ -95,9 +96,9 @@ inline HRESULT WINAPI Drag(HWND hwnd,IDataObject* data,IDropSource* source,DWORD
             }
         }
     }
-    ++drags; dragData=data; dropEffect=DROPEFFECT_NONE;
+    ++drags; dragData=data; dragSource=source; dropEffect=DROPEFFECT_NONE;
     if(duringDrag) duringDrag();
-    dragData=nullptr; *effect=dropEffect; promoted=false;
+    dragData=nullptr; dragSource=nullptr; *effect=dropEffect; promoted=false;
     return dropEffect ? DRAGDROP_S_DROP : DRAGDROP_S_CANCEL;
 }
 inline HRESULT WINAPI OleDrag(IDataObject* data,IDropSource* source,DWORD allowed,DWORD* effect) {

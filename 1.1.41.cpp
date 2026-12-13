@@ -2454,6 +2454,9 @@ struct Entry : EntrySortKey {
     unsigned long long propertyEpoch = 1;
     // Refresh freshness is independent of the last displayed property values.
     unsigned long long detailsRefreshEpoch = 0;
+    // The Shell reported a change to the item (UPDATEITEM): its listed size,
+    // times and attributes are stale. Its next details job reads them again.
+    bool factsStale = false;
     DWORD attributes = 0; // Captured by the names worker; never queried while painting.
     SharedPidl shellChild; // Exact enumerated relative PIDL, including compound children.
     ULONGLONG driveUsed = 0, driveTotal = 0;
@@ -3046,6 +3049,9 @@ struct DragPreview : DragPreviewImage {
     ULONG_PTR token=0;
     std::array<DragPreviewImage,kDragPreviewImages-1> behind;
     size_t imageCount=1;
+    // A right drag: the drop target's menu picks the operation, so no
+    // operation symbol or caption is drawn (a refused target still shows).
+    bool menuDrop=false;
     DragPreviewImage& Image(size_t index) {return index ? behind[index-1]:*this;}
     const DragPreviewImage& Image(size_t index) const {return index ? behind[index-1]:*this;}
     std::wstring description;
@@ -3533,6 +3539,7 @@ struct DetailRequest {
     // Only unresolved PROPERTYKEYs. Previously painted columns stay cached.
     std::vector<PROPERTYKEY> missingKeys;
     bool thisPcRoot = false; // A This PC row: its type and capacity come from the drive worker.
+    bool refreshFacts = false; // Entry::factsStale: read the file's facts on the worker first.
 };
 struct DetailJob {
     size_t nextRequest = 0;
@@ -3549,6 +3556,11 @@ struct DetailValue {
     std::wstring date, type, size;
     std::vector<ColumnCell> cells;
     unsigned long long columnEpoch = 0;
+    // The facts read again for a refreshFacts request, for the row.
+    bool factsRead = false;
+    DWORD attributes = 0;
+    ULONGLONG byteSize = 0;
+    FILETIME created{}, accessed{}, modified{};
 };
 // Releases a Shell change registration made for `window`. Releasing delivers
 // its pending reports to the window synchronously; from inside a handler (a
@@ -5681,6 +5693,7 @@ struct ViewState : FolderModel {
         // A drag pressed on the selection: started when they arrive if its
         // button is still down (the item under it, by path).
         std::wstring dragItem;
+        DWORD dragButton = MK_LBUTTON; // The button the waiting drag was started with.
         int dragColumn = -1;
         std::vector<std::wstring> dragPaths;
     } inlineSelectionCache;
@@ -6222,6 +6235,13 @@ struct ViewState : FolderModel {
     int shellDragRow = -1;
     std::wstring shellDragItem; // Reject a refreshed row that no longer contains the pressed item.
     POINT shellDragStart{};
+    // A right press on an item: past the system drag distance it starts the
+    // same Shell drag, carried by the right button, so the drop target shows
+    // Windows' Copy here / Move here / Create shortcuts here menu. Released
+    // first, it is an ordinary right click (the context menu).
+    int rightDragRow = -1;
+    std::wstring rightDragItem;
+    POINT rightDragStart{};
     bool shellDragCollapseOnClick = false;
     bool shellDragToggleOnClick = false;
     bool shellDragRunning = false;
@@ -6711,7 +6731,7 @@ struct ViewState : FolderModel {
     X(reflowLayoutTransition) X(rowSceneRevision) X(lastIconFirst) \
     X(measuredNameIndex) X(measuredNameAvailable) X(measuredNameWidth) \
     X(checkboxHot) X(checkboxPress) X(touchHotRow) X(touchHotItem) X(shellDropHotRow) \
-    X(mousePressRow) X(mouseClickRow) X(shellDragRow) X(shellDragItem) \
+    X(mousePressRow) X(mouseClickRow) X(shellDragRow) X(shellDragItem) X(rightDragRow) X(rightDragItem) \
     X(presentationItems) X(presentationEntries) X(presentationRows) X(presentationGroups) \
     X(presentationSectionIndices) X(presentationDocumentHeight) X(presentationGroupOrigin) \
     X(presentationModelFolder) X(presentationModelGrouping) X(presentationOrderHash) \
@@ -6742,7 +6762,7 @@ struct ListPane {
         millerPathRow = lastIconFirst = measuredNameIndex = -1;
         measuredNameAvailable = -1.f;
         checkboxHot = checkboxPress = touchHotRow = shellDropHotRow = -1;
-        mousePressRow = mouseClickRow = shellDragRow = -1;
+        mousePressRow = mouseClickRow = shellDragRow = rightDragRow = -1;
     }
 };
 
@@ -8565,6 +8585,7 @@ void ResetMouseClickSequence(ViewState& state, bool folderChanged = false) {
     state.mousePressControl = false;
     state.mousePressShift = false;
     state.shellDragRow = -1; state.shellDragItem.clear();
+    state.rightDragRow = -1; state.rightDragItem.clear();
     state.shellDragCollapseOnClick = false;
     state.shellDragToggleOnClick = false;
     state.mousePressRow = -1;
@@ -15653,6 +15674,20 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
                     return std::any_of(req.missingKeys.begin(), req.missingKeys.end(),
                         [&](const PROPERTYKEY& present) { return SameKey(k, present); });
                 };
+                // A reported change: the item as it is now, not as listed (a
+                // file written through a handle lists its old size until closed).
+                WIN32_FILE_ATTRIBUTE_DATA now{};
+                if (req.refreshFacts &&
+                    GetFileAttributesExW(LongPathForm(req.path).c_str(), GetFileExInfoStandard, &now)) {
+                    req.attributes = now.dwFileAttributes;
+                    if (!req.folder) {
+                        req.size = (static_cast<ULONGLONG>(now.nFileSizeHigh) << 32) | now.nFileSizeLow;
+                        req.sizeKnown = true;
+                    }
+                    req.created = now.ftCreationTime; req.accessed = now.ftLastAccessTime; req.modified = now.ftLastWriteTime;
+                    v.factsRead = true; v.attributes = req.attributes; v.byteSize = req.size;
+                    v.created = req.created; v.accessed = req.accessed; v.modified = req.modified;
+                }
                 if (hasColumn(PKEY_DateModified)) v.date = FormatFileTime(req.modified);
                 if (hasColumn(PKEY_ItemTypeText)) v.type = GetTypeName(typeNames, req.path, req.folder);
                 if (hasColumn(PKEY_Size)) {
@@ -17983,6 +18018,7 @@ void QueueVisibleDetails(ViewState& state) {
         req.accessed = e.accessed;
         req.folder = e.folder;
         req.shellIdentity = e.shellIdentity;
+        req.refreshFacts = e.factsStale && !e.shellIdentity;
         job.requests.push_back(std::move(req));
     }
     if (job.requests.empty() || !EnsureProviderWorkers(state, TabBackground::Lane::Details, false)) return;
@@ -21322,6 +21358,13 @@ bool ReceiveDirectoryResults(ViewState& state, DirectoryDelivery delivery = Dire
                 if (v.columnEpoch != state.columnEpoch ||
                     (v.thisPc && !state.thisPcGpu) ||
                     (!v.path.empty() && e.path != v.path)) continue;
+                if (v.factsRead) {
+                    // A folder's size is its content's, counted elsewhere.
+                    if (!e.folder) { e.byteSize = v.byteSize; e.byteSizeKnown = true; }
+                    e.attributes = v.attributes;
+                    e.created = v.created; e.accessed = v.accessed; e.lastWrite = v.modified;
+                    e.factsStale = false;
+                }
                 // A new visible property must not erase data already shown
                 // in any other column. Merge only the keys this request
                 // actually resolved, including legitimately empty values.
@@ -31226,6 +31269,7 @@ void DrawDragPreview(ID2D1DeviceContext* target,const DragPreview& preview,
     ComPtr<IDWriteRenderingParams> textParams; target->GetTextRenderingParams(&textParams);
     const auto textMode=target->GetTextAntialiasMode();
     SetCompatibleTextRendering(target,nullptr,D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    if(blocked || !preview.menuDrop)
     DrawCenteredDragLabel(target,brush.Get(),blocked ? L"\U0001F6AB":preview.effect&DROPEFFECT_LINK ? L"\U0001F517":preview.effect&DROPEFFECT_COPY ? L"\U0001F4CB":
         preview.rtl ? L"\u2B05\uFE0F":L"\u27A1\uFE0F",L"Segoe UI Emoji",badge*.82f,rect,preview.foreground,true,glyph);
     SetCompatibleTextRendering(target,textParams.Get(),textMode);
@@ -38543,7 +38587,7 @@ void ResetInlineIdentities(ViewState& state) {
     if (state.background) state.background->identityGeneration.store(0, std::memory_order_release);
 }
 void ContextMenu(ViewState& state, int index, POINT screen, bool keyboard);
-void StartNativeShellDrag(ViewState& state, int row);
+void StartNativeShellDrag(ViewState& state, int row, DWORD button = MK_LBUTTON);
 int GpuRowForNativePath(const ViewState& state, const std::wstring& path);
 bool InvokeInlineSelectionCommand(ViewState& state, const char* verb, DWORD modifiers, POINT* at);
 void RenameInlineSelection(ViewState& state, const std::wstring& text);
@@ -38613,11 +38657,12 @@ void ReceiveInlineIdentities(ViewState& state) {
         const auto item = std::move(cache.dragItem);
         cache.dragItem.clear();
         const auto paths = std::move(cache.dragPaths);
+        const DWORD button = cache.dragButton;
         const bool held = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
         if (held) replay(cache.dragColumn, paths, [&] {
             const int row = GpuRowForNativePath(state, item);
             if (row >= 0 && size_t(row) < state.entries.size() && state.entries[size_t(row)].path == item)
-                StartNativeShellDrag(state, row);
+                StartNativeShellDrag(state, row, button);
         });
         if (!alive()) return;
     }
@@ -41710,6 +41755,10 @@ struct GpuDragOrigin {
     // The folder the dragging list shows (ListedFolderPath): its selected
     // rows are the dragged items; another Miller column's selection is not.
     std::wstring list;
+    // The source draws its own drag preview: a target over the mod must not
+    // also show the Shell's drag image. The data object Explorer hands out
+    // can still carry the image of an earlier drag made in the native view.
+    bool ownPreview = false;
 };
 SRWLOCK g_gpuDragOriginLock = SRWLOCK_INIT;
 std::vector<GpuDragOrigin> g_gpuDragOrigins;
@@ -41717,10 +41766,10 @@ std::vector<GpuDragOrigin> g_gpuDragOrigins;
 void RegisterGpuDragOrigin(IDataObject* object, HWND overlay,
                            const std::wstring& folder,
                            const std::wstring& primaryItem,
-                           const std::wstring& list) {
+                           const std::wstring& list, bool ownPreview) {
     if (!object) return;
     AcquireSRWLockExclusive(&g_gpuDragOriginLock);
-    g_gpuDragOrigins.push_back({object, overlay, folder, primaryItem, list});
+    g_gpuDragOrigins.push_back({object, overlay, folder, primaryItem, list, ownPreview});
     ReleaseSRWLockExclusive(&g_gpuDragOriginLock);
 }
 
@@ -41831,6 +41880,11 @@ class ShellDropBridge final : public IDropTarget {
     // same folder) must keep Explorer's original Shell IDropTarget behavior.
     bool IsSourceLocation(ViewState& s, int row) const {
         if (!hasDragOrigin_) return false;
+        // A right drop into its own folder is Explorer's way to make a
+        // shortcut or a copy beside the items: the target's menu is shown
+        // (measured in native Explorer, 1.1.41). HitItem sends a release
+        // over a dragged item there too.
+        if (row < 0 && (dragButtons_ & MK_RBUTTON)) return false;
         // Empty space is the bound list's folder: a Miller column's own.
         if (row < 0) {
             return ListedFolderPath(s) == dragOrigin_.folder;
@@ -41845,6 +41899,24 @@ class ShellDropBridge final : public IDropTarget {
             s.entries[static_cast<size_t>(row)].path == dragOrigin_.primaryItem;
     }
 
+    // A right drag released over its own items in an expanded folder drops
+    // into that folder (HitItem does this for the listed folder's items).
+    bool IntoOwnFolder(ViewState& s, int row) const {
+        return row >= 0 && (dragButtons_ & MK_RBUTTON) && static_cast<size_t>(row) < s.entries.size() &&
+            s.entries[size_t(row)].treeDepth && IsSourceLocation(s, row);
+    }
+    bool RefusedHere(ViewState& s, int row) const { return IsSourceLocation(s, row) && !IntoOwnFolder(s, row); }
+    // The background drop target of an inline item's own folder.
+    ComPtr<IDropTarget> OwnFolderTarget(ViewState& s, int row) const {
+        ComPtr<IDropTarget> target;
+        if (PIDLIST_ABSOLUTE raw = InlineRowItemId(s.entries[size_t(row)])) {
+            OwnedPidl item(raw);
+            ComPtr<IShellFolder> parent;
+            if (SUCCEEDED(SHBindToParent(item.get(), IID_PPV_ARGS(&parent), nullptr)) && parent)
+                parent->CreateViewObject(s.nativeHwnd, IID_PPV_ARGS(&target));
+        }
+        return target;
+    }
     ViewState* CurrentView() const {
         ViewState* s = IsWindow(hwnd_) ? State(hwnd_) : nullptr;
         return s && s->visible && s->inScope && s->loaded &&
@@ -41863,6 +41935,10 @@ class ShellDropBridge final : public IDropTarget {
         const int row = RowFromPoint(s, p.y, p.x);
         if (row < 0 || row >= s.total || !DisplayedRow(s, row) ||
             static_cast<size_t>(row) >= s.entries.size()) return -1;
+        // A right drag released over its own items, as in Explorer's list,
+        // drops into their folder (its menu: copy, move, shortcut beside them).
+        if ((dragButtons_ & MK_RBUTTON) && hasDragOrigin_ && !dragOrigin_.folder.empty() &&
+            ListedFolderPath(s) == dragOrigin_.folder && IsSourceLocation(s, row)) return -1;
         return row;
     }
     ComPtr<IDropTarget> Resolve(ViewState& s, int row) const {
@@ -41877,6 +41953,11 @@ class ShellDropBridge final : public IDropTarget {
             // Copied before the Shell calls below, which can pump and replace
             // the rows (a reference would then dangle).
             const bool folder = s.entries[size_t(row)].folder;
+            // A left drag from that folder: a move onto itself, refused (below).
+            const auto& childPath = s.entries[size_t(row)].path;
+            const size_t slash = childPath.find_last_of(L'\\');
+            const bool leftFromThere = hasDragOrigin_ && !(dragButtons_ & MK_RBUTTON) && slash != std::wstring::npos &&
+                !_wcsicmp(childPath.substr(0, slash).c_str(), dragOrigin_.folder.c_str());
             if (PIDLIST_ABSOLUTE raw = InlineRowItemId(s.entries[size_t(row)])) {
                 OwnedPidl item(raw);
                 ComPtr<IShellFolder> parent;
@@ -41884,7 +41965,7 @@ class ShellDropBridge final : public IDropTarget {
                 if (SUCCEEDED(SHBindToParent(item.get(), IID_PPV_ARGS(&parent), &leaf)) && parent) {
                     const HRESULT hr = parent->GetUIObjectOf(s.nativeHwnd, 1, &leaf, IID_IDropTarget, nullptr,
                         reinterpret_cast<void**>(target.GetAddressOf()));
-                    if (!target && !folder && (hr == E_NOTIMPL || hr == E_NOINTERFACE))
+                    if (!target && !folder && !leftFromThere && (hr == E_NOTIMPL || hr == E_NOINTERFACE))
                         parent->CreateViewObject(s.nativeHwnd, IID_PPV_ARGS(&target));
                     else if (!target && g_perf.load(std::memory_order_relaxed))
                         Wh_Log(L"[GPU dragdrop] item drop target failed hr=0x%08X folder=%d; drop refused", unsigned(hr), int(folder));
@@ -41895,16 +41976,23 @@ class ShellDropBridge final : public IDropTarget {
         if (row >= 0 && s.folder) {
             PITEMID_CHILD child = nullptr;
             EntryChildPidl(s, s.entries[static_cast<size_t>(row)], &child);
+            HRESULT hr = E_FAIL;
             if (child) {
                 PCUITEMID_CHILD items[] = {child};
-                s.folder->GetUIObjectOf(s.nativeHwnd, 1, items,
+                hr = s.folder->GetUIObjectOf(s.nativeHwnd, 1, items,
                     IID_IDropTarget, nullptr,
                     reinterpret_cast<void**>(target.GetAddressOf()));
                 CoTaskMemFree(child);
             }
             // Never silently send a drop intended for an item (folder,
-            // application, shortcut or archive) into the parent. When the
-            // native Shell item has no IDropTarget, reject the drop instead.
+            // application, shortcut or archive) into the parent: a handler
+            // that did not start rejects the drop. A plain file has none (the
+            // Shell answers E_NOTIMPL): as in Explorer and as for an inline
+            // child, the drop goes into the folder. A left drag from this
+            // folder stays refused there (a move onto itself).
+            if (!target && !s.entries[static_cast<size_t>(row)].folder && (hr == E_NOTIMPL || hr == E_NOINTERFACE) &&
+                !(hasDragOrigin_ && !(dragButtons_ & MK_RBUTTON) && !_wcsicmp(ListedFolderPath(s).c_str(), dragOrigin_.folder.c_str())))
+                s.folder->CreateViewObject(s.nativeHwnd, IID_PPV_ARGS(&target));
             return target;
         }
         // A Miller column's background is its own folder, not the open one.
@@ -41984,7 +42072,7 @@ class ShellDropBridge final : public IDropTarget {
         // no-op release over the source folder or one of the dragged rows.
         // Keep data_ so moving into a real subfolder later in the same drag
         // still works normally.
-        const bool self = IsSourceLocation(s, row);
+        const bool self = RefusedHere(s, row);
         if (g_perf.load(std::memory_order_relaxed))
             Wh_Log(L"[GPU dragdrop] target column=%d row=%d item=%s listed=%s origin=%s list=%s self=%d",
                 column_, row, currentPath_.c_str(), ListedFolderPath(s).c_str(), dragOrigin_.folder.c_str(),
@@ -41997,12 +42085,12 @@ class ShellDropBridge final : public IDropTarget {
             }
             return S_FALSE;
         }
-        auto target = Resolve(s, row);
+        auto target = IntoOwnFolder(s, row) ? OwnFolderTarget(s, row) : Resolve(s, row);
         if (g_perf.load(std::memory_order_relaxed))
             Wh_Log(L"[GPU dragdrop] resolved column=%d row=%d target=%d bound=%d", column_, row, int(bool(target)), int(s.boundPane != nullptr));
         if (session != session_ || !CurrentSession()) { *effect = DROPEFFECT_NONE; return S_FALSE; }
         current_ = target;
-        const int hotRow = current_ ? row : -1;
+        const int hotRow = current_ && !IntoOwnFolder(s, row) ? row : -1; // Its folder, not the item.
         if (s.shellDropHotRow != hotRow) {
             s.shellDropHotRow = hotRow;
             Redraw(s);
@@ -42070,6 +42158,7 @@ public:
             // Items from expanded folders don't come from the open folder.
             if (!InlineSelectionDetached(*s)) dragOrigin_.folder = s->folderPath;
             dragOrigin_.list = ListedFolderPath(*s);
+            dragOrigin_.ownPreview = s->dragPreview != nullptr;
         }
         nativeAtEnter_ = s->nativeHwnd;
         epochAtEnter_ = s->mouseFolderEpoch;
@@ -42082,7 +42171,7 @@ public:
         const HRESULT hr = ChangeTarget(*s, row, keys, point, effect);
         if (SUCCEEDED(hr) && CurrentSession() && UpdateShellDropAutoscroll(*s, point))
             *effect |= DROPEFFECT_SCROLL;
-        if (SUCCEEDED(hr) && CurrentSession() && dragImageHelper_) {
+        if (SUCCEEDED(hr) && CurrentSession() && dragImageHelper_ && !(hasDragOrigin_ && dragOrigin_.ownPreview)) {
             POINT cursor{point.x, point.y};
             dragImageEntered_ = SUCCEEDED(dragImageHelper_->DragEnter(
                 hwnd_, data_.Get(), &cursor, *effect));
@@ -42160,7 +42249,7 @@ public:
         // must never invoke a Shell Copy/Move, even if its target changes.
         if (ViewState* s = CurrentView()) {
             ColumnBinding dropColumn(*s, size_t(std::max(0, column_)), true);
-            if (IsSourceLocation(*s, HitItem(*s, point))) {
+            if (RefusedHere(*s, HitItem(*s, point))) {
                 if (g_perf.load(std::memory_order_relaxed))
                     Wh_Log(L"[GPU dragdrop] cancel same-location drop tab=%p folder=%s",
                         s->activeTabHost, s->folderPath.c_str());
@@ -42181,6 +42270,11 @@ public:
         // file operations inside Explorer or dereference state after Drop.
         NativeFileCommandScope command(CurrentView());
         const auto session = session_;
+        // As OLE's DoDragDrop: Drop gets the operations the source allows,
+        // not the last DragOver's choice. A right drop's menu offers what
+        // it is given (only Move here hid Copy and Create shortcuts in the
+        // items' own folder; measured with tools/explorer-drop-target-trace).
+        *effect = allowedEffects_;
         HRESULT hr = destination->Drop(payload.Get(), keys, point, effect);
         // The target can pump (a menu, a dialog): a drag that entered
         // meanwhile owns the bridge now; this drop leaves its state alone.
@@ -42496,7 +42590,13 @@ class ShellDragFeedback final : public IDropSource, public IDropSourceNotify {
             trackingSource_->MovePreview(reinterpret_cast<const MOUSEHOOKSTRUCT*>(data)->pt);
         return CallNextHookEx(nullptr,code,message,data);
     }
+    DWORD button_=MK_LBUTTON; // The button that carries the drag (OLE's logical flags).
 public:
+    void SetButton(DWORD button) {
+        button_=button==MK_RBUTTON ? MK_RBUTTON : MK_LBUTTON;
+        auto* live=State(source_);
+        if(live && live->lifetimeToken==lifetime_ && live->dragPreview) live->dragPreview->menuDrop=button_==MK_RBUTTON;
+    }
     explicit ShellDragFeedback(ViewState& state,int row,int count,IDataObject* data) :
         source_(state.hwnd),lifetime_(state.lifetimeToken),lane_(state.presenter),data_(data) {
         if(!lane_ || lane_->stopping.load(std::memory_order_acquire)) return;
@@ -42643,11 +42743,19 @@ public:
                 live->touch.primary,escape,keys,g_unloading.load(std::memory_order_relaxed));
             if (escape || !(keys & MK_LBUTTON)) TraceTouchDrag(*live,L"OLE release decision",true);
         }
+        // As Windows' own drag sources: the other button cancels, and
+        // releasing the carrying button drops (a right drop shows the
+        // target's Copy/Move/Create shortcuts menu).
+        const DWORD other=button_==MK_RBUTTON ? MK_LBUTTON:MK_RBUTTON;
         if(escape || g_unloading.load(std::memory_order_acquire) || !live || live->lifetimeToken!=lifetime_ ||
-            (keys&MK_RBUTTON)) return DRAGDROP_S_CANCEL;
+            (keys&other)) return DRAGDROP_S_CANCEL;
         // OLE key flags use logical buttons, including swapped-button systems;
         // the shared mouse path and USER touch promotion start a left drag.
-        return keys&MK_LBUTTON ? S_OK:DRAGDROP_S_DROP;
+        if(keys&button_) return S_OK;
+        // The drop is decided: the preview goes now, as Explorer's does,
+        // not when the target returns (a right drop's menu runs inside it).
+        StopPointerTracking(); ReleasePreview();
+        return DRAGDROP_S_DROP;
     }
     HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD effect) override {
         WindowCallbackGuard callback;
@@ -42656,7 +42764,7 @@ public:
         const auto owned=live->dragPreview;
         auto& preview=*owned;
         effect&=DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK;
-        const auto text=effect ? ReadShellDropText(data_.Get(),effect):ShellDropText{};
+        const auto text=effect && button_!=MK_RBUTTON ? ReadShellDropText(data_.Get(),effect):ShellDropText{};
         if(State(source_)!=live || live->lifetimeToken!=lifetime_ || live->dragPreview!=owned) return DRAGDROP_S_USEDEFAULTCURSORS;
         caption_=text;
         const auto accent=SelectionColor(*live);
@@ -42712,7 +42820,7 @@ ComPtr<IDataObject> ShellDragObjects(ViewState& state, int& count) {
     }
     return objects;
 }
-void StartNativeShellDrag(ViewState& state, int row) {
+void StartNativeShellDrag(ViewState& state, int row, DWORD button) {
     if (state.touch.dragPromoted) TraceTouchDrag(state,L"shared Shell source");
     if (!state.folderView || !state.loaded || !state.visible ||
         !state.detailsViewActive || state.emptyNative || state.optimisticStartedAt ||
@@ -42727,6 +42835,7 @@ void StartNativeShellDrag(ViewState& state, int row) {
     if ((InlineSelectionDetached(state) || NativeSelectionUnconfirmed(state)) && !InlineIdentitiesSettled(state)) {
         auto& cache = state.inlineSelectionCache;
         cache.dragItem = originItem;
+        cache.dragButton = button;
         cache.dragColumn = RequestColumn(state);
         cache.dragPaths = SelectedRowPaths(state);
         if (g_perf.load(std::memory_order_relaxed))
@@ -42767,6 +42876,7 @@ void StartNativeShellDrag(ViewState& state, int row) {
     ComPtr<IDropSource> feedback;
     auto* visuals=new ShellDragFeedback(state,row,nativeCount,objects.Get());
     feedback.Attach(visuals);
+    visuals->SetButton(button);
     const ULONGLONG started = GetTickCount64();
     DWORD effect = DROPEFFECT_NONE;
     // Shell owns data formats and all target behavior. Feedback is shared by
@@ -42776,7 +42886,7 @@ void StartNativeShellDrag(ViewState& state, int row) {
     const DWORD allowed=DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
     // Keep the origin valid throughout the reentrant OLE modal loop. It is
     // removed unconditionally when the OLE loop returns, even after navigation.
-    RegisterGpuDragOrigin(objects.Get(), hwnd, originFolder, originItem, ListedFolderPath(state));
+    RegisterGpuDragOrigin(objects.Get(), hwnd, originFolder, originItem, ListedFolderPath(state), visuals->HasPreview());
     visuals->StartPointerTracking();
     const HRESULT hr = visuals->HasPreview() ? DoDragDrop(objects.Get(),feedback.Get(),allowed,&effect) :
         SHDoDragDrop(hwnd,objects.Get(),feedback.Get(),allowed,&effect);
@@ -45027,6 +45137,7 @@ void FlushShellChangeHints(ViewState& state, ULONGLONG now) {
             entry.detailsPending = false;
             entry.columnEpoch = 0;
             entry.detailsRefreshEpoch=~state.detailsRefreshEpoch;
+            entry.factsStale = true;
             state.rowDetails.Erase(entry.path);
             std::wstring lookup;
             bool useAttrs = false;
@@ -49823,6 +49934,26 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 if (TrackMouseEvent(&tme)) s->mouseTracking = true;
             }
         }
+        if (s && s->rightDragRow >= 0 && (wParam & MK_RBUTTON) && !(wParam & MK_LBUTTON)) {
+            const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            if (std::abs(x - s->rightDragStart.x) >= GetSystemMetrics(SM_CXDRAG) ||
+                std::abs(y - s->rightDragStart.y) >= GetSystemMetrics(SM_CYDRAG)) {
+                const int row = s->rightDragRow;
+                const auto item = std::move(s->rightDragItem);
+                const auto lifetime = s->lifetimeToken, epoch = s->mouseFolderEpoch;
+                s->rightDragRow = -1; s->rightDragItem.clear();
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (State(hwnd) != s || s->lifetimeToken != lifetime || s->mouseFolderEpoch != epoch ||
+                    size_t(row) >= s->entries.size() || s->entries[size_t(row)].path != item) return 0;
+                // As in Explorer: a selected item drags the selection, another
+                // item is selected alone first.
+                if (size_t(row) >= s->selectedFlags.size() || !s->selectedFlags[size_t(row)]) Select(*s, row);
+                if (State(hwnd) == s && s->lifetimeToken == lifetime && s->mouseFolderEpoch == epoch &&
+                    size_t(row) < s->entries.size() && s->entries[size_t(row)].path == item)
+                    StartNativeShellDrag(*s, row, MK_RBUTTON);
+            }
+            return 0;
+        }
         if (s && s->shellDragRow >= 0 && s->mousePressActive &&
             (wParam & MK_LBUTTON)) {
             const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
@@ -50377,7 +50508,28 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             Open(*s, row);
         }
         return 0;
+    case WM_RBUTTONDOWN:
+        // A right press on an item may become a right drag (WM_MOUSEMOVE).
+        // Nothing is selected yet: a click selects on its context menu.
+        if (s && !s->mousePressActive && !s->rename.editor && !s->optimisticStartedAt &&
+            s->pointingDevice != PointingDevice::Touch && !s->shellDragRunning && s->visible && !s->emptyNative) {
+            const int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            const int index = InsideListX(*s, x) && y >= s->headerPx ? RowFromPoint(*s, y, x) : -1;
+            if (index >= 0 && index < s->total && DisplayedRow(*s, index) && size_t(index) < s->entries.size() &&
+                PointStartsItemDrag(*s, index, POINT{x, y})) {
+                s->rightDragRow = index;
+                s->rightDragItem = s->entries[size_t(index)].path;
+                s->rightDragStart = POINT{x, y};
+                SetCapture(hwnd);
+            }
+        }
+        return 0;
     case WM_RBUTTONUP:
+        // Released before the drag distance: an ordinary right click.
+        if (s && s->rightDragRow >= 0) {
+            s->rightDragRow = -1; s->rightDragItem.clear();
+            if (GetCapture() == hwnd) ReleaseCapture();
+        }
         // Let Windows generate its context-menu request, just as for the
         // native control. Mouse and keyboard requests meet in one handler.
         // A Miller column receives its press in column-local coordinates, so
