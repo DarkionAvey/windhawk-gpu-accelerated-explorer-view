@@ -629,6 +629,15 @@ static void TestThemeVariables() {
     Check(wheelRange.viewWheelLinesList==.1 && wheelRange.viewWheelLinesGrid==100.,"wheel lines were not limited to 0.1 to 100");
     const auto wheelInvalid=variables(LR"(<variables view-wheel-lines-list="many" view-wheel-lines-grid="2" />)");
     Check(!wheelInvalid.viewWheelLinesList && wheelInvalid.viewWheelLinesGrid==2.,"an invalid wheel lines value was used or discarded its sibling");
+    // Or a distance in px (1 to 2000), never also rows; any other unit is invalid.
+    const auto wheelPx=variables(LR"(<variables view-wheel-lines-list="10px" view-wheel-lines-grid="2.5px" />)");
+    Check(wheelPx.viewWheelPxList==10. && wheelPx.viewWheelPxGrid==2.5 && !wheelPx.viewWheelLinesList &&
+        !wheelPx.viewWheelLinesGrid,"wheel lines in px were not read as a distance");
+    const auto wheelPxRange=variables(LR"(<variables view-wheel-lines-list="0px" view-wheel-lines-grid="9000px" />)");
+    Check(wheelPxRange.viewWheelPxList==1. && wheelPxRange.viewWheelPxGrid==2000.,"wheel px were not limited to 1 to 2000");
+    const auto wheelUnit=variables(LR"(<variables view-wheel-lines-list="10em" view-wheel-lines-grid="3pt" />)");
+    Check(!wheelUnit.viewWheelLinesList && !wheelUnit.viewWheelPxList && !wheelUnit.viewWheelLinesGrid &&
+        !wheelUnit.viewWheelPxGrid,"a wheel lines unit other than px was accepted");
     const auto recovered=variables(LR"(<theme><variables view-edge-margin-start="12px" broken=unquoted view-edge-margin-end="6px" />)");
     Check(recovered.viewEdgeMarginStart96==12 && recovered.viewEdgeMarginEnd96==6,"recovery lost intact variables");
 

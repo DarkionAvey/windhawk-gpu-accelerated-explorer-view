@@ -853,6 +853,16 @@ static void TestWheelLinesVariables(const std::wstring& fixture) {
         }
         check(moved(std::wstring(L"<theme><variables ")+other+L"=\"7\" /></theme>"),grid ? 1. : double(lines),
             "one view kind's wheel lines variable changed the other's");
+        // In px: that distance at 96 DPI, scaled with the view's DPI,
+        // whatever the row pitch; the other view kind is left alone.
+        for(const double px:{10.,37.5}) {
+            const float distance=moved(std::wstring(L"<theme><variables ")+own+L"=\""+std::to_wstring(px)+L"px\" /></theme>");
+            const float expected=float(px*dpi/96.);
+            if(std::abs(distance-expected)>.51f) std::cout<<"WHEEL px moved="<<distance<<" expected="<<expected<<std::endl;
+            Check(std::abs(distance-expected)<=.51f,"the wheel lines variable in px did not set the distance a notch moves");
+        }
+        check(moved(std::wstring(L"<theme><variables ")+other+L"=\"10px\" /></theme>"),grid ? 1. : double(lines),
+            "one view kind's wheel px variable changed the other's");
         // Windows set to 0 lines per notch: the wheel does not scroll; a
         // theme's rows still apply. Settings re-read Windows' value, so it is
         // set after each theme is applied (the real value is left alone).
@@ -871,7 +881,7 @@ static void TestWheelLinesVariables(const std::wstring& fixture) {
             "0 system lines overrode the theme's wheel lines");
         canvas.Apply(settings,L"theme",L"");
     }
-    std::cout<<"PASS: view-wheel-lines-list and -grid set the rows a wheel notch moves; built-ins are Windows' lines (lists) and one row (grids)\n";
+    std::cout<<"PASS: view-wheel-lines-list and -grid set the rows (or px, DPI-scaled) a wheel notch moves; built-ins are Windows' lines (lists) and one row (grids)\n";
 }
 
 // Theme variables view-item-gap and view-item-gap-compact: the unpainted

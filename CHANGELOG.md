@@ -1,6 +1,8 @@
  # Changelog
 
 ## 1.1.42
+- **ADDED** The theme variables `view-wheel-lines-list` and `view-wheel-lines-grid` also take a distance in pixels, for example `10px` scrolls 10 pixels per mouse wheel notch. A number without a unit is still rows.
+
 - **IMPROVED** The hover highlight keeps following the mouse while a folder opens, instead of freezing and then jumping to the last item.
 
 ## 1.1.41

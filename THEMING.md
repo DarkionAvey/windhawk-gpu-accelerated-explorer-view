@@ -707,8 +707,8 @@ A `<variables>` tag changes some of the mod's internal values. Variables are not
 | `view-edge-margin-end` | Space after the items, in px (0 to 400). | The **Side margins** option |
 | `view-item-gap` | Space between the backgrounds of neighbouring items (selection, hover, zebra stripes), in px. `0` lets them touch. In icon views it is the space between items on every side. A large value stops where the item's icon, text, checkbox or chevron begins, so nothing is cut off; the items themselves keep their size and place. | `4px` |
 | `view-item-gap-compact` | The same space between rows when Explorer's **Compact view** is on, in px. It stops at the item's content in the same way. Icon views always use `view-item-gap`. | `0px` (rows touch) |
-| `view-wheel-lines-list` | Rows one mouse wheel notch scrolls in Details, List, Compact and Content views. Fractions are allowed (0.1 to 100). | Windows' "lines to scroll at a time" |
-| `view-wheel-lines-grid` | Rows of items one mouse wheel notch scrolls in icon and tile views. Fractions are allowed (0.1 to 100). | `1` |
+| `view-wheel-lines-list` | Rows one mouse wheel notch scrolls in Details, List, Compact and Content views. Fractions are allowed (0.1 to 100). With `px` it is a distance instead: `10px` scrolls 10 px per notch (1 to 2000 px). Other units are invalid. | Windows' "lines to scroll at a time" |
+| `view-wheel-lines-grid` | Rows of items one mouse wheel notch scrolls in icon and tile views. Fractions are allowed (0.1 to 100). With `px` it is a distance instead, as for lists. | `1` |
 | `global-animation-duration-scale` | Multiplies the length of every animation, like the animation scale in Android's developer options (0 to 10, fractions allowed). `10` makes animations 10 times slower, `2` twice as slow, `0.5` twice as fast. `0` turns animations off: each change shows at once. | `1` |
 
 ```xml

@@ -372,6 +372,7 @@ struct Variables {
     std::optional<int> viewEdgeMarginStart96, viewEdgeMarginEnd96;
     std::optional<int> viewItemGap96, viewItemGapCompact96;
     std::optional<double> viewWheelLinesList, viewWheelLinesGrid; // Rows per wheel detent.
+    std::optional<double> viewWheelPxList, viewWheelPxGrid; // Or px at 96 DPI ("10px"); one of each pair.
     std::optional<double> globalAnimationDurationScale;
 };
 struct Document {
@@ -1121,12 +1122,19 @@ void CompileVariables(Document& document) {
             // Item gaps stop at the item's content when drawn (ItemGapLimit).
             else if (name == L"view-item-gap") compiled.viewItemGap96 = pixels(text);
             else if (name == L"view-item-gap-compact") compiled.viewItemGapCompact96 = pixels(text);
-            // Rows a wheel detent moves (fractions allowed), 0.1 to 100.
+            // What a wheel detent moves: rows without a unit (fractions
+            // allowed, 0.1 to 100), or a distance in px at 96 DPI (1 to 2000).
+            // Any other unit is invalid (Number rejects it).
             else if (name == L"view-wheel-lines-list" || name == L"view-wheel-lines-grid") {
-                const double rows = Number(text);
-                if (!std::isfinite(rows)) throw std::invalid_argument("not a number");
-                (name == L"view-wheel-lines-list" ? compiled.viewWheelLinesList : compiled.viewWheelLinesGrid) =
-                    std::clamp(rows, .1, 100.);
+                const bool list = name == L"view-wheel-lines-list";
+                auto value = Parser::Trim(text);
+                const bool px = value.ends_with(L"px");
+                if (px) value.remove_suffix(2);
+                const double amount = Number(value);
+                auto& rows = list ? compiled.viewWheelLinesList : compiled.viewWheelLinesGrid;
+                auto& distance = list ? compiled.viewWheelPxList : compiled.viewWheelPxGrid;
+                if (px) { distance = std::clamp(amount, 1., 2000.); rows.reset(); }
+                else { rows = std::clamp(amount, .1, 100.); distance.reset(); }
             }
             else if (name == L"global-animation-duration-scale")
                 compiled.globalAnimationDurationScale = std::clamp(double(Number(text)), 0., 10.);
@@ -2013,6 +2021,9 @@ std::atomic<int> g_itemGap96{-1}, g_itemGapCompact96{-1};
 // list and grid views; -1 keeps the built-in (list: the system's lines per
 // detent; grid: one row).
 std::atomic<double> g_wheelLinesList{-1.}, g_wheelLinesGrid{-1.};
+// The same variables given in px ("10px"): the distance a detent moves at
+// 96 DPI, scaled with the view's DPI; -1 when given in rows or not at all.
+std::atomic<double> g_wheelPxList{-1.}, g_wheelPxGrid{-1.};
 int EdgeMargin96(const std::atomic<int>& side) {
     const int value = side.load(std::memory_order_relaxed);
     return value >= 0 ? value : g_edgeMargin96.load(std::memory_order_relaxed);
@@ -10716,6 +10727,8 @@ bool LoadSettings() {
         g_itemGapCompact96.store(variables.viewItemGapCompact96.value_or(-1));
         g_wheelLinesList.store(variables.viewWheelLinesList.value_or(-1.));
         g_wheelLinesGrid.store(variables.viewWheelLinesGrid.value_or(-1.));
+        g_wheelPxList.store(variables.viewWheelPxList.value_or(-1.));
+        g_wheelPxGrid.store(variables.viewWheelPxGrid.value_or(-1.));
         g_animationDurationScale.store(variables.globalAnimationDurationScale.value_or(1.0));
         observed.emplace(L"variables.view-edge-margin-start", g_edgeMarginStart96.load());
         observed.emplace(L"variables.view-edge-margin-end", g_edgeMarginEnd96.load());
@@ -10723,6 +10736,8 @@ bool LoadSettings() {
         observed.emplace(L"variables.view-item-gap-compact", g_itemGapCompact96.load());
         observed.emplace(L"variables.view-wheel-lines-list", std::to_wstring(g_wheelLinesList.load()));
         observed.emplace(L"variables.view-wheel-lines-grid", std::to_wstring(g_wheelLinesGrid.load()));
+        observed.emplace(L"variables.view-wheel-lines-list.px", std::to_wstring(g_wheelPxList.load()));
+        observed.emplace(L"variables.view-wheel-lines-grid.px", std::to_wstring(g_wheelPxGrid.load()));
         observed.emplace(L"variables.global-animation-duration-scale",
             std::to_wstring(g_animationDurationScale.load()));
     }
@@ -22336,8 +22351,11 @@ int VisibleRows(ViewState& state) {
 // rows, as Explorer's (one screen at a time: the rows that fit, less one).
 // Grid views move one row of items per detent, whatever the item size, so
 // the eye can follow the items from detent to detent. A theme's
-// view-wheel-lines-list/-grid sets the rows instead (fractions allowed).
+// view-wheel-lines-list/-grid sets the rows instead (fractions allowed), or
+// a distance in px ("10px", at 96 DPI, scaled with the view's DPI).
 float WheelTravel(ViewState& state, UINT lines) {
+    const double px = (state.gridView ? g_wheelPxGrid : g_wheelPxList).load(std::memory_order_relaxed);
+    if (px > 0.) return static_cast<float>(px * ViewDpi(state) / 96.);
     const float row = std::max(1.f, static_cast<float>(state.rowPx));
     const double themed = (state.gridView ? g_wheelLinesGrid : g_wheelLinesList).load(std::memory_order_relaxed);
     if (themed > 0.) return static_cast<float>(themed) * row;
