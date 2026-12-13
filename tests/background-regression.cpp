@@ -2061,6 +2061,7 @@ static void TestPreviewInput() {
 #include "paste-focus-smoke.h"
 #include "selection-ui-smoke.h"
 #include "touch-smoke.h"
+#include "lane-pointer-smoke.h"
 #include "drag-preview-smoke.h"
 #include "additional-gestures-smoke.h"
 #include "checkbox-smoke.h"

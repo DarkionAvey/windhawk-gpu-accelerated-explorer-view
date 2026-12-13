@@ -1,5 +1,8 @@
  # Changelog
 
+## 1.1.42
+- **IMPROVED** The hover highlight keeps following the mouse while a folder opens, instead of freezing and then jumping to the last item.
+
 ## 1.1.41
 - **ADDED** With "Single-click to open an item (point to select)" on, resting the mouse on an item selects it, as in Explorer. This now works in expanded folders and Miller columns too. In Miller columns the selected folder opens, as with the arrow keys. Holding Ctrl or Shift leaves the selection as it is.
 - **ADDED** Themes can set the space between the backgrounds of neighbouring items (selection, hover, zebra stripes) with the `view-item-gap` variable, and in Explorer's Compact view with `view-item-gap-compact`. See THEMING.md.

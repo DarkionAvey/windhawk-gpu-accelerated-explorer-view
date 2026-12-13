@@ -190,6 +190,8 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("single-click-hover", PARALLEL, TestSingleClickHover()),
     REGRESSION("hover-armed-once", PARALLEL, TestHoverArmedOnce()),
     REGRESSION("point-to-select-keeps-scroll", PARALLEL, TestPointToSelectKeepsScroll()),
+    REGRESSION("lane-pointer-follows-cursor", PARALLEL, TestLanePointerFollowsCursor()),
+    REGRESSION("lane-pointer-handover", PARALLEL, TestLanePointerHandover()),
     REGRESSION("drag-preview", PARALLEL, TestDragPreview(fixture)),
     REGRESSION("edge-autoscroll-zones", PARALLEL, TestEdgeAutoscrollZones(fixture)),
     REGRESSION("edge-autoscroll-rate", PARALLEL, TestEdgeAutoscrollRate(fixture)),
