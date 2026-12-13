@@ -1640,3 +1640,102 @@ static void TestThemedSwipeComposition() {
     DropTarget(state); Check(!state.swipeComposition[0].visual && !state.swipeResources.snapshot,"device teardown retained themed compositor state");
     std::cout<<"PASS: settled/committed swipe theme updates, composition reuse, preserved fade clock, high contrast and teardown\n";
 }
+
+// Typing to select marks the typed prefix so it catches the eye. The default
+// marker is an opaque accent box outlined in the row's text color (it stays
+// distinct on an accent selection), its letters in black or white, whichever
+// reads on the accent; DrawTypeSelect themes the fill, outline and letters.
+// Positions come from an independent DirectWrite layout; colors are judged
+// against the inputs, not the mod's resolver.
+static void TestThemedTypeSelect() {
+    using namespace ThemeRegression;
+    StyleFixture::Session style;
+    OptionEffects::Settings settings; Fonts(); Surface surface;
+    const std::wstring label=L"MMMM MMMM";
+    const UINT32 prefix=4;
+    const COLORREF accent=RGB(255,185,0); // Black reads on it, white does not.
+    const auto channel=[](DWORD p,int shift) {return int((p>>shift)&0xff);};
+    const auto close=[&](DWORD p,COLORREF c,int tolerance) {
+        return std::abs(channel(p,16)-GetRValue(c))<=tolerance && std::abs(channel(p,8)-GetGValue(c))<=tolerance &&
+            std::abs(channel(p,0)-GetBValue(c))<=tolerance && channel(p,24)>=250;
+    };
+    for(UINT dpi:{96u,144u}) for(bool rtl:{false,true}) {
+        Regression::Scope scope("type select dpi="+std::to_string(dpi)+" rtl="+std::to_string(rtl));
+        surface.state.presentationDpi=dpi; surface.state.rtlLayout=rtl;
+        surface.state.fontPx=20.f*dpi/96.f;
+        Check(MakeTextFormats(surface.state),"type select formats");
+        const float left=40.f,top=60.f,width=360.f;
+        ComPtr<IDWriteTextLayout> line;
+        Check(SUCCEEDED(g_writeFactory->CreateTextLayout(L"Mg",2,surface.state.textFormat.Get(),width,240,&line)),"type select line");
+        DWRITE_TEXT_METRICS metrics{}; Check(SUCCEEDED(line->GetMetrics(&metrics)),"type select line metrics");
+        const float height=std::ceil(metrics.height);
+        const float physicalLeft=rtl ? Surface::width-left-width:left;
+        ComPtr<IDWriteTextLayout> reference;
+        Check(SUCCEEDED(g_writeFactory->CreateTextLayout(label.c_str(),UINT32(label.size()),surface.state.textFormat.Get(),
+            width,height,&reference)),"type select reference layout");
+        DWRITE_HIT_TEST_METRICS hit{}; UINT32 count=0;
+        Check(SUCCEEDED(reference->HitTestTextRange(0,prefix,physicalLeft,top,&hit,1,&count)) && count==1,"type select reference range");
+        const int x0=int(std::floor(hit.left)),x1=int(std::ceil(hit.left+hit.width));
+        const int midX=(x0+x1)/2,midY=int(hit.top+hit.height*.5f);
+        const int above=int(std::floor(hit.top))+MulDiv(2,dpi,96); // Above the capitals, inside the box.
+        const auto render=[&](float grow) {
+            return surface.Render([&](ViewState& state) {
+                AccentDrawScope scope(accent);
+                state.typeSearchPopAt=0;
+                // A selected row: white text on the accent selection.
+                state.brush->SetColor(Packed(ThemeRgb(accent)));
+                state.target->FillRectangle(D2D1::RectF(0,top-20,Surface::width,top+height+20),state.brush.Get());
+                const std::vector<DWRITE_TEXT_RANGE> ranges{{0,prefix}};
+                DrawTypeMarked(state,0xFFFFFF,true,[&](unsigned rgb,const TypeMark* mark) {
+                    TypeMark popped; if(mark) {popped=*mark; popped.grow=grow;}
+                    Text(state,label,left,top,left+width,top+height,rgb,false,1.f,false,false,
+                        mark ? &ranges:nullptr,false,true,false,-1.f,.5f,std::nullopt,mark ? &popped:nullptr);
+                });
+            });
+        };
+        {
+            // A theme without DrawTypeSelect: the default marker.
+            Load(settings,Element(L"DrawMarquee",L"border-width=\"1px\""));
+            const auto pixels=render(0.f);
+            Check(close(At(pixels,midX,above),accent,8),"the default marker is not filled with the accent");
+            // Its outline in the row's text color, at the marker's edge beside the letters.
+            bool outlined=false;
+            for(int x=x0-MulDiv(6,dpi,96);x<x0;++x) outlined|=close(At(pixels,x,midY),RGB(255,255,255),40);
+            Check(outlined,"the default marker has no outline in the row's text color on an accent selection");
+            unsigned dark=0,light=0;
+            for(int y=int(hit.top);y<int(hit.top+hit.height);++y) for(int x=x0+2;x<x1-2;++x) {
+                const DWORD p=At(pixels,x,y);
+                dark+=channel(p,16)<60 && channel(p,8)<60 && channel(p,0)<60;
+                light+=channel(p,16)>230 && channel(p,8)>230 && channel(p,0)>230;
+            }
+            Check(dark>20,"the marked letters are not drawn in the ink that reads on the accent");
+            Check(light<dark/10,"white letters remain inside the marker");
+            // Each keystroke's pop grows the box past its settled edge.
+            const auto popped=render(1.f);
+            const int outside=x0-MulDiv(12,dpi,96);
+            for(int x=outside;x<x0-MulDiv(6,dpi,96);++x)
+                Check(close(At(pixels,x,midY),accent,8),"PRECONDITION: the settled marker reaches far past its letters");
+            bool grew=false;
+            for(int x=outside;x<x0-MulDiv(6,dpi,96);++x) grew|=At(popped,x,midY)!=At(pixels,x,midY);
+            Check(grew,"the keystroke pop does not grow the marker");
+        }
+        Load(settings,Element(L"DrawTypeSelect",LR"(background="#ff00ff" border-width="0" border-radius="0" text-color="#00ff00")"));
+        {
+            const auto pixels=render(0.f);
+            Check(close(At(pixels,midX,above),RGB(255,0,255),8),"DrawTypeSelect background is not the marker fill");
+            Check(close(At(pixels,x0,midY),RGB(255,0,255),8),"border-width 0 still drew an outline");
+            unsigned green=0;
+            for(int y=int(hit.top);y<int(hit.top+hit.height);++y) for(int x=x0+2;x<x1-2;++x) {
+                const DWORD p=At(pixels,x,y);
+                green+=channel(p,8)>200 && channel(p,16)<80 && channel(p,0)<80;
+            }
+            Check(green>20,"DrawTypeSelect text-color does not color the marked letters");
+        }
+    }
+    // The pop is a single short settle after a keystroke, never a loop.
+    ViewState timing; timing.typeSearchPopAt=GetTickCount64();
+    Check(TypeSearchPop(timing)>0.f,"a keystroke does not start the marker's pop");
+    timing.typeSearchPopAt=GetTickCount64()-1000;
+    Check(TypeSearchPop(timing)==0.f,"the marker's pop does not settle");
+    std::cout<<"PASS: the typed prefix is marked with an outlined accent box and readable letters, themeable by DrawTypeSelect, with a settling pop\n";
+}

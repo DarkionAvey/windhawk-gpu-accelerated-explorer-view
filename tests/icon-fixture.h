@@ -194,6 +194,11 @@ inline thread_local const PROPVARIANT* sortVariant=nullptr;
 inline HANDLE gate = nullptr;
 inline std::atomic<unsigned> blocked{0};
 inline std::atomic<bool> enabled{false};
+// One real file whose provider read waits for `gate` (set before any worker
+// reads it): the read is in flight on the tab's details lane while the test
+// changes the rows. Released and counted by the test.
+inline std::wstring gatedPath;
+inline std::atomic<unsigned> gatedReturned{0};
 inline HRESULT WINAPI Store(PCWSTR path, IBindCtx* context, GETPROPERTYSTOREFLAGS flags,
                             REFIID iid, void** output) {
     if(observedPath && path && wcscmp(path,observedPath)==0) {
@@ -209,6 +214,12 @@ inline HRESULT WINAPI Store(PCWSTR path, IBindCtx* context, GETPROPERTYSTOREFLAG
         store->Release(); return hr;
     }
     if (CapacityFixture::Matches(path)) return CapacityFixture::Store(iid,output);
+    if (enabled.load() && path && !gatedPath.empty() && _wcsicmp(path, gatedPath.c_str()) == 0) {
+        ++blocked; WaitForSingleObject(gate, INFINITE); --blocked;
+        const HRESULT hr = ::SHGetPropertyStoreFromParsingName(path, context, flags, iid, output);
+        ++gatedReturned;
+        return hr;
+    }
     if (enabled.load() && path && std::wstring_view(path).starts_with(L"wh-property-test:")) {
         if (std::wstring_view(path).find(L"slow") != std::wstring_view::npos) {
             ++blocked; WaitForSingleObject(gate, INFINITE); --blocked;

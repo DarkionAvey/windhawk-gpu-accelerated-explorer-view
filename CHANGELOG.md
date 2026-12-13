@@ -4,6 +4,12 @@
 - **ADDED** The theme variables `view-wheel-lines-list` and `view-wheel-lines-grid` also take a distance in pixels, for example `10px` scrolls 10 pixels per mouse wheel notch. A number without a unit is still rows.
 
 - **IMPROVED** The hover highlight keeps following the mouse while a folder opens, instead of freezing and then jumping to the last item.
+- **IMPROVED** The letters you type to select a file, and the matching words in search results, now stand out in a solid accent-colored box. When typing, the box briefly pops with each letter. Themes can restyle it with `DrawTypeSelect`.
+
+- **FIXED** Expanding or collapsing a folder in Details view while sizes and dates were still loading could show another file's size or date on a row.
+- **FIXED** Dragging over items while an expanded folder finished loading could highlight and drop onto the wrong item.
+- **FIXED** A drag that was still getting ready could start later under a different mouse press.
+- **FIXED** When a folder listed the same file twice (such as recent files in Home), expanding another folder could make those copies swap places in an animation.
 
 ## 1.1.41
 - **ADDED** With "Single-click to open an item (point to select)" on, resting the mouse on an item selects it, as in Explorer. This now works in expanded folders and Miller columns too. In Miller columns the selected folder opens, as with the arrow keys. Holding Ctrl or Shift leaves the selection as it is.

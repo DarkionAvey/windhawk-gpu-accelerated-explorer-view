@@ -519,3 +519,114 @@ static void TestInlineDirsTouchAndTypeSearch(const std::wstring& fixture) {
     Check(s.selected==tab.Row(L"deep.txt"),"type-to-select did not reach a shown child");
     std::cout<<"PASS: presses on folder icons toggle for mouse and touch, names do not; type-to-select finds shown children\n";
 }
+
+// A details read in flight while an expansion moves the rows lands on the
+// item it was read for, never on the row that now holds its old index.
+// alpha\{c1,c2,c3}.txt above z1..z3.txt, each with its own size and date. z1's
+// property read is held on the tab's details lane (a substituted provider gate
+// around the real one); expanding alpha moves z1 from row 1 to row 4 and puts
+// c1 on row 1; the read then completes. Every row must show its own details,
+// compared with each folder listed and read on its own.
+static void TestInlineDirsDetailsFollowMovedRow(const std::wstring& fixture) {
+    using namespace InlineDirs;
+    StyleFixture::Session style;
+    OptionScope option(true);
+    Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g_writeFactory.ReleaseAndGetAddressOf()))),"moved details fonts");
+    const auto root=JoinPath(fixture,L"inline-moved-details");
+    MakeFolder(root);
+    const auto alpha=JoinPath(root,L"alpha");
+    MakeFolder(alpha);
+    // Distinct sizes and modification days: any cross-delivery shows.
+    int day=1;
+    const auto make=[&](const std::wstring& folder,const wchar_t* name,DWORD bytes) {
+        const auto path=JoinPath(folder,name);
+        HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(file!=INVALID_HANDLE_VALUE,"moved details fixture file");
+        std::vector<char> data(bytes,'x'); DWORD written=0;
+        Check(WriteFile(file,data.data(),bytes,&written,nullptr) && written==bytes,"moved details fixture size");
+        SYSTEMTIME when{2020,WORD(1+day%12),0,WORD(day),12,0,0,0}; FILETIME stamp{};
+        SystemTimeToFileTime(&when,&stamp); ++day;
+        Check(SetFileTime(file,nullptr,nullptr,&stamp),"moved details fixture date");
+        CloseHandle(file);
+    };
+    make(alpha,L"c1.txt",1100); make(alpha,L"c2.txt",2200); make(alpha,L"c3.txt",3300);
+    make(root,L"z1.txt",41000); make(root,L"z2.txt",52000); make(root,L"z3.txt",63000);
+    // Size, Date modified, and a column only a property store answers (the
+    // read the gate holds).
+    const auto useColumns=[](ViewState& s) {
+        ExplorerColumn name; name.key=PKEY_FileName; name.width=300;
+        ExplorerColumn size; size.key=PKEY_Size; size.width=150;
+        ExplorerColumn date; date.key=PKEY_DateModified; date.width=200;
+        ExplorerColumn author; author.key=PKEY_Author; author.width=150;
+        s.columns={name,size,date,author};
+        UpdateColumns(s); InvalidateDetailJobs(s);
+    };
+    const auto cell=[](const Entry& e,const PROPERTYKEY& key) {
+        for(const auto& c:e.cells) if(SameKey(c.key,key)) return c.text;
+        return std::wstring(L"<none>");
+    };
+    // Each folder read on its own, without expansion: the expected details.
+    std::map<std::wstring,std::pair<std::wstring,std::wstring>> expected;
+    for(const auto& folder:{root,alpha}) {
+        Tab reference(folder,96);
+        auto& r=reference.state;
+        useColumns(r);
+        Check(Eventually([&] {
+            ReceiveDirectoryResults(r); QueueVisibleDetails(r);
+            return std::all_of(r.entries.begin(),r.entries.end(),[](const Entry& e) {return e.detailsReady;});
+        }),"reference details were not read (hung)");
+        for(const auto& e:r.entries) expected[e.path]={cell(e,PKEY_Size),cell(e,PKEY_DateModified)};
+    }
+    PropertyFixture::Session gate;
+    PropertyFixture::gatedPath=JoinPath(root,L"z1.txt");
+    PropertyFixture::gatedReturned=0;
+    struct Reset {~Reset() {PropertyFixture::gatedPath.clear();}} reset;
+    Tab tab(root,96);
+    auto& s=tab.state;
+    useColumns(s);
+    Check(tab.Row(L"z1.txt")==1,"PRECONDITION: z1 is row 1 before the expansion");
+    // Every row read except z1, whose read waits in the provider.
+    QueueVisibleDetails(s);
+    Check(Eventually([&] {
+        ReceiveDirectoryResults(s); QueueVisibleDetails(s);
+        if(PropertyFixture::blocked.load()!=1) return false;
+        for(const auto& e:s.entries) if(e.name!=L"z1.txt" && !e.detailsReady) return false;
+        return true;
+    }),"the other rows' details were not read (hung)");
+    Check(s.entries[1].detailsPending && !s.entries[1].detailsReady,"PRECONDITION: z1's read is in flight");
+    // Expand alpha: its three children are grafted above z1.
+    tab.Toggle(L"alpha");
+    Check(tab.Row(L"c1.txt")==1 && tab.Row(L"z1.txt")==4,"PRECONDITION: the expansion moved z1 to row 4");
+    Check(Eventually([&] {
+        ReceiveDirectoryResults(s); QueueVisibleDetails(s);
+        for(const auto& e:s.entries) if(e.name!=L"z1.txt" && !e.detailsReady) return false;
+        return true;
+    }),"the children's details were not read (hung)");
+    // Release z1's read and wait for its result to be published.
+    SetEvent(PropertyFixture::gate);
+    Check(Eventually([&] {
+        if(PropertyFixture::gatedReturned.load()!=1) return false;
+        ExclusiveSrwLock lock(s.background->directoryLock);
+        return std::any_of(s.background->directoryResults.begin(),s.background->directoryResults.end(),
+            [](const DirectoryResult& r) {return r.kind==DirectoryResult::Details && !r.details.empty();});
+    }),"z1's held read did not complete (hung)");
+    ReceiveDirectoryResults(s);
+    bool wrong=false;
+    for(const auto& e:s.entries) {
+        if(e.folder) continue;
+        const auto want=expected.find(e.path);
+        Check(want!=expected.end(),"PRECONDITION: every file has a reference");
+        const auto size=cell(e,PKEY_Size), date=cell(e,PKEY_DateModified);
+        if(size!=want->second.first || date!=want->second.second) {
+            wrong=true;
+            std::wcout<<L"MOVED row="<<tab.Row(e.name)<<L" "<<e.name<<L" size="<<size<<L" date="<<date
+                <<L" expected size="<<want->second.first<<L" date="<<want->second.second<<std::endl;
+        }
+    }
+    Check(!wrong,"a row shows another file's size or date after an expansion moved the rows");
+    const Entry& z1=s.entries[size_t(tab.Row(L"z1.txt"))];
+    Check(z1.detailsReady && !z1.detailsPending,"the moved row's own read was not applied to it");
+    g_writeFactory.Reset();
+    std::cout<<"PASS: a details read in flight during an expansion lands on its own item, not on its old row\n";
+}

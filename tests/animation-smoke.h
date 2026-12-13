@@ -368,7 +368,7 @@ static void TestColumnEntrance(HWND frame) {
         auto metadata = [&](std::wstring text) {
             DirectoryResult result;
             result.kind = DirectoryResult::Details; result.token = state.directoryToken;
-            DetailValue value; value.index = 0; value.columnEpoch = state.columnEpoch;
+            DetailValue value; value.index = 0; value.path = state.entries[0].path; value.columnEpoch = state.columnEpoch;
             value.cells.push_back({PKEY_Author, std::move(text)});
             result.details.push_back(std::move(value));
             PublishDirectoryResult(*state.background, std::move(result));

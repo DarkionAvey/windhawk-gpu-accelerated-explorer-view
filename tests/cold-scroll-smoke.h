@@ -41,7 +41,7 @@ static void TestColdScrollDelivery() {
         [](const auto& entry) { return entry.detailsReady; }); };
     auto publish = [&](int row) {
         DirectoryResult result; result.kind = DirectoryResult::Details; result.token = state.directoryToken;
-        DetailValue value; value.index = row; value.columnEpoch = state.columnEpoch;
+        DetailValue value; value.index = row; value.path = state.entries[size_t(row)].path; value.columnEpoch = state.columnEpoch;
         value.cells.push_back({PKEY_Size, L"123 KB"}); result.details.push_back(std::move(value));
         PublishDirectoryResult(*state.background, std::move(result));
     };

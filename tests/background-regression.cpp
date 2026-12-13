@@ -887,7 +887,7 @@ static void TestSortDetails(const std::wstring& directory) {
     DirectoryResult details;
     details.kind = DirectoryResult::Details; details.token = state.directoryToken;
     for (int i = 0; i < state.total; ++i) {
-        DetailValue value; value.index = i; value.columnEpoch = state.columnEpoch;
+        DetailValue value; value.index = i; value.path = state.entries[i].path; value.columnEpoch = state.columnEpoch;
         for (size_t k = 0; k < keys.size(); ++k)
             value.cells.push_back({keys[k], expected(state.entries[i], k)});
         details.details.push_back(std::move(value));
@@ -1029,7 +1029,7 @@ static void TestSortDetails(const std::wstring& directory) {
         const auto visible=VisibleItemRows(state,12.f);
         for(int i=0;i<state.total;++i) {
             if(viewportOnly && std::find(visible.begin(),visible.end(),i)==visible.end()) continue;
-            DetailValue value; value.index=i; value.columnEpoch=state.columnEpoch;
+            DetailValue value; value.index=i; value.path=state.entries[size_t(i)].path; value.columnEpoch=state.columnEpoch;
             for(size_t k=0;k<keys.size();++k) value.cells.push_back({keys[k],expected(state.entries[i],k)});
             values.details.push_back(std::move(value));
         }
@@ -1094,7 +1094,7 @@ static void TestSortDetails(const std::wstring& directory) {
         },"unchanged names blocked forced metadata retrieval");
         DirectoryResult stale; stale.kind=DirectoryResult::Details; stale.token=state.directoryToken;
         refreshStage = mode*10+3;
-        DetailValue old; old.index=0; old.columnEpoch=previousColumnEpoch;
+        DetailValue old; old.index=0; old.path=state.entries[0].path; old.columnEpoch=previousColumnEpoch;
         old.cells={{PKEY_Author,L"obsolete result"}}; stale.details.push_back(std::move(old));
         PublishDirectoryResult(*state.background,std::move(stale)); ReceiveDirectoryResults(state);
         checkDisplayed();
@@ -1112,7 +1112,7 @@ static void TestSortDetails(const std::wstring& directory) {
     const int changedRow=VisibleItemRows(state,0.f).front();
     const auto deliverAuthor = [&](const std::wstring& text) {
         DirectoryResult result; result.kind=DirectoryResult::Details; result.token=state.directoryToken;
-        DetailValue value; value.index=changedRow; value.columnEpoch=state.columnEpoch;
+        DetailValue value; value.index=changedRow; value.path=state.entries[size_t(changedRow)].path; value.columnEpoch=state.columnEpoch;
         value.cells={{PKEY_Author,text}}; result.details.push_back(std::move(value));
         PublishDirectoryResult(*state.background,std::move(result)); return ReceiveDirectoryResults(state);
     };
@@ -1121,7 +1121,7 @@ static void TestSortDetails(const std::wstring& directory) {
     Check(deliverAuthor(L""),"a legitimately emptied property was not published");
     DirectoryResult refetched; refetched.kind=DirectoryResult::Details; refetched.token=state.directoryToken;
     for(int i=0;i<state.total;++i) {
-        DetailValue value; value.index=i; value.columnEpoch=state.columnEpoch;
+        DetailValue value; value.index=i; value.path=state.entries[size_t(i)].path; value.columnEpoch=state.columnEpoch;
         for(size_t key=0;key<keys.size();++key) value.cells.push_back({keys[key],expected(state.entries[i],key)});
         refetched.details.push_back(std::move(value));
     }

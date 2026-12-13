@@ -756,3 +756,154 @@ static void TestCtrlMarqueeFromMargin(const std::wstring& fixture) {
     live.CheckConsistent("after the marquees");
     std::cout<<"PASS: a Ctrl marquee from the side margin adds to the selection, down and up; without Ctrl it replaces it\n";
 }
+
+namespace LateDrag {
+// Holds this tab's identity lane at its thread entry until released: a drag
+// pressed on a cold inline selection then waits for the items' identities.
+inline HWND held=nullptr;
+inline HANDLE entered=nullptr,released=nullptr;
+inline void HoldIdentities(LPTHREAD_START_ROUTINE procedure,LPVOID context) {
+    if(procedure!=TabWorkerEntry || !context) return;
+    auto& worker=*static_cast<TabBackground::Worker*>(context);
+    if(worker.lane==TabBackground::Lane::Identities && worker.owner->hwnd==held) {
+        SetEvent(entered); WaitForSingleObject(released,INFINITE);
+    }
+}
+struct Hold {
+    AuditFixture::ThreadProbe previous;
+    explicit Hold(HWND target) {
+        held=target; entered=CreateEventW(nullptr,TRUE,FALSE,nullptr); released=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        previous=AuditFixture::threadProbe.exchange(HoldIdentities);
+    }
+    void Release() {AuditFixture::threadProbe=previous; SetEvent(released);}
+    ~Hold() {Release(); held=nullptr;}
+};
+}
+
+// A drag that waits for a cold inline selection's identities starts only
+// while the press that asked for it is still down (audit 1.1.42 #17). The
+// press on alpha\a.txt moves past the drag threshold while the identity lane
+// is held, is released, and a second press lands on the same selected item
+// without moving. The identities then arrive: no drag may start, since the
+// button now down belongs to a press that never dragged.
+static void TestInlineDirsLiveLateDragNewPress(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=MakeTree(fixture,L"live-late-drag");
+    ModifierFixture::Session modifiers;
+    TouchFixture::Session drags;
+    PointerFixture::Session pointer;
+    Live live(root,4);
+    FocusFixture::Session focus(live.host.frame,live.state.hwnd);
+    auto& s=live.state;
+    InitializeShellDragDrop(s);
+    Check(s.shellOleInitialized,"PRECONDITION: drag and drop unavailable");
+    live.Open(L"alpha");
+    LateDrag::Hold hold(s.hwnd);
+    SelectList(live,{L"alpha\\a.txt"});
+    const POINT from=NamePoint(live,L"alpha\\a.txt");
+    const POINT to{from.x+GetSystemMetrics(SM_CXDRAG)+2,from.y+GetSystemMetrics(SM_CYDRAG)+2};
+    TouchFixture::promoted=true;
+    const unsigned before=TouchFixture::drags;
+    PointerFixture::held=true;
+    OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,At(from));
+    OverlayProc(s.hwnd,WM_MOUSEMOVE,MK_LBUTTON,At(to));
+    Check(TouchFixture::drags==before && !s.inlineSelectionCache.dragItem.empty(),
+        "PRECONDITION: the drag did not wait for the selection's identities");
+    // The press ends; a new one lands on the same selected item, unmoved.
+    PointerFixture::held=false;
+    OverlayProc(s.hwnd,WM_LBUTTONUP,0,At(to));
+    PointerFixture::held=true;
+    OverlayProc(s.hwnd,WM_LBUTTONDOWN,MK_LBUTTON,At(from));
+    hold.Release();
+    AwaitSelectionIdentities(s);
+    const bool dragged=TouchFixture::drags!=before;
+    PointerFixture::held=false;
+    OverlayProc(s.hwnd,WM_LBUTTONUP,0,At(from));
+    live.Settle("after the presses");
+    Check(!dragged,"a drag waiting for identities started under a later press that never dragged");
+    std::cout<<"PASS: a drag waiting for identities belongs to its own press only\n";
+}
+
+namespace ReentrantDrop {
+// The drag's data object as a drag source supplies it: every call goes to the
+// Shell's own object. SetData (the drop description the target clears) runs
+// `during` once, as a source that pumps messages there lets listings arrive.
+struct Source final : IDataObject {
+    ULONG refs=1; ComPtr<IDataObject> inner; std::function<void()> during;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override {
+        if(iid==IID_IUnknown || iid==IID_IDataObject) {*out=static_cast<IDataObject*>(this); AddRef(); return S_OK;}
+        *out=nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {return ++refs;}
+    ULONG STDMETHODCALLTYPE Release() override {const ULONG r=--refs; if(!r) delete this; return r;}
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* f,STGMEDIUM* m) override {return inner->GetData(f,m);}
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC* f,STGMEDIUM* m) override {return inner->GetDataHere(f,m);}
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* f) override {return inner->QueryGetData(f);}
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC* f,FORMATETC* o) override {return inner->GetCanonicalFormatEtc(f,o);}
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC* f,STGMEDIUM* m,BOOL release) override {
+        if(auto run=std::exchange(during,{})) run();
+        return inner->SetData(f,m,release);
+    }
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD d,IEnumFORMATETC** e) override {return inner->EnumFormatEtc(d,e);}
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC* f,DWORD a,IAdviseSink* s,DWORD* c) override {return inner->DAdvise(f,a,s,c);}
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD c) override {return inner->DUnadvise(c);}
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA** e) override {return inner->EnumDAdvise(e);}
+};
+}
+
+// A drop target is the item the pointer crossed, even when a listing arrives
+// during the Shell calls that switch targets (audit 1.1.42 #12). A drag from
+// this view (its own drop description is cleared on each target change) moves
+// from zeta.txt onto beta; while the target switches, alpha's listing arrives
+// and grafts three rows above beta. The highlighted drop row must be beta's,
+// not the row that took beta's former index (one of alpha's children).
+static void TestInlineDirsLiveDropTargetDuringRelist(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=MakeTree(fixture,L"live-drop-relist");
+    const auto outside=JoinPath(fixture,L"live-drop-relist-source");
+    MakeFolder(outside);
+    const auto payload=JoinPath(outside,L"payload.txt");
+    MakeFile(payload);
+    Live live(root,4);
+    auto& s=live.state;
+    InitializeShellDragDrop(s);
+    Check(s.shellDropBridge!=nullptr,"PRECONDITION: drop target unavailable");
+    ComPtr<IShellItem> item; ComPtr<IDataObject> objects;
+    Check(SUCCEEDED(SHCreateItemFromParsingName(payload.c_str(),nullptr,IID_PPV_ARGS(&item))) &&
+        SUCCEEDED(item->BindToHandler(nullptr,BHID_DataObject,IID_PPV_ARGS(&objects))),"payload data object");
+    ComPtr<ReentrantDrop::Source> source; source.Attach(new ReentrantDrop::Source);
+    source->inner=objects;
+    // Registered as the mod registers a drag it starts (from another folder).
+    RegisterGpuDragOrigin(source.Get(),s.hwnd,outside,payload,outside,true);
+    struct Unregister {IDataObject* o; ~Unregister() {
+        AcquireSRWLockExclusive(&g_gpuDragOriginLock);
+        std::erase_if(g_gpuDragOrigins,[&](const GpuDragOrigin& g) {return g.object==o;});
+        ReleaseSRWLockExclusive(&g_gpuDragOriginLock);
+    }} unregister{source.Get()};
+    const auto over=[&](const std::wstring& relative) {
+        const int row=live.Row(relative);
+        Check(row>=0,"drop row missing");
+        const auto box=LayoutItem(s,LayoutRowVisual(s,row,1.f));
+        POINT point{LONG((box.text.left+box.text.right)*.5f),LONG((box.text.top+box.text.bottom)*.5f)};
+        if(s.rtlLayout) point.x=LONG(s.paintWidth)-point.x;
+        ClientToScreen(s.hwnd,&point);
+        return POINTL{point.x,point.y};
+    };
+    auto& target=*s.shellDropBridge.Get();
+    DWORD effect=DROPEFFECT_COPY;
+    Check(SUCCEEDED(target.DragEnter(source.Get(),MK_LBUTTON,over(L"zeta.txt"),&effect)),"drag enter");
+    const POINTL onBeta=over(L"beta");
+    const int betaBefore=live.Row(L"beta");
+    source->during=[&] {live.Open(L"alpha");};
+    effect=DROPEFFECT_COPY;
+    target.DragOver(MK_LBUTTON,onBeta,&effect);
+    Check(!source->during,"PRECONDITION: the target change did not clear the drop description");
+    Check(FindInlineTreeNode(s,live.Path(L"alpha")) && live.Row(L"beta")!=betaBefore,
+        "PRECONDITION: the listing did not move beta");
+    const int hot=s.shellDropHotRow;
+    const std::wstring hotPath=hot>=0 && size_t(hot)<s.entries.size() ? s.entries[size_t(hot)].path : L"<none>";
+    target.DragLeave();
+    if(hot!=live.Row(L"beta")) std::wcout<<L"RELIST hot="<<hot<<L" "<<hotPath<<L" beta="<<live.Row(L"beta")<<std::endl;
+    Check(hot==live.Row(L"beta"),"the drop target is the item that moved into the crossed row, not the crossed item");
+    std::cout<<"PASS: a listing arriving while the drop target switches leaves the target on the crossed item\n";
+}

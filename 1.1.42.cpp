@@ -383,6 +383,7 @@ struct Document {
     std::array<bool, 2> highlightEnabled{};
     std::array<SurfaceStyle, 2> tooltips;
     std::array<SurfaceStyle, 2> marquees;
+    std::array<SurfaceStyle, 2> typeSelects; // DrawTypeSelect: the typed-prefix marker.
     struct ColumnHeaderStyle {
         SurfaceStyle header, vertical, horizontal;
     };
@@ -1042,6 +1043,9 @@ void CompileStyles(Document& document) {
         apply(document.tooltips[mode],L"RenderItemTip");
         document.marquees[mode].borderWidth = 1.f;
         apply(document.marquees[mode], L"DrawMarquee");
+        document.typeSelects[mode].borderWidth = -1.f; // Omitted: the default outline.
+        document.typeSelects[mode].borderRadius = 3.f;
+        apply(document.typeSelects[mode], L"DrawTypeSelect");
         apply(document.groupHeadings[mode], L"PaintGroupHeading");
         auto& columnHeader=document.columnHeaders[mode];
         columnHeader.header.borderWidth=-1.f; // Omitted: keep the native one-pixel rules.
@@ -5962,6 +5966,8 @@ struct ViewState : FolderModel {
     bool typeSearchWaiting=false;
     unsigned long long typeSearchWaitingListing=0;
     ULONGLONG lastTyped = 0;
+    ULONGLONG typeSearchPopAt = 0; // The last typed character: the marker's pop.
+    std::vector<D2D1_RECT_F> typeMarkRects; // Painted marker boxes, for the recolored text.
     int anchor = -1;
     // Ctrl+arrow moves the keyboard caret without replacing the selection.
     bool keyboardCaretVisible = false;
@@ -6754,7 +6760,7 @@ struct ViewState : FolderModel {
     X(hoverAnimationActive) X(hoverFromRow) X(hoverToRow) X(hoverFromHeight) X(hoverToHeight) \
     X(hoverFromLeft) X(hoverFromRight) X(hoverToLeft) X(hoverToRight) X(hoverFromStrength) \
     X(hoverToStrength) X(hoverLabelRow) X(hoverStartedQpc) \
-    X(typeSearch) X(typeSearchCandidates) X(typeSearchWaiting) X(typeSearchWaitingListing) X(lastTyped) \
+    X(typeSearch) X(typeSearchCandidates) X(typeSearchWaiting) X(typeSearchWaitingListing) X(lastTyped) X(typeSearchPopAt) \
     X(marqueePossible) X(marqueeActive) X(marqueeBeforeDrag) X(marqueeBeforeDragSelected) \
     X(marqueeBeforeDragAnchor) X(marqueeLastScrollQpc) X(marqueeFrameActive) X(marqueeStart) \
     X(marqueeCurrent) X(marqueeStartDocumentY) X(marqueeBase) X(marqueePrepared) X(marqueeFirst) \
@@ -6881,7 +6887,7 @@ struct SwipeFeedbackSnapshot {
     X(hoverFromLeft) X(hoverFromRight) X(hoverToLeft) X(hoverToRight) X(hoverFromStrength) X(hoverToStrength) \
     X(hoverFromHeight) X(hoverToHeight) X(millerBarRoomFrom) X(millerBarRoomTo) X(millerBarRoomStarted) \
     X(hoverLabelRow) X(hoverStartedQpc) X(marqueeFading) X(marqueeEndTick) X(verticalScrollbarHot) X(hovered) \
-    X(typeSearch) X(lastTyped) X(keyboardCaretVisible) X(shellDropHotRow) X(marqueePossible) X(marqueeActive) \
+    X(typeSearch) X(lastTyped) X(typeSearchPopAt) X(keyboardCaretVisible) X(shellDropHotRow) X(marqueePossible) X(marqueeActive) \
     X(marqueeStart) X(marqueeCurrent) X(marqueeStartDocumentY) X(touchScrollbarFrom) X(touchScrollbarTo) \
     X(touchScrollbarStarted) X(zoomFromScroll) X(zoomAnchorRow) X(draggingScrollbar) X(total) X(selected) \
     X(loaded) X(folderPath) X(selectedFlags) X(presentationGroupIntents) \
@@ -8320,9 +8326,20 @@ bool LayoutAnimationActive(const ViewState& state, bool includeDirectInput = fal
             state.columnDragArmed || state.dragDivider >= 0 || state.shellDragRunning || state.mousePressActive));
 }
 
+// Typing to select: the marker grows slightly past its letters on each
+// typed character and settles back (ease-out), drawing the eye to the match
+// without moving the text. 0 when settled or animations are off.
+float TypeSearchPop(const ViewState& state) {
+    if (!state.typeSearchPopAt || AnimationDurationScale() <= 0.) return 0.f;
+    const double duration = double(AnimationMilliseconds(180));
+    const double elapsed = double(GetTickCount64() - state.typeSearchPopAt);
+    if (elapsed >= duration) return 0.f;
+    const double rest = 1. - elapsed / duration;
+    return float(rest * rest * rest);
+}
 bool NeedsAnimationPaint(const ViewState& state, bool includeEnrichment = true, bool includeForeground = true,
                          bool includeClipboard = true) {
-    return LayoutAnimationActive(state) || (state.zebraExtentAnimating && g_zebra.load(std::memory_order_relaxed) &&
+    return LayoutAnimationActive(state) || TypeSearchPop(state) > 0.f || (state.zebraExtentAnimating && g_zebra.load(std::memory_order_relaxed) &&
         g_zebraOpacity.load(std::memory_order_relaxed)>0) || state.selectionFadeActive ||
         (state.columnPresentationPending && state.visible && state.inScope && state.detailsViewActive &&
             PresentationVisible(state) && !PresentationMinimized(state)) ||
@@ -15751,9 +15768,12 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
                     work.detailEpoch.load(std::memory_order_acquire) != detail.columnEpoch) break;
                 DetailValue v;
                 v.index = req.index;
+                // Every result names its item: rows can move while it is read
+                // (an expanded folder grafts rows above it), so the receiver
+                // finds the item by path, never by the index alone.
+                v.path = req.path;
                 if (req.thisPcRoot || req.shellIdentity) {
                     v.thisPc = req.thisPcRoot;
-                    v.path = req.path;
                     v.columnEpoch = detail.columnEpoch;
                     // These properties are already available from the DriveSpace
                     // worker (or intentionally blank on unsupported volumes).
@@ -18962,16 +18982,22 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     // Child rows are matched by where they show, not by path alone: the same
     // item can show in two places (a library and its folder, a drive in the
     // open folder and inside This PC). A row's key hashes its path after those
-    // of the expanded rows it is nested in (no strings are built).
+    // of the expanded rows it is nested in (no strings are built). A folder
+    // can also list one item twice (Home's recent files): each further
+    // occurrence in the same place is keyed by its order among them, which
+    // the listing keeps, so the copies never trade positions.
     const auto placedKeys = [&](const std::vector<Entry>& rows) {
         std::vector<unsigned long long> keys(rows.size()), owners;
+        std::unordered_map<unsigned long long, unsigned> occurrences;
         for (size_t i = 0; i < rows.size(); ++i) {
             const size_t depth = rows[i].treeDepth;
             if (owners.size() <= depth) owners.resize(depth + 1);
             // Case kept: "REPORT" and "report" are two places (case-sensitive folders).
             const unsigned long long own = std::hash<std::wstring>{}(InlineRowIdentity(state, rows[i].path));
-            owners[depth] = depth ? (owners[depth - 1] * 0x100000001B3ull) ^ (own + 0x9E3779B97F4A7C15ull) : own;
-            keys[i] = owners[depth];
+            unsigned long long key = depth ? (owners[depth - 1] * 0x100000001B3ull) ^ (own + 0x9E3779B97F4A7C15ull) : own;
+            if (const unsigned seen = occurrences[key]++)
+                key = (key * 0x100000001B3ull) ^ (seen + 0xC2B2AE3D27D4EB4Full);
+            owners[depth] = keys[i] = key;
         }
         return keys;
     };
@@ -21471,14 +21497,17 @@ bool ReceiveDirectoryResults(ViewState& state, DirectoryDelivery delivery = Dire
         if (result.kind == DirectoryResult::Details) {
             bool changed = false;
             for (auto& v : result.details) {
-                if (v.index < 0 || v.index >= state.total) continue;
-                Entry& e = state.entries[static_cast<size_t>(v.index)];
+                // The row it was asked for, wherever it is now: an expansion
+                // or collapse moves rows without a new request generation.
+                int row = v.index;
+                if (row < 0 || row >= state.total || state.entries[size_t(row)].path != v.path)
+                    row = GpuRowForNativePath(state, v.path);
+                if (row < 0 || row >= state.total || state.entries[size_t(row)].path != v.path) continue;
+                Entry& e = state.entries[static_cast<size_t>(row)];
                 // A property handler for the previous column set can finish
                 // much later. It must not mark the newly requested column
                 // metadata as complete or discard a newer pending request.
-                if (v.columnEpoch != state.columnEpoch ||
-                    (v.thisPc && !state.thisPcGpu) ||
-                    (!v.path.empty() && e.path != v.path)) continue;
+                if (v.columnEpoch != state.columnEpoch || (v.thisPc && !state.thisPcGpu)) continue;
                 if (v.factsRead) {
                     // A folder's size is its content's, counted elsewhere.
                     if (!e.folder) { e.byteSize = v.byteSize; e.byteSizeKnown = true; }
@@ -21514,7 +21543,7 @@ bool ReceiveDirectoryResults(ViewState& state, DirectoryDelivery delivery = Dire
                 e.detailsRefreshEpoch = state.detailsRefreshEpoch;
                 e.detailsReady = true;
                 PipelineEvent(*state.background,{.operation=L"metadata.apply[index,cells]",.a=state.directoryToken,.b=v.columnEpoch,
-                    .v={static_cast<double>(v.index),static_cast<double>(e.cells.size())}});
+                    .v={static_cast<double>(row),static_cast<double>(e.cells.size())}});
                 NoteLongestCells(state, e);
                 if(!v.failed) CacheRowDetails(state, e, true);
                 if (v.columnEpoch == e.detailsPendingEpoch)
@@ -26703,13 +26732,25 @@ void ResolveContentAsideLabels() {
     (void)ContentAsideLabels();
 }
 
+// The typed-prefix marker, resolved once per frame (DrawTypeSelect or the
+// accent default). Its boxes are recorded so the caller redraws the matched
+// letters in `ink` inside them.
+struct TypeMark {
+    D2D1_COLOR_F fill{}, border{};
+    float borderPx = 0.f, radiusPx = 0.f, grow = 0.f;
+    unsigned ink = 0;
+};
+TypeMark ResolveTypeMark(ViewState& state, unsigned rowInk, bool pop);
 void Text(ViewState& state, const std::wstring& text, float l, float t,
           float r, float b, unsigned hex, bool header=false, float opacity=1.f,
           bool sortedHeader=false, bool wrapped=false,
           const std::vector<DWRITE_TEXT_RANGE>* highlight=nullptr, bool deferCold=false,
           bool filename=false, bool underline=false, float textCenter=-1.f, float textVertical=.5f,
-          std::optional<float> groupFontSize=std::nullopt) {
+          std::optional<float> groupFontSize=std::nullopt, const TypeMark* mark=nullptr) {
     if (highlight && highlight->empty()) highlight = nullptr;
+    // Every marked range uses the one marker (DrawTypeSelect or its default).
+    std::optional<TypeMark> defaultMark;
+    if (highlight && !mark) mark = &defaultMark.emplace(ResolveTypeMark(state, hex, false));
     if (header && !sortedHeader) {
         const auto* theme=PaintedHighlightTheme(state);
         if(!theme || !theme->columnHeaders[size_t(PaintedHighlightMode(state))].header.autoTextColor) opacity*=kMutedHeaderOpacity;
@@ -26762,7 +26803,9 @@ void Text(ViewState& state, const std::wstring& text, float l, float t,
         if (highlight) {
             // The outline includes horizontal padding outside the glyph
             // box. Keep it inside its own clip, including shortened labels.
-            const auto clip=SnapDrawRect(state.target.Get(),D2D1::RectF(l-1.f,t,r+1.f,b));
+            // The typed-prefix marker may pop past the text box; its growth is bounded.
+            const float reach = mark ? (b-t)*.25f+mark->borderPx : 0.f;
+            const auto clip=SnapDrawRect(state.target.Get(),D2D1::RectF(l-1.f-reach,t-reach,r+1.f+reach,b+reach));
             state.target->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
             for (const auto& range : *highlight) {
                 const UINT32 size = static_cast<UINT32>(text.size());
@@ -26782,12 +26825,28 @@ void Text(ViewState& state, const std::wstring& text, float l, float t,
                     bounds.left=std::max(bounds.left,clip.left); bounds.right=std::min(bounds.right,clip.right);
                     bounds.top=std::max(bounds.top,clip.top); bounds.bottom=std::min(bounds.bottom,clip.bottom);
                     if(bounds.right<=bounds.left || bounds.bottom<=bounds.top) continue;
-                    const float radius = static_cast<float>(Scale96(2, ViewDpi(state)));
-                    const auto rc = D2D1::RoundedRect(bounds, radius, radius);
-                    state.brush->SetColor(Packed(0xE7C84E, .18f*opacity));
-                    state.target->FillRoundedRectangle(rc, state.brush.Get());
-                    state.brush->SetColor(Packed(0xFFD95A, .95f*opacity));
-                    StrokeRoundedRect(state.target.Get(),rc, state.brush.Get(), 1.f);
+                    {
+                        // Grown around its center, then settled to the letters.
+                        const float padX = std::max(1.f, (bounds.bottom-bounds.top)*.08f);
+                        // The same margin on every side (a uniform pop), within the clip reach.
+                        const float growX = (bounds.bottom-bounds.top)*.2f*mark->grow, growY = growX;
+                        auto box = D2D1::RectF(bounds.left-padX-growX, bounds.top-growY, bounds.right+padX+growX, bounds.bottom+growY);
+                        box = SnapDrawRect(state.target.Get(), box); // A crisp outline on whole pixels.
+                        const float radius = std::min(mark->radiusPx, std::min(box.right-box.left, box.bottom-box.top)*.5f);
+                        const auto rc = D2D1::RoundedRect(box, radius, radius);
+                        auto fill = mark->fill; fill.a *= opacity;
+                        if (fill.a > 0.f) { state.brush->SetColor(fill); state.target->FillRoundedRectangle(rc, state.brush.Get()); }
+                        auto edge = mark->border; edge.a *= opacity;
+                        if (mark->borderPx > 0.f && edge.a > 0.f) {
+                            // Inside the box, as theme borders are.
+                            const float half = mark->borderPx*.5f;
+                            const auto inner = D2D1::RoundedRect(D2D1::RectF(box.left+half, box.top+half, box.right-half, box.bottom-half),
+                                std::max(0.f, radius-half), std::max(0.f, radius-half));
+                            state.brush->SetColor(edge);
+                            state.target->DrawRoundedRectangle(inner, state.brush.Get(), mark->borderPx);
+                        }
+                        state.typeMarkRects.push_back(box);
+                    }
                 }
             }
             state.target->PopAxisAlignedClip();
@@ -28944,6 +29003,64 @@ bool DrawMarquee(ViewState& state, D2D1_RECT_F physical, float opacity) {
     DrawThemeSurface(state,physical,physical,radius,opacity,style,resources.gradient,resources.ramps,
         configuredOpacity/100.f,ThemeRgb(SelectionColor(state)),std::min(1.f,opacity*2.3f));
     return true;
+}
+// Typing to select (and a search-results folder's matches) mark the text to catch the eye: by default an
+// opaque accent box, its letters in black or white (whichever reads on the
+// accent), outlined in the row's own text color so it stands apart from an
+// accent selection. DrawTypeSelect themes the fill, outline, corners and
+// letter color. High contrast uses the system highlight colors.
+TypeMark ResolveTypeMark(ViewState& state, unsigned rowInk, bool pop) {
+    TypeMark mark;
+    const float scale = ViewDpi(state)/96.f;
+    mark.grow = pop ? TypeSearchPop(state) : 0.f;
+    if (state.themeHighContrast) {
+        mark.fill = Packed(ThemeRgb(GetSysColor(COLOR_HIGHLIGHT)));
+        mark.ink = ThemeRgb(GetSysColor(COLOR_HIGHLIGHTTEXT));
+        mark.border = Packed(rowInk); mark.borderPx = std::max(1.f, roundf(scale));
+        mark.radiusPx = 0.f;
+        return mark;
+    }
+    const COLORREF accent = COLORREF(DrawingAccent()&0xffffff);
+    mark.fill = Packed(ThemeRgb(accent));
+    mark.border = Packed(rowInk, .9f);
+    mark.borderPx = std::max(1.f, roundf(scale));
+    mark.radiusPx = 3.f*scale;
+    const auto snapshot = state.themeSnapshot;
+    if (snapshot && snapshot->elements.contains(L"DrawTypeSelect")) {
+        const auto& style = snapshot->typeSelects[static_cast<size_t>(state.themeMode)];
+        // A gradient is not stretched over a few letters: its first color fills.
+        if (style.background.kind == Theme::Paint::Kind::Solid) mark.fill = HighlightColor(style.background.color);
+        else if (style.background.kind == Theme::Paint::Kind::Linear && !style.background.stops.empty())
+            mark.fill = HighlightColor(style.background.stops.front().color);
+        if (style.borderWidth >= 0.f) {
+            mark.borderPx = style.borderStyle == Theme::BorderStyle::None ? 0.f :
+                (style.borderWidth > 0.f ? std::max(1.f, roundf(style.borderWidth*scale)) : 0.f);
+            if (style.borderColorDefined) mark.border = HighlightColor(style.borderColor);
+        } else if (style.borderColorDefined) mark.border = HighlightColor(style.borderColor);
+        mark.radiusPx = style.borderRadiusPercent ? 1e6f : style.borderRadius*scale; // Percent: capped to a pill.
+        if (style.textColor) {
+            const auto ink = HighlightColor(*style.textColor);
+            mark.ink = (unsigned(ink.r*255.f+.5f)<<16) | (unsigned(ink.g*255.f+.5f)<<8) | unsigned(ink.b*255.f+.5f);
+            return mark;
+        }
+    }
+    // Readable on the fill (an opaque fill; a translucent one reads over the row).
+    const COLORREF fill = RGB(BYTE(mark.fill.r*255.f+.5f), BYTE(mark.fill.g*255.f+.5f), BYTE(mark.fill.b*255.f+.5f));
+    mark.ink = mark.fill.a >= .5f ? ThemeRgb(ReadableForeground(fill, {})) : rowInk;
+    return mark;
+}
+// A label with its typed prefix marked: `draw` paints the label in `rgb`,
+// marking its highlight ranges when given the marker; the matched letters are
+// then painted again in the marker's ink, clipped to the marker boxes.
+template<class Draw> void DrawTypeMarked(ViewState& state, unsigned rowInk, bool pop, Draw&& draw) {
+    const TypeMark marker = ResolveTypeMark(state, rowInk, pop);
+    state.typeMarkRects.clear();
+    draw(rowInk, &marker);
+    for (const auto& box : state.typeMarkRects) {
+        state.target->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        draw(marker.ink, nullptr);
+        state.target->PopAxisAlignedClip();
+    }
 }
 bool DrawDriveBar(ViewState& state, size_t part, D2D1_RECT_F track, float fraction,
                   unsigned fallbackColor, float contentOpacity, const D2D1_RECT_F* originTrack=nullptr) {
@@ -32925,16 +33042,26 @@ void Paint(ViewState& state) {
         // Typing to select owns the highlight while visible; otherwise a
         // search-results folder marks every match of its query words.
         highlightRanges.clear();
-        if (const UINT32 match = typeSearchVisible() ? TypeSearchPrefixLength(EntryLabel(e),state.typeSearch) : 0)
-            highlightRanges.push_back({0, match});
+        const UINT32 typedMatch = typeSearchVisible() ? TypeSearchPrefixLength(EntryLabel(e),state.typeSearch) : 0;
+        if (typedMatch) highlightRanges.push_back({0, typedMatch});
         else CachedSearchHighlightRanges(state, EntryLabel(e), highlightRanges);
-        if (!(i >= 0 && i == RenameRow(state)))
-            Text(state, EntryLabel(e), geometry.text.left, geometry.text.top,
-                nameTextRight, geometry.text.bottom, ink.rgb, false, ink.Opacity(v.opacity,item.opacity),
-                false, geometry.wrapped, &highlightRanges,false,true,
-                state.clickPolicy.singleClick && (state.clickPolicy.underlineCold ||
-                    (state.clickPolicy.underlineHot && i>=0 && (state.hovered==i || TouchHotRow(state)==i))),
-                v.morph < 1.f ? geometry.textCenter : -1.f, geometry.textVertical);
+        if (!(i >= 0 && i == RenameRow(state))) {
+            const bool underlined = state.clickPolicy.singleClick && (state.clickPolicy.underlineCold ||
+                (state.clickPolicy.underlineHot && i>=0 && (state.hovered==i || TouchHotRow(state)==i)));
+            const float nameOpacity = ink.Opacity(v.opacity,item.opacity);
+            const auto name = [&](unsigned rgb, const std::vector<DWRITE_TEXT_RANGE>* ranges, const TypeMark* marker) {
+                Text(state, EntryLabel(e), geometry.text.left, geometry.text.top,
+                    nameTextRight, geometry.text.bottom, rgb, false, nameOpacity,
+                    false, geometry.wrapped, ranges,false,true, underlined,
+                    v.morph < 1.f ? geometry.textCenter : -1.f, geometry.textVertical, std::nullopt, marker);
+            };
+            // Typed prefixes and search-result matches share one marker; only
+            // typing pops it.
+            if (!highlightRanges.empty()) DrawTypeMarked(state, ink.rgb, typedMatch != 0, [&](unsigned rgb, const TypeMark* marker) {
+                name(rgb, marker ? &highlightRanges : nullptr, marker);
+            });
+            else name(ink.rgb, nullptr, nullptr);
+        }
         // A folder's chevron (or busy indicator) in its row's own text color:
         // the name's ink, with selection, hover and theme applied.
         // Across a switch into or out of Miller columns the new chevron slides in
@@ -38822,7 +38949,9 @@ void ReceiveInlineIdentities(ViewState& state) {
         cache.dragItem.clear();
         const auto paths = std::move(cache.dragPaths);
         const DWORD button = cache.dragButton;
-        const bool held = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
+        // The press that started it is still down: its own button (a release
+        // or a new press in this view already dropped the wait).
+        const bool held = (GetAsyncKeyState(button == MK_RBUTTON ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0;
         if (held) replay(cache.dragColumn, paths, [&] {
             const int row = GpuRowForNativePath(state, item);
             if (row >= 0 && size_t(row) < state.entries.size() && state.entries[size_t(row)].path == item)
@@ -40248,6 +40377,8 @@ void TypeToSelect(ViewState& state, wchar_t ch) {
     } else if (ch >= L' ' && ch != 0x7F) {
         if (state.typeSearch.size() >= 32767) return;
         state.typeSearch.push_back(ch);
+        state.typeSearchPopAt = now;
+        RegisterViewAnimation(state);
     } else {
         return;
     }
@@ -42137,7 +42268,9 @@ class ShellDropBridge final : public IDropTarget {
             }
             return target;
         }
-        if (row >= 0 && s.folder) {
+        if (row >= 0 && static_cast<size_t>(row) < s.entries.size() && s.folder) {
+            // Copied before GetUIObjectOf, which can pump and relist the rows.
+            const bool folder = s.entries[static_cast<size_t>(row)].folder;
             PITEMID_CHILD child = nullptr;
             EntryChildPidl(s, s.entries[static_cast<size_t>(row)], &child);
             HRESULT hr = E_FAIL;
@@ -42154,7 +42287,7 @@ class ShellDropBridge final : public IDropTarget {
             // Shell answers E_NOTIMPL): as in Explorer and as for an inline
             // child, the drop goes into the folder. A left drag from this
             // folder stays refused there (a move onto itself).
-            if (!target && !s.entries[static_cast<size_t>(row)].folder && (hr == E_NOTIMPL || hr == E_NOINTERFACE) &&
+            if (!target && !folder && (hr == E_NOTIMPL || hr == E_NOINTERFACE) &&
                 !(hasDragOrigin_ && !(dragButtons_ & MK_RBUTTON) && !_wcsicmp(ListedFolderPath(s).c_str(), dragOrigin_.folder.c_str())))
                 s.folder->CreateViewObject(s.nativeHwnd, IID_PPV_ARGS(&target));
             return target;
@@ -42222,16 +42355,27 @@ class ShellDropBridge final : public IDropTarget {
                          DWORD* effect) {
         if (row == currentRow_) return S_OK;
         const auto session = session_;
+        // The item under the pointer, named before any Shell call: the calls
+        // below can pump, and a listing that arrives then moves the rows, so
+        // the row is found again by this path, never reused by index.
+        const std::wstring item = row >= 0 && static_cast<size_t>(row) < s.entries.size() ?
+            s.entries[size_t(row)].path : std::wstring();
+        const auto relocate = [&] {
+            if (row < 0) return true;
+            row = GpuRowForNativePath(s, item);
+            return row >= 0 && static_cast<size_t>(row) < s.entries.size() && DisplayedRow(s, row);
+        };
         auto previous = std::move(current_);
         currentRow_ = -2;
         if (previous) previous->DragLeave();
         if (session != session_ || !CurrentSession()) { *effect = DROPEFFECT_NONE; return S_FALSE; }
         if(hasDragOrigin_) ClearShellDropDescription(data_.Get());
         if (session != session_ || !CurrentSession()) { *effect = DROPEFFECT_NONE; return S_FALSE; }
+        // The item left the listing: no target until the next sample hits one.
+        if (!relocate()) { currentRow_ = -3; *effect = DROPEFFECT_NONE; return S_FALSE; }
         currentRow_ = row;
         // An item target is its item; the background target is its column's folder.
-        currentPath_ = row >= 0 && static_cast<size_t>(row) < s.entries.size() ? s.entries[size_t(row)].path :
-            row == -1 ? ListedFolderPath(s) : std::wstring();
+        currentPath_ = row >= 0 ? item : row == -1 ? ListedFolderPath(s) : std::wstring();
         // Do not even enter Explorer's native drop target when this is a
         // no-op release over the source folder or one of the dragged rows.
         // Keep data_ so moving into a real subfolder later in the same drag
@@ -42253,6 +42397,9 @@ class ShellDropBridge final : public IDropTarget {
         if (g_perf.load(std::memory_order_relaxed))
             Wh_Log(L"[GPU dragdrop] resolved column=%d row=%d target=%d bound=%d", column_, row, int(bool(target)), int(s.boundPane != nullptr));
         if (session != session_ || !CurrentSession()) { *effect = DROPEFFECT_NONE; return S_FALSE; }
+        // Resolving binds the item through the Shell, which can pump too.
+        if (!relocate()) { currentRow_ = -3; *effect = DROPEFFECT_NONE; return S_FALSE; }
+        currentRow_ = row;
         current_ = target;
         const int hotRow = current_ && !IntoOwnFolder(s, row) ? row : -1; // Its folder, not the item.
         if (s.shellDropHotRow != hotRow) {
@@ -50070,6 +50217,8 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         return 0;
     case WM_LBUTTONDOWN:
+        // A drag waiting for item identities belongs to its own press only.
+        if (s) s->inlineSelectionCache.dragItem.clear();
         if (s && s->pendingNativeSelection && pressedGroup < 0)
             CancelNativeSelectionPreparation(*s);
         if (s && s->optimisticStartedAt && !scrollbarButton) {
@@ -50319,6 +50468,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         return 0;
     case WM_LBUTTONUP: {
+        if (s) s->inlineSelectionCache.dragItem.clear(); // Its press ended.
         if (s && s->columnWiggleAwaitRelease) {
             s->columnWiggleAwaitRelease = false;
             ResetMouseClickSequence(*s);
@@ -50828,6 +50978,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         return 0;
     case WM_RBUTTONDOWN:
+        if (s) s->inlineSelectionCache.dragItem.clear(); // A new press.
         // A right press on an item may become a right drag (WM_MOUSEMOVE).
         // Nothing is selected yet: a click selects on its context menu.
         if (s && !s->mousePressActive && !s->rename.editor && !s->optimisticStartedAt &&
@@ -50844,6 +50995,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         return 0;
     case WM_RBUTTONUP:
+        if (s) s->inlineSelectionCache.dragItem.clear(); // Its press ended.
         // Released before the drag distance: an ordinary right click.
         if (s && s->rightDragRow >= 0) {
             s->rightDragRow = -1; s->rightDragItem.clear();

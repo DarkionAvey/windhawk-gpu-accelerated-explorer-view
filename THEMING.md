@@ -453,6 +453,31 @@ Ready to paste:
 <theme><element name="DrawScrollbar:thumb" background="#64748b" border-color="#cbd5e1" border-width="1px" border-radius="3px" /><element name="DrawScrollbar:thumb:hover" background="#3b82f6" /><element name="DrawScrollbar:thumb:pressed" background="#1d4ed8" /><element name="DrawScrollbar:track" background="#64748b20" border-radius="4px" /><element name="DrawScrollbar:track:hover" background="#3b82f630" /><element name="DrawScrollbar:track:pressed" background="#3b82f650" /></theme>
 ```
 
+## Typed and searched letters
+
+Use `DrawTypeSelect` to style the box that marks the letters you type to select
+a file, and the matching words in Windows search results. It supports shared
+properties and light/dark overrides.
+
+| Property | Value |
+|---|---|
+| `background` | A color; defaults to the Windows accent color. A gradient uses its first color. |
+| `background-color` | A solid color |
+| `border-color` | A color; defaults to the file name's own text color |
+| `border-width` | A nonnegative length such as `1px`; defaults to `1px`; use `0` to remove the border |
+| `border-radius` | One nonnegative length, or a percentage for a pill shape. Defaults to `3px`. |
+| `text-color` | The marked letters; defaults to black or white, whichever reads on the background |
+
+The box briefly grows and settles each time you type a letter. Search results
+do not animate. The animation follows the animation speed setting. High-contrast
+mode uses the system highlight colors.
+
+```xml
+<theme>
+  <element name="DrawTypeSelect" background="#ffd54a" text-color="#000000" border-width="0" border-radius="50%" />
+</theme>
+```
+
 ## File hover tooltip
 
 Use `RenderItemTip` to style the tooltip that appears when you hover over a file.

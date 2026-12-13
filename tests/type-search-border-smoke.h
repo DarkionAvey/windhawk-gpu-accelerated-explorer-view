@@ -43,11 +43,13 @@ static void TestTypeSearchBorder(const std::wstring& fixture) {
         DWRITE_HIT_TEST_METRICS ranges[64]{}; UINT32 count=0;
         Check(SUCCEEDED(reference->HitTestTextRange(0,prefix,physicalLeft,top,ranges,ARRAYSIZE(ranges),&count)),"search border reference ranges");
         const auto rounded=[](float value) {return int(std::floor(value+.5f));};
-        const auto gold=[&](int x,int y) {
+        // The marker's outline is drawn in the label's own color (white here).
+        const auto outline=[&](int x,int y) {
             Check(x>=0 && y>=0 && x<int(pixels.width) && y<int(pixels.height),"search border pixel bounds");
             const auto* p=pixels.data.data()+size_t(y)*pixels.stride+size_t(x)*4;
-            return p[2]>=180 && p[1]>=150 && p[0]<=140;
+            return p[2]>=200 && p[1]>=200 && p[0]>=200;
         };
+        const auto across=[&](int from,int to,auto at) {for(int v=from;v<=to;++v) if(at(v)) return true; return false;};
         unsigned visible=0;
         for(UINT32 i=0;i<count;++i) {
             const auto& m=ranges[i];
@@ -57,10 +59,11 @@ static void TestTypeSearchBorder(const std::wstring& fixture) {
             const int t=std::max(rounded(top),rounded(m.top));
             const int b=std::min(rounded(top+height),rounded(m.top+m.height));
             if(r-l<8 || b-t<8) continue; // Straight spans, clear of rounded corners.
-            Check(gold(l,(t+b)/2),"type-search left border was clipped");
-            Check(gold(r-1,(t+b)/2),"type-search right border was clipped");
-            Check(gold((l+r)/2,t),"type-search top border was clipped");
-            Check(gold((l+r)/2,b-1),"type-search bottom border was clipped");
+            const int y=(t+b)/2,x=(l+r)/2;
+            Check(across(l-6,l,[&](int v) {return outline(v,y);}),"type-search left border was clipped");
+            Check(across(r-1,r+5,[&](int v) {return outline(v,y);}),"type-search right border was clipped");
+            Check(across(t-1,t+1,[&](int v) {return outline(x,v);}),"type-search top border was clipped");
+            Check(across(b-2,b+1,[&](int v) {return outline(x,v);}),"type-search bottom border was clipped");
             ++visible; edges+=4;
         }
         Check(visible!=0,"search border test had no visible prefix");
