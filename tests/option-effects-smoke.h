@@ -632,11 +632,15 @@ static void TestZoomInputs(const std::wstring& fixture) {
             OverlayProc(state.hwnd,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,WORD(short(notches*WHEEL_DELTA))),0);
             canvas.Settle();
         };
-        int row96=32;
+        // A notch scales the row by the smallest size's 2 px step (24 to 26),
+        // never less than 2 px, so large sizes change as fast as small ones.
+        int row96=32; // The zoom keeps whole px at 96 DPI.
         for(int notches:{3,-5,40,-80}) {
             Regression::Scope step("Ctrl+wheel "+std::to_string(notches));
-            wheel(notches); row96=std::clamp(row96+2*notches,24,96);
-            Check(std::abs(state.rowPx-float(Scale96(row96,dpi)))<.01f,"Ctrl+wheel did not change row height by two pixels per notch within limits");
+            wheel(notches);
+            const double scaled=row96*std::pow(26./24.,notches);
+            row96=int(std::llround(std::clamp(notches>0 ? std::max(scaled,row96+2.*notches) : std::min(scaled,row96+2.*notches),24.,96.)));
+            Check(std::abs(state.rowPx-float(Scale96(row96,dpi)))<.01f,"Ctrl+wheel did not scale the row height per notch within limits");
             CheckFont(canvas,ListFont(row96,44,dpi),L"H","Ctrl+wheel did not keep the list text size ratio");
             CheckFilenameHighlight(canvas,L"Wide WWWW name.txt","Ctrl+wheel");
         }
@@ -658,9 +662,10 @@ static void TestZoomInputs(const std::wstring& fixture) {
         // Grid zoom scales icons proportionally and caps caption text.
         canvas.Layout(FVM_ICON,48);
         const float icon=state.iconPx;
-        wheel(8);
-        const int grid96=48+16;
-        Check(std::abs(state.iconPx/icon-float(grid96)/48.f)<.03f,
+        wheel(3); // Stays inside the medium icon size (zooming past it switches Explorer's view).
+        // Icon grids zoom from 16 px: a notch scales by 18/16, at least 2 px.
+        const double grid96=std::max(48.*std::pow(18./16.,3),48.+6.);
+        Check(std::abs(state.iconPx/icon-float(grid96/48.))<.03f,
             "grid Ctrl+wheel did not scale icons in proportion to the zoom");
         CheckFont(canvas,ExpectedIconCaptionSize(dpi),L"H","grid zoom did not keep its caption ratio");
         canvas.Apply(settings,L"Appearance.nativeGridTextPercent",L"100");
@@ -706,7 +711,7 @@ static void TestZoomInputs(const std::wstring& fixture) {
         // Inside the icon views Ctrl+wheel zooms the icons; Explorer's view stays.
         canvas.Layout(FVM_ICON,48);
         const float icon=state.iconPx;
-        wheel(8);
+        wheel(3); // Below the large icon size: past it, the zoom switches Explorer's view.
         Check(native()==std::pair<UINT,int>{FVM_ICON,48},"Ctrl+wheel inside the icon views changed Explorer's view");
         Check(state.iconPx>icon*1.2f,"Ctrl+wheel inside the icon views did not zoom progressively");
         // "Zoom smoothly" zooms Details rows and keeps Explorer's view.
@@ -802,6 +807,72 @@ static void TestDpiScaledGeometry(const std::wstring& fixture) {
         "(96 vs 384) in details, list, small and medium icons\n";
 }
 
+
+// Theme variables view-wheel-lines-list and view-wheel-lines-grid: one wheel
+// notch moves the view by that many rows, measured as the distance between
+// two laid-out rows (fractions too). Without them a list moves the system's
+// lines per notch (read from Windows here) and a grid one row of items; a
+// list variable leaves grids alone and the other way round.
+static void TestWheelLinesVariables(const std::wstring& fixture) {
+    std::vector<std::wstring> names;
+    for(int i=0;i<400;++i) names.push_back(L"item "+std::to_wstring(1000+i)+L".txt");
+    const auto folder=std::filesystem::path(fixture)/L"option-wheel-lines";
+    MakeFiles(folder,names);
+    UINT lines=3;
+    Check(SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0),"PRECONDITION: Windows' wheel lines");
+    Settings settings;
+    for(const int dpi:{96,144}) for(const bool grid:{false,true}) {
+        Regression::Scope scope(std::to_string(dpi)+(grid ? " dpi, icons" : " dpi, details"));
+        Canvas canvas(folder,int(names.size()),dpi,false);
+        auto& state=canvas.state;
+        PrepareProbe(canvas,settings);
+        if(grid) canvas.Layout(FVM_ICON,48); else canvas.Layout(FVM_DETAILS,16);
+        Check(state.gridView==grid,"PRECONDITION: the view mode");
+        const int next=grid ? std::max(1,state.itemsPerRow) : 1;
+        const float pitch=LayoutRowVisual(state,next,1.f).top-LayoutRowVisual(state,0,1.f).top;
+        Check(pitch>0.f,"PRECONDITION: two rows");
+        const auto moved=[&](const std::wstring& theme) {
+            canvas.Apply(settings,L"theme",theme);
+            SetScrollImmediate(state,0.f); canvas.Settle();
+            OverlayProc(state.hwnd,WM_MOUSEWHEEL,MAKEWPARAM(0,WORD(short(-WHEEL_DELTA))),0);
+            const float distance=state.scrollTarget;
+            canvas.Settle();
+            return distance;
+        };
+        const auto check=[&](float distance,double rows,const char* message) {
+            if(std::abs(distance-float(rows)*pitch)>.51f)
+                std::cout<<"WHEEL moved="<<distance<<" expected rows="<<rows<<" pitch="<<pitch<<std::endl;
+            Check(std::abs(distance-float(rows)*pitch)<=.51f,message);
+        };
+        check(moved(L""),grid ? 1. : double(lines),grid ? "a grid notch did not move one row of items" :
+            "a list notch did not move Windows' lines per notch");
+        const wchar_t* own=grid ? L"view-wheel-lines-grid" : L"view-wheel-lines-list";
+        const wchar_t* other=grid ? L"view-wheel-lines-list" : L"view-wheel-lines-grid";
+        for(const double rows:{2.,.5}) {
+            check(moved(std::wstring(L"<theme><variables ")+own+L"=\""+std::to_wstring(rows)+L"\" /></theme>"),rows,"the wheel lines variable did not set the rows a notch moves");
+        }
+        check(moved(std::wstring(L"<theme><variables ")+other+L"=\"7\" /></theme>"),grid ? 1. : double(lines),
+            "one view kind's wheel lines variable changed the other's");
+        // Windows set to 0 lines per notch: the wheel does not scroll; a
+        // theme's rows still apply. Settings re-read Windows' value, so it is
+        // set after each theme is applied (the real value is left alone).
+        const auto movedWithoutLines=[&](const std::wstring& theme) {
+            canvas.Apply(settings,L"theme",theme);
+            const UINT systemLines=g_wheelLines.exchange(0);
+            SetScrollImmediate(state,0.f); canvas.Settle();
+            OverlayProc(state.hwnd,WM_MOUSEWHEEL,MAKEWPARAM(0,WORD(short(-WHEEL_DELTA))),0);
+            const float distance=state.scrollTarget;
+            g_wheelLines=systemLines;
+            canvas.Settle();
+            return distance;
+        };
+        check(movedWithoutLines(L""),0.,"the wheel scrolled with Windows set to 0 lines per notch");
+        check(movedWithoutLines(std::wstring(L"<theme><variables ")+own+L"=\"2\" /></theme>"),2.,
+            "0 system lines overrode the theme's wheel lines");
+        canvas.Apply(settings,L"theme",L"");
+    }
+    std::cout<<"PASS: view-wheel-lines-list and -grid set the rows a wheel notch moves; built-ins are Windows' lines (lists) and one row (grids)\n";
+}
 
 // Theme variables view-item-gap and view-item-gap-compact: the unpainted
 // scanlines between two neighbouring selected rows equal the gap in px scaled

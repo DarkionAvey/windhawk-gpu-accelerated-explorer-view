@@ -912,7 +912,9 @@ static void TestAttachedLifecycle(const std::wstring& directory) {
     const int listHeight = state->rowHeight96[false] ? state->rowHeight96[false] : g_row96.load();
     OverlayProc(overlay,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,48*WHEEL_DELTA),0);
     const int gridHeight = state->rowHeight96[true];
-    Check(state->zoomAnimating && gridHeight==startingIcon+96 && gridHeight>96 &&
+    // 48 notches grow the size by 18/16 each (16 is the smallest icon size), up to the largest.
+    const int grown = int(std::min<double>(MaxZoomHeight96(*state), double(std::llround(startingIcon*std::pow(18./16.,48)))));
+    Check(state->zoomAnimating && gridHeight==grown && gridHeight>96 &&
         !state->rowHeight96[false],"grid wheel zoom changed the list zoom preference");
     state->wheelRemainder=WHEEL_DELTA/2;
     state->touchpadPinching=true; state->touchpadPinchHeight96=static_cast<float>(gridHeight);

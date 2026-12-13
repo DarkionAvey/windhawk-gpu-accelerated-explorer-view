@@ -4,10 +4,18 @@
 - **ADDED** With "Single-click to open an item (point to select)" on, resting the mouse on an item selects it, as in Explorer. This now works in expanded folders and Miller columns too. In Miller columns the selected folder opens, as with the arrow keys. Holding Ctrl or Shift leaves the selection as it is.
 - **ADDED** Themes can set the space between the backgrounds of neighbouring items (selection, hover, zebra stripes) with the `view-item-gap` variable, and in Explorer's Compact view with `view-item-gap-compact`. See THEMING.md.
 - **ADDED** Dragging items with the right mouse button, as in Explorer. When you drop them, Windows shows its menu with Copy here, Move here and Create shortcuts here (and any options other apps add). This also works when dropping into the same folder, on the items themselves or on another file there. A right click that does not move still opens the normal right-click menu.
+- **ADDED** Themes can set how many rows one mouse wheel notch scrolls, separately for list views (`view-wheel-lines-list`) and icon views (`view-wheel-lines-grid`). See THEMING.md.
 
+- **IMPROVED** In icon views, each mouse wheel notch now scrolls exactly one row of items, whatever the icon size, so you never lose your place. Spinning the wheel faster still adds up. List views keep Windows' lines per notch, as in Explorer.
+- **IMPROVED** Ctrl+wheel zoom now changes the size in proportion, so zooming back out from very large icons takes a few notches instead of minutes. Small sizes change as before.
 - **IMPROVED** Miller column dividers now use the same color and thickness as the line beside Explorer's navigation pane, in light and dark mode.
 - **IMPROVED** The file info tooltip now appears after the same steady delay each time. Small mouse movements no longer keep pushing it back.
+- **IMPROVED** Icons no longer reload one by one when you switch back from the normal Explorer view or open a new tab. Icons that are already loaded all appear in the first frame.
+- **IMPROVED** When you zoom icon views past Explorer's icon size, the space between each icon and its name stays the same as at the normal size instead of growing with the icon.
 
+- **FIXED** With "point to select" on, resting the mouse on an item partly outside the view no longer scrolls the view.
+- **FIXED** With Windows set to scroll 0 lines per wheel notch, the mouse wheel no longer scrolls list views.
+- **FIXED** Holding Ctrl while drawing a second selection box no longer drops the items from the first box when the box starts at the edge of the view, beside the items (the usual place in folders with many files).
 - **FIXED** A file that changed while the folder was open (for example a log still being written) kept showing its old size, date and attributes until you pressed F5.
 - **FIXED** After dragging something in the normal Explorer view and switching back to the mod, dragging in the mod showed two drag pictures on top of each other.
 - **FIXED** Delete, Cut, Copy and dragging no longer act on a previously selected file when you pick a file Explorer has not listed yet (for example a new file on a network or SSHFS drive). They act on the file you see selected.
@@ -24,7 +32,7 @@
 - **FIXED** In case-sensitive folders, cutting `Report.txt` no longer dims `REPORT.txt` too.
 - **FIXED** In Miller columns with square selection corners (corner rounding 0) and side margins, the highlight behind an open folder's arrow now starts at the arrow and runs to the row's edge, like the selection beside it, instead of floating short of the edge.
 - **FIXED** Each Miller column's divider line now belongs to that column: it moves, resizes, appears and disappears together with it. The last column shows its divider only while its width is animating, so it no longer looks like a border at the edge of the view.
-- **FIXED** Some folder icons could show a black square behind them when zoomed above the largest standard icon size. Windows sometimes keeps a copy of a folder's large preview without transparency; the mod now uses that folder's transparent art instead.
+- **FIXED** Some folder icons (for example Users, or appcompat in Windows) showed a black square behind them. Windows sometimes keeps a copy of a folder's preview without transparency, at any size; the mod now restores the folder's transparent outline and keeps what the preview shows inside.
 - **FIXED** Dragging files over a broken item inside an expanded folder (for example a damaged shortcut) no longer drops them into that folder instead. The drop is refused.
 - **FIXED** In case-sensitive folders, where `Report` and `REPORT` can sit side by side, menus, commands and selection checks no longer mix up the two. Selecting files from both folders used to show a menu for the wrong file.
 - **FIXED** The divider between Miller columns can now be dragged with touch or a pen. With touch, a sideways drag that starts near the divider (on the scroll bar or just inside the next column) resizes the column; vertical drags and taps there still go to the scroll bar or the list. Double-tap the divider to fit the column, as a double-click does.

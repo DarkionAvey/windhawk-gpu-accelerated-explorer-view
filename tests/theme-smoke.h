@@ -622,6 +622,13 @@ static void TestThemeVariables() {
         gapLow.viewItemGap96==0 && gapLow.viewItemGapCompact96==0,"item gap variables were not limited to 0 to 400");
     const auto gapInvalid=variables(LR"(<variables view-item-gap="wide" view-item-gap-compact="2px" />)");
     Check(!gapInvalid.viewItemGap96 && gapInvalid.viewItemGapCompact96==2,"an invalid item gap was used or discarded its sibling");
+    // Wheel lines: rows per notch, fractions allowed, 0.1 to 100, each on its own.
+    const auto wheel=variables(LR"(<variables view-wheel-lines-list="5" view-wheel-lines-grid="0.5" />)");
+    Check(wheel.viewWheelLinesList==5. && wheel.viewWheelLinesGrid==.5,"wheel lines variables were not read with fractions");
+    const auto wheelRange=variables(LR"(<variables view-wheel-lines-list="0" view-wheel-lines-grid="900" />)");
+    Check(wheelRange.viewWheelLinesList==.1 && wheelRange.viewWheelLinesGrid==100.,"wheel lines were not limited to 0.1 to 100");
+    const auto wheelInvalid=variables(LR"(<variables view-wheel-lines-list="many" view-wheel-lines-grid="2" />)");
+    Check(!wheelInvalid.viewWheelLinesList && wheelInvalid.viewWheelLinesGrid==2.,"an invalid wheel lines value was used or discarded its sibling");
     const auto recovered=variables(LR"(<theme><variables view-edge-margin-start="12px" broken=unquoted view-edge-margin-end="6px" />)");
     Check(recovered.viewEdgeMarginStart96==12 && recovered.viewEdgeMarginEnd96==6,"recovery lost intact variables");
 

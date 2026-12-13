@@ -382,3 +382,110 @@ static void TestIconsOnlySettingRequestsIcon(const std::wstring& fixture) {
     g_writeFactory=fonts;
     std::cout<<"PASS: turning icons only on asks for the shown items' icons by itself\n";
 }
+
+// Returning from the native view gives the tab a new device: its decoded
+// icons (pixels kept, textures gone) are all uploaded in the first frame,
+// as they were on screen moments ago, instead of a few per frame. Ordinary
+// frames keep their per-frame ceiling.
+static void TestIconRestoreUploadsAll() {
+    const auto fonts=g_writeFactory;
+    if(!g_writeFactory) Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g_writeFactory.GetAddressOf()))),"icon restore fonts");
+    {
+        PresentationFixture::Tab tab(L"icon restore",600,false,true,false,1400,900);
+        auto& state=tab.state; FocusFixture::Session focus(tab.frame,state.hwnd);
+        state.background->imageMemoryProbeAfter=ULLONG_MAX;
+        // Programs: each has its own icon (IconKey keys them by path).
+        for(size_t i=0;i<state.entries.size();++i) {
+            auto& e=state.entries[i]; e.folder=false;
+            e.name=L"program "+std::to_wstring(i)+L".exe"; e.path=L"restore-fixture:\\"+e.name;
+        }
+        std::vector<IconRecord*> records;
+        for(const int row:VisibleDemandRows(state)) {
+            std::wstring lookup; bool attributes=false;
+            auto& record=state.icons.try_emplace(IconKey(state,state.entries[size_t(row)],lookup,attributes)).first->second;
+            record.pixels.width=record.pixels.height=48; record.pixels.stride=48*4;
+            record.pixels.data.assign(48*48*4,BYTE(row%200+40)); record.requestedSize=48; record.resolved=true;
+            records.push_back(&record);
+        }
+        Check(records.size()>kIconUploadsPerFrame,"PRECONDITION: more visible icons than one frame's ceiling");
+        const auto uploaded=[&] {return size_t(std::count_if(records.begin(),records.end(),[](IconRecord* r) {return bool(r->bitmap);}));};
+        Check(EnsureTarget(state),"icon restore target");
+        // The first device: its first frame shows every decoded icon.
+        state.iconUploadsPending=true; UploadVisibleIcons(state);
+        Check(uploaded()==records.size(),"the first frame of a new device left decoded icons for later frames");
+        // An ordinary frame keeps its ceiling.
+        state.restoringIconUploads=false;
+        for(auto* r:records) {r->bitmap.Reset(); r->bitmapPixels={};}
+        state.iconUploadsPending=true; UploadVisibleIcons(state);
+        Check(uploaded()<=kIconUploadsPerFrame,"an ordinary frame uploaded past its per-frame ceiling");
+        // Back from the native view: the device is rebuilt, the pixels kept.
+        DropTarget(state);
+        Check(uploaded()==0 && std::all_of(records.begin(),records.end(),[](IconRecord* r) {return r->pixels.Ready();}),
+            "PRECONDITION: releasing the device keeps the decoded icons and drops their textures");
+        Check(EnsureTarget(state),"icon restore recreated target");
+        state.iconUploadsPending=true; UploadVisibleIcons(state);
+        Check(uploaded()==records.size(),"returning to the view rebuilt its icons over several frames");
+        DropTarget(state);
+    }
+    g_writeFactory=fonts;
+    std::cout<<"PASS: a new device uploads every decoded visible icon in its first frame; ordinary frames keep their ceiling\n";
+}
+
+// The space between an icon and its caption: the artwork is centred in its
+// slot, so its own transparent margin below is that space. Zoomed past
+// Explorer's icon size in an icon grid, the space stays as at Explorer's
+// size; at or below it, in lists, tiles and small icons nothing moves.
+static void TestIconCaptionGapZoomed() {
+    using namespace IconAlphaFixture;
+    const auto fonts=g_writeFactory;
+    if(!g_writeFactory) Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g_writeFactory.GetAddressOf()))),"caption gap fonts");
+    {
+        PresentationFixture::Tab tab(L"caption gap",1,false,true,false,1400,700);
+        auto& state=tab.state; FocusFixture::Session focus(tab.frame,state.hwnd);
+        state.background->imageMemoryProbeAfter=ULLONG_MAX;
+        // 64 px art: opaque rows 0..47, the bottom 16 rows (a quarter) empty.
+        IconRecord record;
+        auto& pixels=record.pixels; pixels.width=pixels.height=64; pixels.stride=64*4;
+        pixels.data.assign(64*64*4,0);
+        auto* bytes=pixels.data.data();
+        for(int y=0;y<48;++y) for(int x=0;x<64;++x) {auto* p=bytes+size_t(y)*pixels.stride+x*4; p[0]=p[1]=p[2]=200; p[3]=255;}
+        pixels.inkBottom=InkBottomFraction(pixels);
+        Check(std::abs(pixels.inkBottom-16.f/64.f)<.001f,"the art's empty margin below was not measured as a quarter of it");
+        record.requestedSize=64; record.resolved=true;
+        Check(EnsureTarget(state) && UploadIconBitmap(state,record),"caption gap upload");
+        auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED));
+        ComPtr<ID2D1Bitmap1> surface;
+        Check(SUCCEEDED(state.target->CreateBitmap(D2D1::SizeU(700,700),nullptr,0,&props,&surface)),"caption gap surface");
+        state.target->SetTarget(surface.Get()); state.paintWidth=700;
+        // The empty rows between the drawn art and its slot's bottom.
+        const auto gap=[&](float side) {
+            state.target->BeginDraw(); state.target->Clear(D2D1::ColorF(0,0.f));
+            Check(DrawCachedIcon(state,record,32.f,32.f,1.f,0.f,nullptr,nullptr,0.f,side),"caption gap draw");
+            Check(SUCCEEDED(state.target->EndDraw()),"caption gap completion");
+            const auto image=Read(state,surface.Get()); int bottom=0;
+            for(int y=0;y<700;++y) for(int x=0;x<700;++x) if(image.data[size_t(y)*image.stride+x*4+3]>=128) bottom=y+1;
+            return 32.f+side-float(bottom);
+        };
+        const int dpi=ViewDpi(state);
+        state.layoutIconSize=48;
+        const float native=float(MulDiv(48,dpi,96));
+        for(const auto& [mode,grid]:std::initializer_list<std::pair<UINT,bool>>{{FVM_ICON,true},{FVM_TILE,true},{FVM_SMALLICON,true},{FVM_DETAILS,false}}) {
+            state.layoutNativeMode=mode; state.gridView=grid;
+            for(const float side:{native*.5f,native,native*2.f,native*4.f}) {
+                const bool held=mode==FVM_ICON && side>native;
+                const float expected=(held ? native : side)*.25f;
+                const float measured=gap(side);
+                if(std::abs(measured-expected)>1.5f)
+                    std::cout<<"GAP mode="<<mode<<" side="<<side<<" measured="<<measured<<" expected="<<expected<<std::endl;
+                Check(std::abs(measured-expected)<=1.5f,held ? "a zoomed icon grid grew the space over the caption" :
+                    "the icon left the centre of its slot where Explorer's size or view keeps it");
+            }
+        }
+        surface.Reset(); DropTarget(state);
+    }
+    g_writeFactory=fonts;
+    std::cout<<"PASS: zoomed icon grids keep Explorer's space over the caption; other sizes and views stay centred\n";
+}

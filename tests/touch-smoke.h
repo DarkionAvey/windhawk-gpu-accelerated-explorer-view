@@ -1486,6 +1486,51 @@ static void TestHoverArmedOnce() {
     SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, 0);
     std::cout << "PASS: the pointer rest is armed once and again only after it fired or was cancelled\n";
 }
+
+// Explorer's single-click mode selects an item the mouse rests on and leaves
+// the view where it is, even for an item partly outside it: the pointer is
+// on what it points at. Selecting the same item another way still brings it
+// into view.
+static void TestPointToSelectKeepsScroll() {
+    using namespace TouchInputTest;
+    WorkerComApartment apartment;
+    StyleFixture::Session style;
+    TouchFixture::Session touch;
+    ModifierFixture::Session modifiers;
+    Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g_writeFactory.ReleaseAndGetAddressOf()))), "point to select fonts");
+    PresentationFixture::Tab tab(L"point to select keeps scroll", 80);
+    auto& state = tab.state;
+    FocusFixture::Session focus(tab.frame, state.hwnd);
+    Install(state);
+    StyleFixture::singleClick = true;
+    state.clickPolicy = ReadShellClickPolicy();
+    state.clickPolicy.itemTips = false;
+    Check(state.clickPolicy.singleClick, "PRECONDITION: single-click mode");
+    state.selectedFlags.assign(state.entries.size(), 0); state.selected = state.anchor = -1;
+    // The row cut by the view's bottom edge.
+    const float bottom = float(ViewHeight(state));
+    int row = -1;
+    for (int i = 0; i < state.total && row < 0; ++i) {
+        const float top = DocumentRowTop(state, i) - state.scrollNow;
+        if (top < bottom && top + DisplayRowHeight(state, i) > bottom) row = i;
+    }
+    Check(row > 0, "PRECONDITION: a row partly below the view");
+    const POINT at{LONG((ListStartX(state) + ListEndX(state)) * .5f),
+        LONG(state.headerPx + (DocumentRowTop(state, row) - state.scrollNow + bottom) * .5f)};
+    const float before = state.scrollTarget;
+    UpdatePointerHover(state, at);
+    Check(state.hovered == row, "PRECONDITION: the pointer is on the cut row");
+    HandlePointerHover(state, at, 0);
+    Check(state.selected == row && state.selectedFlags[size_t(row)], "PRECONDITION: the rest selected the row");
+    Check(state.scrollTarget == before, "resting the pointer on an item scrolled the view");
+    // Not a rest: selecting it brings it into view.
+    state.selectedFlags.assign(state.entries.size(), 0); state.selected = state.anchor = -1;
+    SelectWithModifiers(state, row, false, false);
+    Check(state.scrollTarget > before, "PRECONDITION: selecting the cut row otherwise scrolls it into view");
+    SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, 0);
+    std::cout << "PASS: a point-to-select rest leaves the view in place; other selections still bring the item into view\n";
+}
 static void TestTouchInput(const std::wstring& fixture) {
     using namespace TouchInputTest;
     WorkerComApartment apartment;

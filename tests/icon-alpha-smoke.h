@@ -171,13 +171,12 @@ static void TestIconAlphaQuality(const std::wstring& fixture) {
     std::cout<<"PASS: real Shell straight-alpha icons match independent native bitmap texels; HICON alpha valid; transparent PNG alpha applied once; GPU dark/light, LTR/RTL, Cut and 24..256px edges\n";
 }
 
-// A folder preview above Explorer's largest icon that arrives with an opaque
-// border (the Shell thumbnail cache's black-plated copy, seen at 320-512 px)
-// is replaced by the folder's jumbo-size art when that is transparent. The
-// art is the Shell's own for a private folder; the plated copy is that art
-// flattened onto black, as the cache returns it. The jumbo size is the
-// Shell's. Square art at both sizes (a folder's own picture) stays large,
-// and no other image asks for the smaller art.
+// A folder preview that arrives black-plated (the Shell thumbnail cache's
+// copy, seen on C:\Users from 144 px and C:\Windows\appcompat from 96 px) is
+// restored to the folder's own art, exactly. The art is the Shell's own for
+// a private folder; the plated copy is that art flattened onto black, as the
+// cache returns it. A square picture framed in another colour (a folder's
+// own picture) stays, and neither it nor transparent art asks for other art.
 static void TestOpaqueFolderPreviewReplaced(const std::wstring& fixture) {
     ComPtr<IWICImagingFactory> wic;
     Check(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wic))),"WIC");
@@ -194,26 +193,17 @@ static void TestOpaqueFolderPreviewReplaced(const std::wstring& fixture) {
     Check(SUCCEEDED(status) && art.Ready() && art.data[3]==0,"PRECONDITION: the folder's own art is not transparent at its corner");
     auto plated=art; // Flattened onto black: premultiplied color kept, every pixel opaque.
     for(size_t i=3;i<plated.data.size();i+=4) plated.data[i]=255;
-    const UINT large=UINT(side)*3/2;
-    const SIZE jumbo{side,tall};
     int fetched=0;
-    const auto transparent=[&] { ++fetched; return art; };
-    const auto square=[&] { ++fetched; return plated; };
-    {
-        auto out=ReplaceOpaqueFolderPreview(IconPixels(plated),large,jumbo,transparent,job.path);
-        Check(fetched==1 && out.data[3]==0,"a black-plated folder preview above the jumbo size was kept");
-    }
+    const auto iconArt=[&] { ++fetched; return art; };
+    auto out=ReplaceOpaqueFolderPreview(IconPixels(plated),UINT(side),iconArt,job.path);
+    Check(fetched==1 && out.width==art.width && out.height==art.height &&
+          std::equal(art.data.begin(),art.data.end(),out.data.begin()),"a black-plated folder preview was not restored to its art");
+    auto picture=plated; // A square picture framed in white.
+    for(size_t i=0;i<picture.data.size();i+=4) if(art.data[i+3]==0) picture.data[i]=picture.data[i+1]=picture.data[i+2]=255;
     fetched=0;
-    {
-        auto out=ReplaceOpaqueFolderPreview(IconPixels(plated),large,jumbo,square,job.path);
-        Check(fetched==1 && out.data[3]==255,"a folder's own square picture lost its large image");
-    }
-    fetched=0;
-    {
-        auto out=ReplaceOpaqueFolderPreview(IconPixels(plated),UINT(side),jumbo,transparent,job.path);
-        Check(fetched==0 && out.data[3]==255,"art at the jumbo size asked for other art");
-        out=ReplaceOpaqueFolderPreview(IconPixels(art),large,jumbo,transparent,job.path);
-        Check(fetched==0 && out.data[3]==0,"transparent large art asked for other art");
-    }
-    std::cout<<"PASS: a black-plated folder preview is replaced by the folder's transparent art\n";
+    out=ReplaceOpaqueFolderPreview(IconPixels(picture),UINT(side),iconArt,job.path);
+    Check(fetched==0 && out.data[3]==255,"a folder's own square picture lost its image");
+    out=ReplaceOpaqueFolderPreview(IconPixels(art),UINT(side),iconArt,job.path);
+    Check(fetched==0 && out.data[3]==0,"transparent art asked for other art");
+    std::cout<<"PASS: a black-plated folder preview is restored to the folder's transparent art\n";
 }

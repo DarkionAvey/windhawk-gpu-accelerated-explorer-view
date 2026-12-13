@@ -766,7 +766,8 @@ static void TestIconGrid(HWND frame, const std::wstring& fixture) {
         const float cappedFont=state.fontPx, previousIcon=state.iconPx;
         const auto cappedFormat=state.textFormat.Get();
         OverlayProc(state.hwnd,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,4*WHEEL_DELTA),0);
-        Check(state.rowHeight96[true]==104 && state.zoomAnimating && state.iconPx==previousIcon,
+        // Four notches: 96 grows by 18/16 each (16 is the smallest icon size).
+        Check(state.rowHeight96[true]==int(std::llround(96.*std::pow(18./16.,4))) && state.zoomAnimating && state.iconPx==previousIcon,
             "grid Ctrl+wheel stopped at the old cap or snapped its geometry");
         QueryPerformanceCounter(&state.zoomStartedQpc);
         state.zoomStartedQpc.QuadPart-=static_cast<LONGLONG>(state.qpcFrequency*kScrollSmoothingDurationMs*.35/1000.);

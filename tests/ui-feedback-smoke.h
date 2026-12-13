@@ -63,7 +63,9 @@ static void TestUiFeedbackAudit(const std::wstring& directory) {
         0, 0, 420, 800, host, nullptr, GetModuleHandleW(nullptr), nullptr);
     Check(state.nativeHwnd && SuppressNativeContent(state), "feedback native host");
     auto* view = new FeedbackFolderView;
-    state.folderView.Attach(view); view->mode = FVM_LIST;
+    // Explorer's view shows the overlay's layout: a different mode is a real
+    // View change, which the tab adopts (ReconcileNativeViewMode).
+    state.folderView.Attach(view); view->mode = state.layoutNativeMode = state.cachedNativeMode = FVM_LIST;
     ComPtr<IShellItem> item;
     Check(SUCCEEDED(SHCreateItemFromParsingName(directory.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
         SUCCEEDED(item->BindToHandler(nullptr, BHID_SFObject, IID_PPV_ARGS(&state.folder))), "feedback folder");
@@ -272,6 +274,7 @@ static void TestUiFeedbackAudit(const std::wstring& directory) {
     OverlayProc(state.hwnd,kMsgShellVisibilityChanged,2,0);
     OverlayProc(state.hwnd,kMsgShellVisibilityChanged,0,0);
     OverlayProc(state.hwnd,WM_TIMER,kTimerId,0);
+    std::cout<<"PROBE queries="<<view->queries<<" modeHint="<<state.nativeModeHintPending<<" settingsHint="<<state.nativeSettingsHintPending<<std::endl;
     Check(view->queries==0 && !state.nativeModeHintPending && state.nativeSettingsHintPending,
         "native provider reorder burst queried settings between hover/scroll frames");
     state.hoverAnimationActive=false;

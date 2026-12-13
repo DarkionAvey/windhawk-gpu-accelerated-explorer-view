@@ -695,3 +695,64 @@ static void TestInlineDragWaitsForIdentities(const std::wstring& fixture) {
     std::cout<<"PASS: an item pressed and dragged inside an expanded folder starts its drag once its Shell ID arrives, "
         "only while the button is held\n";
 }
+
+// A Ctrl marquee adds to the selection, also when it starts in the view's
+// side margin (outside the items: in a folder with many items there is no
+// blank space below them, so a second marquee starts there). Dragging down
+// and up from the margin each keep the earlier items; without Ctrl a
+// marquee from the margin replaces the selection, as Explorer's does.
+static void TestCtrlMarqueeFromMargin(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root=JoinPath(fixture,L"ctrl-marquee-margin");
+    Check(CreateDirectoryW(root.c_str(),nullptr) != FALSE,"PRECONDITION: private folder");
+    std::vector<std::wstring> names;
+    for(int i=0;i<50;++i) {
+        wchar_t name[16]; swprintf(name,16,L"f%02d.txt",i); names.push_back(name);
+        const HANDLE file=CreateFileW(JoinPath(root,name).c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
+        Check(file!=INVALID_HANDLE_VALUE,"PRECONDITION: fixture file"); CloseHandle(file);
+    }
+    ModifierFixture::Session modifiers;
+    Live live(root,50);
+    FocusFixture::Session focus(live.host.frame,live.state.hwnd);
+    auto& s=live.state;
+    // The side margin beside a row: past the end of the items.
+    const auto margin=[&](const std::wstring& name) {
+        const int row=live.Row(name);
+        Check(row>=0,"margin row missing");
+        const auto visual=LayoutRowVisual(s,row,1.f);
+        const POINT point=ClientX(s,ListEndX(s)+2.f,visual.top+visual.height*.5f);
+        Check(!InsideListX(s,point.x),"PRECONDITION: the point is not in the side margin");
+        return point;
+    };
+    const auto marquee=[&](POINT from,POINT to,bool control) {
+        modifiers.keys[VK_CONTROL]=control ? 0x80 : 0;
+        const WPARAM keys=MK_LBUTTON|(control ? MK_CONTROL : 0);
+        OverlayProc(s.hwnd,WM_LBUTTONDOWN,keys,At(from));
+        Check(s.marqueePossible,"PRECONDITION: the press did not arm a marquee");
+        OverlayProc(s.hwnd,WM_MOUSEMOVE,keys,At(POINT{(from.x+to.x)/2,(from.y+to.y)/2}));
+        OverlayProc(s.hwnd,WM_MOUSEMOVE,keys,At(to));
+        Check(s.marqueeActive,"PRECONDITION: moving past the drag threshold did not start the marquee");
+        OverlayProc(s.hwnd,WM_LBUTTONUP,control ? MK_CONTROL : 0,At(to));
+        live.Settle("marquee commit");
+        modifiers.keys[VK_CONTROL]=0;
+    };
+    const auto range=[&](int first,int last) {
+        std::vector<std::wstring> rows;
+        for(int i=first;i<=last;++i) rows.push_back(names[size_t(i)]);
+        return rows;
+    };
+    const auto with=[](std::vector<std::wstring> a,const std::vector<std::wstring>& b) {
+        a.insert(a.end(),b.begin(),b.end()); std::sort(a.begin(),a.end()); return a;
+    };
+    marquee(margin(L"f02.txt"),NamePoint(live,L"f05.txt"),false);
+    Check(SelectedRows(live)==range(2,5),"PRECONDITION: the first marquee selects its rows");
+    marquee(margin(L"f09.txt"),NamePoint(live,L"f12.txt"),true);
+    Check(SelectedRows(live)==with(range(2,5),range(9,12)),"a Ctrl marquee down from the side margin lost the earlier selection");
+    marquee(margin(L"f20.txt"),NamePoint(live,L"f17.txt"),true);
+    Check(SelectedRows(live)==with(with(range(2,5),range(9,12)),range(17,20)),
+        "a Ctrl marquee up from the side margin lost the earlier selection");
+    marquee(margin(L"f30.txt"),NamePoint(live,L"f31.txt"),false);
+    Check(SelectedRows(live)==range(30,31),"a marquee from the side margin without Ctrl kept the earlier selection");
+    live.CheckConsistent("after the marquees");
+    std::cout<<"PASS: a Ctrl marquee from the side margin adds to the selection, down and up; without Ctrl it replaces it\n";
+}

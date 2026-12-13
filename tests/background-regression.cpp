@@ -1445,7 +1445,10 @@ static void TestZoomPresentation(ViewState& state, const ViewState& other) {
         const float anchor = (state.scrollNow + ViewHeight(state) * .5f) / state.rowPx;
         const float start = state.rowPx, font = state.fontPx;
         const float icon = IconPixelSize(state), textOrigin = NameTextOrigin(state);
-        const int target = state.rowHeight96[state.gridView] + 2;
+        // One notch: the size times (smallest+2)/smallest, at least 2 more.
+        const int old96 = state.rowHeight96[state.gridView];
+        const double least = state.gridView ? 16. : 24.;
+        const int target = int(std::llround(std::max(old96 * (least + 2.) / least, old96 + 2.)));
         OverlayProc(state.hwnd, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), 0);
         Check(state.zoomAnimating && state.rowHeight96[state.gridView] == target && state.rowPx == start &&
               NeedsAnimationFrames(state), "Ctrl+wheel snapped geometry or failed to register frames");
