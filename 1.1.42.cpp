@@ -2485,6 +2485,7 @@ struct Entry : EntrySortKey {
     // The Shell reported a change to the item (UPDATEITEM): its listed size,
     // times and attributes are stale. Its next details job reads them again.
     bool factsStale = false;
+    unsigned factsEpoch = 0; // ViewState::factsEpoch it was last current for.
     DWORD attributes = 0; // Captured by the names worker; never queried while painting.
     SharedPidl shellChild; // Exact enumerated relative PIDL, including compound children.
     ULONGLONG driveUsed = 0, driveTotal = 0;
@@ -5274,6 +5275,9 @@ struct ViewState : FolderModel {
     ULONGLONG pendingWidthEarliest = 0;
     unsigned long long columnEpoch = 1;
     unsigned long long propertyEpoch = 1;
+    // Advanced when more item updates arrive than are kept one by one: every
+    // row's listed size and dates are then stale (Entry::factsEpoch).
+    unsigned factsEpoch = 0;
     unsigned long long detailsRefreshEpoch = 0;
     ULONGLONG lastColumnsProbe = 0;
     float columnContentWidth = 0.f, horizontalScroll = 0.f;
@@ -5699,7 +5703,10 @@ struct ViewState : FolderModel {
         std::vector<OwnedPidl> items;
         std::vector<InlineIdentityKey> keys; // The selected rows it was built for, in row order.
         unsigned long long directory = 0;
-        bool failed = false; // An item had no identity (deleted, offline): asked again only after the rows change.
+        bool failed = false; // An item had no identity (deleted, offline, or the lane could not start).
+        // The selection edit the failure belongs to: selecting again (even the
+        // same rows, a share back online) asks again; repeated reads do not.
+        unsigned long long failedRevision = 0;
         // The identity lane's job for the selection last asked about (0: none),
         // and what it was asked for. Only that job's result is installed.
         unsigned long long pending = 0, pendingDirectory = 0;
@@ -5715,13 +5722,23 @@ struct ViewState : FolderModel {
         std::optional<std::wstring> rename;
         int renameColumn = -1;
         std::vector<std::wstring> renamePaths;
-        // A command (Copy, Delete, Open, Properties...) asked for the selection:
-        // its verb (empty: the default command), modifier keys and point.
-        std::optional<std::string> command;
-        DWORD commandModifiers = 0;
-        std::optional<POINT> commandAt;
-        int commandColumn = -1;
-        std::vector<std::wstring> commandPaths;
+        // Commands (Copy, Delete, Open, Properties...) asked for the selection,
+        // in the order they were asked: each verb (empty: the default command),
+        // modifier keys and point. A Paste asked while one waits queues behind
+        // it (paste=true; the folder's own Paste, not the selection's), so it
+        // never pastes what the clipboard held before that Copy or Cut.
+        struct Command {
+            std::string verb;
+            DWORD modifiers = 0;
+            std::optional<POINT> at;
+            int column = -1;
+            std::vector<std::wstring> paths;
+            bool paste = false;
+        };
+        std::vector<Command> commands;
+        // A switch to the native view that reveals these items in their folder
+        // (PrepareNativeInlineReveal): switched when they arrive.
+        bool nativeToggle = false;
         // A drag pressed on the selection: started when they arrive if its
         // button is still down (the item under it, by path).
         std::wstring dragItem;
@@ -6188,6 +6205,9 @@ struct ViewState : FolderModel {
         // renames this set by this route, or nothing.
         std::vector<std::wstring> batch;
         bool batchDetached = false;
+        // The text the field opened with (the Shell's editing name): the commit
+        // renames only when the text differs from it.
+        std::wstring seed;
         bool creationSticky = false; // Ignore non-pointer Shell focus transitions.
         bool creationPointerPending = false; // The initiating press must actually release.
         bool refocusQueued = false;
@@ -7486,7 +7506,8 @@ bool TreeChildRow(const ViewState& state, int index) {
 }
 bool InlineSelectionDetached(const ViewState& state);
 void QueueInlineSelectionNotice(ViewState& state);
-void RenameInlineSelection(ViewState& state, const std::wstring& text);
+void RenameInlineSelection(ViewState& state, const std::wstring& text, const std::vector<std::wstring>* order = nullptr);
+void PasteIntoListedFolder(ViewState& state, int column, DWORD modifiers);
 void ResetInlineIdentities(ViewState& state);
 // Rows the native view mirrors: the open folder's own rows. Inline children
 // belong to other folders and stay GPU-selected only; Explorer's own readers of
@@ -10933,6 +10954,11 @@ ThumbnailStyle LoadThumbnailStyle(IWICImagingFactory* factory,
     };
     HKEY key = nullptr;
     if (SUCCEEDED(AssocQueryKeyW(ASSOCF_NONE, ASSOCKEY_CLASS, extension.c_str(), nullptr, &key))) {
+        // A shortcut type (lnkfile, InternetShortcut: IsShortcut) shows its
+        // target's artwork with the shortcut arrow only, as Explorer does.
+        if (RegQueryValueExW(key, L"IsShortcut", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            RegCloseKey(key); return style;
+        }
         inspect(key); RegCloseKey(key);
     }
     // Windows also registers inherited media treatments under these keys.
@@ -18089,6 +18115,7 @@ void QueueVisibleDetails(ViewState& state) {
     // defer this frame. Prune stale jobs before constructing replacement demand.
     for(int i:visible) {
         auto& e=state.entries[size_t(i)];
+        if(e.factsEpoch!=state.factsEpoch) { e.factsEpoch=state.factsEpoch; e.factsStale=true; }
         if(e.propertyEpoch!=state.propertyEpoch) {
             e.propertyEpoch=state.propertyEpoch;
             e.detailsRefreshEpoch=~state.detailsRefreshEpoch;
@@ -20772,7 +20799,10 @@ void ReceiveInlineTreeResults(ViewState& state) {
                 })) {
             bool metadata = false;
             for (size_t i = 0; i < result.entries.size(); ++i) {
-                if (SameEntryMetadata(result.entries[i], node->children[i])) continue;
+                // Attributes too (both from listings): a hidden or read-only bit set
+                // without a size or date change still changes the row.
+                if (SameEntryMetadata(result.entries[i], node->children[i]) &&
+                    result.entries[i].attributes == node->children[i].attributes) continue;
                 metadata = true;
                 Entry& row = state.entries[size_t(GpuRowForNativePath(state, result.entries[i].path))];
                 Entry fresh = result.entries[i];
@@ -20799,6 +20829,19 @@ void ReceiveInlineTreeResults(ViewState& state) {
             listedUnchanged = true;
             if (g_perf.load(std::memory_order_relaxed))
                 Wh_Log(L"[GPU tree] listing unchanged rows=%zu: %s", node->children.size(), node->path.c_str());
+            discard(result);
+            continue;
+        }
+        // A relisting that failed (access denied, a share gone offline, an
+        // enumeration cut short) is not a removal: rows already shown stay, as
+        // the open folder keeps its committed listing. A deleted folder leaves
+        // by its parent's listing.
+        if (result.error != ERROR_SUCCESS && node->loaded && !node->children.empty()) {
+            if (g_perf.load(std::memory_order_relaxed))
+                Wh_Log(L"[GPU tree] relisting failed (%lu), rows kept=%zu: %s", result.error,
+                    node->children.size(), result.path.c_str());
+            node->received = result.request;
+            if (!result.provisional) node->orderPending = false;
             discard(result);
             continue;
         }
@@ -21514,6 +21557,7 @@ bool ReceiveDirectoryResults(ViewState& state, DirectoryDelivery delivery = Dire
                     e.attributes = v.attributes;
                     e.created = v.created; e.accessed = v.accessed; e.lastWrite = v.modified;
                     e.factsStale = false;
+                    e.factsEpoch = state.factsEpoch;
                 }
                 // A new visible property must not erase data already shown
                 // in any other column. Merge only the keys this request
@@ -37571,6 +37615,33 @@ LRESULT CALLBACK RenameEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
 
 // `multiple` accepts a larger selection containing `index`, as Explorer's F2
 // and Rename command do; the commit is then DefView's own (FinishRename).
+// The item a rename commits to, in the folder that renames it: an item listed
+// from its own folder (an inline child, a Miller column's row) in that folder,
+// else the view's folder; a row the Shell listed by its own identity, never
+// a parse of its display name (which can hide an extension).
+HRESULT RenameItemChild(ViewState& state, int index, IShellFolder* viewFolder,
+                        ComPtr<IShellFolder>& folder, PITEMID_CHILD* child) {
+    *child = nullptr;
+    if (index < 0 || index >= state.total) return E_INVALIDARG;
+    const Entry& row = state.entries[size_t(index)];
+    if (TreeChildRow(state, index) || ListColumn(state) > 0) {
+        PIDLIST_ABSOLUTE absolute = nullptr;
+        PCUITEMID_CHILD leaf = nullptr;
+        HRESULT hr = SHParseDisplayNameExact(row.path.c_str(), nullptr, &absolute, 0, nullptr);
+        if (SUCCEEDED(hr) && absolute) hr = SHBindToParent(absolute, IID_PPV_ARGS(&folder), &leaf);
+        if (SUCCEEDED(hr) && leaf) { *child = ILClone(leaf); if (!*child) hr = E_OUTOFMEMORY; }
+        if (absolute) CoTaskMemFree(absolute);
+        return SUCCEEDED(hr) && !*child ? E_FAIL : hr;
+    }
+    if (!viewFolder) return E_NOINTERFACE;
+    folder = viewFolder;
+    if (row.shellIdentity) return EntryChildPidl(viewFolder, state.nativeHwnd, row, child);
+    std::wstring name = row.name;
+    ULONG eaten = 0;
+    const HRESULT hr = ParseDisplayNameExact(viewFolder, state.nativeHwnd, nullptr, name.data(), &eaten, child, nullptr);
+    return SUCCEEDED(hr) && !*child ? E_FAIL : hr;
+}
+
 void BeginRename(ViewState& state, int index, bool createdItem = false, bool multiple = false) {
     // An inline child is renamed through its own folder (FinishRename). A set
     // that includes children renames together (RenameInlineSelection,
@@ -37672,10 +37743,22 @@ void BeginRename(ViewState& state, int index, bool createdItem = false, bool mul
     if (!DisplayedRow(state, index)) return;
     SetScrollImmediate(state, RevealScrollTarget(state, index, state.scrollNow));
     RECT rc = RenameEditorRect(state, index);
-    // Edit Explorer's label, as native rename does; with a hidden extension
-    // SetNameOf(SHGDN_INFOLDER) keeps that extension on commit.
+    // Edit the Shell's editing name, as native rename does, and commit with the
+    // same form (SHGDN_INFOLDER | SHGDN_FOREDITING): whether the extension is
+    // part of the text is then the Shell's own decision on both ends, never the
+    // listed label's (a stale or differing label would drop the extension).
     const bool labelled = !state.entries[static_cast<size_t>(index)].label.empty();
-    const std::wstring name = EntryLabel(state.entries[static_cast<size_t>(index)]);
+    std::wstring name = EntryLabel(state.entries[static_cast<size_t>(index)]);
+    {
+        ComPtr<IShellFolder> owning; PITEMID_CHILD child = nullptr;
+        if (SUCCEEDED(RenameItemChild(state, index, state.folder.Get(), owning, &child)) && child) {
+            STRRET value{}; PWSTR text = nullptr;
+            if (SUCCEEDED(owning->GetDisplayNameOf(child, SHGDN_INFOLDER | SHGDN_FOREDITING, &value)) &&
+                SUCCEEDED(StrRetToStrW(&value, child, &text)) && text && *text) name = text;
+            CoTaskMemFree(text);
+        }
+        if (child) CoTaskMemFree(child);
+    }
     if (inlineSet && g_perf.load(std::memory_order_relaxed))
         Wh_Log(L"[GPU rename] starting for %zu item(s) with children selected: %s", selectedCount,
             state.entries[size_t(index)].path.c_str());
@@ -37703,6 +37786,7 @@ void BeginRename(ViewState& state, int index, bool createdItem = false, bool mul
     r.multiple = selectedCount > 1;
     r.batch = r.multiple ? SelectedRowPaths(state) : std::vector<std::wstring>{};
     r.batchDetached = r.multiple && InlineSelectionDetached(state);
+    r.seed = name;
     r.creationSticky = createdItem;
     r.creationPointerPending = createdItem && ((GetAsyncKeyState(VK_LBUTTON)&0x8000) ||
         (GetAsyncKeyState(VK_RBUTTON)&0x8000) || (GetAsyncKeyState(VK_MBUTTON)&0x8000));
@@ -38286,10 +38370,10 @@ void FinishRename(ViewState& state, bool commit) {
             newName = buffer.data();
         }
     }
-    // The editor holds Explorer's label; the parsing name changes only when
-    // Shell reports the committed item.
+    // The editor opened with the Shell's editing name (rename.seed); the parsing
+    // name changes only when Shell reports the committed item.
     const bool changed = valid && commit && !newName.empty() &&
-        newName != (oldLabel.empty() ? oldName : oldLabel);
+        newName != (!state.rename.seed.empty() ? state.rename.seed : oldLabel.empty() ? oldName : oldLabel);
     if (state.rename.multiple) {
         // No label preview: DefView decides every item's resulting name and
         // the Shell change notifications publish them.
@@ -38440,35 +38524,25 @@ void FinishRename(ViewState& state, bool commit) {
     // during the edit never commits into another view.
     std::wstring itemFolder = parent;
     if (ownFolder) {
-        PIDLIST_ABSOLUTE absolute = nullptr;
-        ComPtr<IShellFolder> owning;
-        PCUITEMID_CHILD leaf = nullptr;
-        if (FAILED(SHParseDisplayNameExact(oldPath.c_str(), nullptr, &absolute, 0, nullptr)) || !absolute ||
-            FAILED(SHBindToParent(absolute, IID_PPV_ARGS(&owning), &leaf)) || !owning) {
-            if (absolute) CoTaskMemFree(absolute);
-            complete(false, L"", L""); return;
-        }
-        CoTaskMemFree(absolute);
-        activeFolder = std::move(owning);
         const size_t slash = oldPath.find_last_of(L'\\');
         itemFolder = oldPath.substr(0, slash == 2 ? slash + 1 : slash);
-        if (!current()) return;
     }
     // Shell handles extension rules and name validation. Only commit via
     // SetNameOf, never via a native hidden edit or fabricated keystrokes.
-    std::wstring originalName = oldName;
     std::wstring committedName = newName, committedPath = JoinPath(itemFolder, newName);
-    ULONG eaten = 0;
     PITEMID_CHILD child = nullptr;
-    HRESULT hr = ParseDisplayNameExact(activeFolder.Get(),native,
-        nullptr, originalName.data(), &eaten, &child, nullptr);
+    ComPtr<IShellFolder> owning;
+    HRESULT hr = RenameItemChild(state, index, activeFolder.Get(), owning, &child);
     if (!current()) { if (child) CoTaskMemFree(child); return; }
+    if (SUCCEEDED(hr)) activeFolder = std::move(owning);
     if (SUCCEEDED(hr) && !child) hr = E_FAIL;
     if (SUCCEEDED(hr) && child) {
         PITEMID_CHILD renamed = nullptr;
         TraceSelectionIdentity(state, L"rename.shell.before");
+        // The form the field was filled with (BeginRename): the Shell keeps a
+        // hidden extension exactly when the field left it out.
         hr = activeFolder->SetNameOf(native, child, newName.c_str(),
-                                    SHGDN_INFOLDER, &renamed);
+                                    SHGDN_INFOLDER | SHGDN_FOREDITING, &renamed);
         if (SUCCEEDED(hr) && renamed) renamedChild = SharedPidl(ILClone(renamed), TaskMemDeleter{});
         if (current()) TraceSelectionIdentity(state, L"rename.shell.after");
         if (SUCCEEDED(hr) && renamed) {
@@ -38497,7 +38571,7 @@ void FinishRename(ViewState& state, bool commit) {
         // text and caption, shown from its own dispatch, never inside this
         // rename transaction); a cancelled Shell prompt already informed the user.
         if (current() && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED))
-            ReportMultipleRenameFailure(state, L"the Shell did not rename the item", originalName, hr);
+            ReportMultipleRenameFailure(state, L"the Shell did not rename the item", oldName, hr);
     }
 }
 
@@ -38850,7 +38924,15 @@ void QueueInlineIdentities(ViewState& state, std::vector<InlineIdentityKey> keys
     job->generation = g_nextToken.fetch_add(1, std::memory_order_relaxed);
     auto& work = *state.background;
     if (!work.hwnd) work.hwnd = state.hwnd; // The result's notification address.
-    if (!StartTabWorker(state.background, work.identities, InlineIdentityWorkerProc, THREAD_PRIORITY_NORMAL)) return;
+    if (!StartTabWorker(state.background, work.identities, InlineIdentityWorkerProc, THREAD_PRIORITY_NORMAL)) {
+        // No lane: the lookup failed now, never "pending" with nothing to
+        // answer it. What waited runs and reports the failure.
+        Wh_Log(L"[GPU tree] the identity lane could not start; the selection has no Shell identities");
+        cache.items.clear(); cache.keys = std::move(keys); cache.directory = state.directoryToken;
+        cache.failed = true; cache.failedRevision = state.selectedFlags.Revision();
+        if (IsWindow(state.hwnd)) PostMessageW(state.hwnd, kMsgInlineIdentities, 0, 0);
+        return;
+    }
     cache.pending = job->generation;
     cache.pendingDirectory = state.directoryToken;
     cache.pendingKeys = std::move(keys);
@@ -38874,14 +38956,14 @@ void ResetInlineIdentities(ViewState& state) {
     // otherwise wait until some reader asks again (any time later). Each
     // replays now: on the same selection it asks for the new IDs and waits
     // again; on another selection it is dropped (ReceiveInlineIdentities).
-    if ((cache.menu || cache.command || cache.rename || !cache.dragItem.empty()) && IsWindow(state.hwnd))
+    if ((cache.menu || !cache.commands.empty() || cache.rename || !cache.dragItem.empty() || cache.nativeToggle) && IsWindow(state.hwnd))
         PostMessageW(state.hwnd, kMsgInlineIdentities, 0, 0);
 }
 void ContextMenu(ViewState& state, int index, POINT screen, bool keyboard);
 void StartNativeShellDrag(ViewState& state, int row, DWORD button = MK_LBUTTON);
 int GpuRowForNativePath(const ViewState& state, const std::wstring& path);
 bool InvokeInlineSelectionCommand(ViewState& state, const char* verb, DWORD modifiers, POINT* at);
-void RenameInlineSelection(ViewState& state, const std::wstring& text);
+void RenameInlineSelection(ViewState& state, const std::wstring& text, const std::vector<std::wstring>* order);
 // The identity lane's result: installed only for the job last asked for. Then
 // Explorer's listeners ask again (they were refused), and a menu or rename
 // that waited for these items runs if its selection is still the one shown.
@@ -38906,6 +38988,7 @@ bool InstallInlineIdentities(ViewState& state) {
     cache.keys = std::move(job->keys);
     cache.directory = job->directoryToken;
     cache.failed = job->failed;
+    cache.failedRevision = state.selectedFlags.Revision();
     QueueInlineSelectionNotice(state); // Explorer's listeners were refused: they ask again.
     return true;
 }
@@ -38917,8 +39000,10 @@ void ReceiveInlineIdentities(ViewState& state) {
     const auto lifetime = state.lifetimeToken;
     const auto alive = [&] { auto* live = State(owner); return live == &state && live->lifetimeToken == lifetime; };
     // Runs `action` in the column it was asked in, if that column still shows
-    // the same selection and the tab is the one in front.
-    const auto replay = [&](int column, const std::vector<std::wstring>& paths, auto action) {
+    // the same items (in any order: a re-sort keeps the selection) and, for
+    // what shows UI (`front`: a menu, drag or rename), the tab is in front.
+    // A command asked from a tab still acts on its items after a tab switch.
+    const auto replay = [&](int column, const std::vector<std::wstring>& paths, auto action, bool front = true) {
         std::optional<ColumnBinding> bound;
         if (column >= 0) {
             if (!MillerLayout(state) || size_t(column) >= state.miller.columns.size()) return;
@@ -38928,7 +39013,11 @@ void ReceiveInlineIdentities(ViewState& state) {
                 if (!bound->Active()) return;
             }
         }
-        if (SelectedRowPaths(state) != paths || !TabOwnsActiveView(state) || !IsWindowVisible(state.hwnd)) return;
+        if (!SameSelectionMembers(SelectedRowPaths(state), paths) ||
+            (front && (!TabOwnsActiveView(state) || !IsWindowVisible(state.hwnd)))) {
+            if (DiagnosticsEnabled()) Wh_Log(L"[GPU tree] a waiting action was dropped: its selection changed or its tab left");
+            return;
+        }
         action();
     };
     if (cache.menu) {
@@ -38959,23 +39048,27 @@ void ReceiveInlineIdentities(ViewState& state) {
         });
         if (!alive()) return;
     }
-    if (cache.command) {
-        const std::string verb = std::move(*cache.command);
-        cache.command.reset();
-        const auto paths = std::move(cache.commandPaths);
-        std::optional<POINT> at = cache.commandAt;
-        const DWORD modifiers = cache.commandModifiers;
-        replay(cache.commandColumn, paths, [&] {
-            InvokeInlineSelectionCommand(state, verb.empty() ? nullptr : verb.c_str(), modifiers, at ? &*at : nullptr);
-        });
+    // In order: a Paste runs after the Copy or Cut asked before it.
+    for (auto commands = std::move(cache.commands); auto& command : commands) {
+        cache.commands.clear();
+        if (command.paste) PasteIntoListedFolder(state, command.column, command.modifiers);
+        else replay(command.column, command.paths, [&] {
+            InvokeInlineSelectionCommand(state, command.verb.empty() ? nullptr : command.verb.c_str(),
+                command.modifiers, command.at ? &*command.at : nullptr);
+        }, false);
         if (!alive()) return;
     }
     if (cache.rename) {
         const auto text = std::move(*cache.rename);
         cache.rename.reset();
         const auto paths = std::move(cache.renamePaths);
-        replay(cache.renameColumn, paths, [&] { RenameInlineSelection(state, text); });
+        // Numbered in the order the items had when the name was typed.
+        replay(cache.renameColumn, paths, [&] { RenameInlineSelection(state, text, &paths); });
+        if (!alive()) return;
     }
+    // The switch to the native view, now able to reveal the items (or, if they
+    // have none or the selection changed, switching as it would without them).
+    if (std::exchange(cache.nativeToggle, false)) PostMessageW(state.hwnd, kMsgViewToggle, 0, 0);
 }
 // Whether the selection's IDs are ready (resolved, or known to fail); when
 // they are not, asks the identity lane for them.
@@ -38983,9 +39076,11 @@ bool InlineIdentitiesSettled(ViewState& state) {
     auto& cache = state.inlineSelectionCache;
     InstallInlineIdentities(state);
     auto keys = SelectedIdentityKeys(state);
-    if (cache.directory == state.directoryToken && cache.keys == keys && (cache.failed || !cache.items.empty())) return true;
-    QueueInlineIdentities(state, std::move(keys));
-    return false;
+    if (cache.directory == state.directoryToken && cache.keys == keys &&
+        (!cache.items.empty() || (cache.failed && cache.failedRevision == state.selectedFlags.Revision()))) return true;
+    QueueInlineIdentities(state, keys);
+    // A lane that could not start answers at once (a failure).
+    return !cache.pending && cache.failed && cache.keys == keys && cache.directory == state.directoryToken;
 }
 // The Miller column a request was made in (-1: no Miller columns).
 int RequestColumn(const ViewState& state) {
@@ -39003,7 +39098,13 @@ bool InlineSelectionPidls(ViewState& state, std::vector<OwnedPidl>& items) {
     // are told again when they arrive (ReceiveInlineIdentities).
     const auto& cache = state.inlineSelectionCache;
     if (!InlineIdentitiesSettled(state) || cache.failed) return false;
-    for (const auto& item : cache.items) items.emplace_back(ILCloneFull(item.get()));
+    const size_t first = items.size();
+    for (const auto& item : cache.items) {
+        PIDLIST_ABSOLUTE copy = ILCloneFull(item.get());
+        // Out of memory: no partial set (a command would act on fewer items).
+        if (!copy) { items.resize(first); return false; }
+        items.emplace_back(copy);
+    }
     return true;
 }
 // Several items (one folder or several, as in search results), renamed
@@ -39058,7 +39159,7 @@ public:
 private:
     std::atomic<ULONG> references{1};
 };
-void RenameInlineSelection(ViewState& state, const std::wstring& text) {
+void RenameInlineSelection(ViewState& state, const std::wstring& text, const std::vector<std::wstring>* order) {
     std::vector<OwnedPidl> items;
     // Owned copies, taken before any Shell call: a relist during those calls
     // replaces the rows.
@@ -39072,12 +39173,27 @@ void RenameInlineSelection(ViewState& state, const std::wstring& text) {
         auto& cache = state.inlineSelectionCache;
         cache.rename = text;
         cache.renameColumn = RequestColumn(state);
-        cache.renamePaths = SelectedRowPaths(state);
+        cache.renamePaths = order ? *order : SelectedRowPaths(state); // Waiting again keeps its order.
         return;
     }
     if (!InlineSelectionPidls(state, items) || items.size() != rows.size()) {
         ReportMultipleRenameFailure(state, L"the selected items have no Shell identity", text, E_FAIL);
         return;
+    }
+    // A rename that waited is numbered in the order its items had when the
+    // name was typed (a re-sort meanwhile does not renumber them). Items and
+    // rows are in the same (current row) order, so both are permuted together.
+    if (order && order->size() == rows.size()) {
+        std::unordered_map<std::wstring, size_t> at;
+        for (size_t i = 0; i < rows.size(); ++i) at.emplace(rows[i].path, i);
+        std::vector<Row> orderedRows; std::vector<OwnedPidl> orderedItems;
+        for (const auto& path : *order) {
+            const auto found = at.find(path);
+            if (found == at.end()) break;
+            orderedRows.push_back(std::move(rows[found->second]));
+            orderedItems.push_back(std::move(items[found->second]));
+        }
+        if (orderedRows.size() == rows.size()) {rows = std::move(orderedRows); items = std::move(orderedItems);}
     }
     ComPtr<IFileOperation> operation;
     HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&operation));
@@ -39090,7 +39206,10 @@ void RenameInlineSelection(ViewState& state, const std::wstring& text) {
     std::vector<std::pair<ComPtr<IShellItem>, std::wstring>> queued; // Item and its old path.
     for (size_t i = 0; SUCCEEDED(hr) && i < items.size(); ++i) {
         const Row& e = rows[i];
-        const std::wstring extension = e.folder ? std::wstring() : std::wstring(PathFindExtensionW(e.name.c_str()));
+        // From the item's parsing name: a display name can hide it (a shortcut).
+        const size_t leaf = e.path.find_last_of(L'\\');
+        const std::wstring parsing = leaf == std::wstring::npos || e.path.starts_with(L"windhawk:") ? e.name : e.path.substr(leaf + 1);
+        const std::wstring extension = e.folder ? std::wstring() : std::wstring(PathFindExtensionW(parsing.c_str()));
         std::wstring base = text;
         // A typed extension equal to the item's own is not doubled.
         if (!extension.empty() && base.size() > extension.size() &&
@@ -39170,7 +39289,7 @@ void RenameInlineSelection(ViewState& state, const std::wstring& text) {
 // Switching to the native view: a selection that lies entirely inside one
 // expanded child folder opens that folder natively and selects the items
 // there. Mixed origins (or any root row) keep the current folder.
-bool PrepareNativeInlineReveal(ViewState& state) {
+bool PrepareNativeInlineReveal(ViewState& state, bool* waiting = nullptr) {
     state.nativeRevealFolder.reset();
     state.nativeRevealItems.clear();
     if (!InlineTreeActive(state) || !InlineSelectionDetached(state) || !state.shellBrowser) return false;
@@ -39185,7 +39304,10 @@ bool PrepareNativeInlineReveal(ViewState& state) {
         else if (parent != folder) return false;
     }
     std::vector<OwnedPidl> items;
-    if (parent.empty() || !InlineSelectionPidls(state, items)) return false;
+    if (parent.empty()) return false;
+    // Items still resolving (a cold folder): the switch waits for them.
+    if (waiting && !InlineIdentitiesSettled(state)) { *waiting = true; return false; }
+    if (!InlineSelectionPidls(state, items)) return false;
     OwnedPidl folder(ILCloneFull(items.front().get()));
     if (!folder || !ILRemoveLastID(folder.get())) return false;
     state.nativeRevealFolder = std::move(folder);
@@ -39330,13 +39452,15 @@ bool InvokeInlineSelectionCommand(ViewState& state, const char* verb, DWORD modi
     // selection (ReceiveInlineIdentities).
     if (!InlineIdentitiesSettled(state)) {
         auto& cache = state.inlineSelectionCache;
-        cache.command = verb ? std::string(verb) : std::string();
-        cache.commandModifiers = modifiers;
-        cache.commandAt = at ? std::optional<POINT>(*at) : std::nullopt;
-        cache.commandColumn = RequestColumn(state);
-        cache.commandPaths = SelectedRowPaths(state);
+        auto& command = cache.commands.emplace_back();
+        command.verb = verb ? std::string(verb) : std::string();
+        command.modifiers = modifiers;
+        command.at = at ? std::optional<POINT>(*at) : std::nullopt;
+        command.column = RequestColumn(state);
+        command.paths = SelectedRowPaths(state);
         if (g_perf.load(std::memory_order_relaxed))
-            Wh_Log(L"[GPU tree] command '%S' waits for %zu selected item identities", verb ? verb : "default", cache.commandPaths.size());
+            Wh_Log(L"[GPU tree] command '%S' waits for %zu selected item identities (%zu waiting)",
+                verb ? verb : "default", command.paths.size(), cache.commands.size());
         return true;
     }
     ComPtr<IContextMenu> menu;
@@ -45291,15 +45415,21 @@ void StartShellVisualBatch(ViewState& state, ULONGLONG now) {
 void QueueShellItemUpdate(ViewState& state, const std::wstring& path) {
     if (!state.inScope || path.empty()) return;
     int row = GpuRowForNativePath(state, path);
+    // A Miller column's own rows (its list is not the view's index).
+    bool columnRow = false;
+    for (size_t column = 1; row < 0 && !columnRow && column < state.millerPanes.size(); ++column) {
+        ColumnBinding bound(state, column);
+        columnRow = bound.Active() && GpuRowForNativePath(state, path) >= 0;
+    }
     // This PC owns its root rows (drive projection); an item inside an
     // expanded drive or folder updates like any folder's row.
-    if (state.thisPcGpu && (row < 0 || !state.entries[size_t(row)].treeDepth)) return;
+    if (state.thisPcGpu && !columnRow && (row < 0 || !state.entries[size_t(row)].treeDepth)) return;
     // A successful local rename replaces the selected identity before the
     // worker rebuilds its path index. Accept hints for that exact live row.
     if (row < 0 && state.selected >= 0 && state.selected < state.total &&
         state.entries[state.selected].path == path)
         row=state.selected;
-    if (row < 0) return; // Other directory / filtered or not-yet-loaded item.
+    if (row < 0 && !columnRow) return; // Other directory / filtered or not-yet-loaded item.
     StartShellVisualBatch(state, GetTickCount64());
     if (state.shellUpdatedItems.size() >= kMaxCoalescedShellItems) {
         state.shellItemOverflow = true;
@@ -45433,13 +45563,17 @@ void FlushShellChangeHints(ViewState& state, ULONGLONG now) {
         // not turn into another names enumeration (and another provider burst).
         // Invalidate lazily; only current viewport properties are requested.
         InvalidateDetailJobs(state);
+        // Every row's listed size and dates may be stale too (as per item below).
+        ++state.factsEpoch;
         ++state.propertyEpoch;
         RetireCachedEntries(state, state.rowDetails);
         state.columnFitPendingEpoch = 0;
         QueueVisibleDataFrame(state);
     }
     bool changedVisible = false;
-    if (!assoc && !overflow && !items.empty()) {
+    // Each list holding an updated item: the view's own, then every Miller
+    // column (bound in turn), whose rows the view's index does not hold.
+    const auto updateList = [&] {
         // Only a visible/overscan update can race an outstanding detail job.
         // Offscreen-only notifications must not invalidate all the currently
         // displayed metadata or create a blank column while it reloads.
@@ -45496,6 +45630,16 @@ void FlushShellChangeHints(ViewState& state, ULONGLONG now) {
         }
         if (needsDetailGeneration && !state.directoryPending)
             QueueVisibleDetails(state);
+    };
+    if (!assoc && !overflow && !items.empty()) {
+        {
+            ColumnBinding native(state, 0);
+            updateList();
+        }
+        for (size_t column = 1; column < state.millerPanes.size(); ++column) {
+            ColumnBinding bound(state, column);
+            if (bound.Active()) updateList();
+        }
         if (changedVisible && state.visible && PresentationVisible(state)) {
             RequestVisibleIcons(state);
             Redraw(state);
@@ -51282,7 +51426,15 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (s && s->inScope && s->detailsViewActive && TabOwnsActiveView(*s)) {
             const bool toNative = s->visible;
             // Read the selection before the switch publishes the native one.
-            const bool reveal = toNative && PrepareNativeInlineReveal(*s);
+            bool waiting = false;
+            const bool reveal = toNative && PrepareNativeInlineReveal(*s, &waiting);
+            if (waiting) {
+                // Switched when the selected items' identities arrive
+                // (ReceiveInlineIdentities), so they are revealed natively.
+                s->inlineSelectionCache.nativeToggle = true;
+                if (DiagnosticsEnabled()) Wh_Log(L"[GPU tree] switch to the native view waits for the selection's identities");
+                return 0;
+            }
             if (!reveal) { s->nativeRevealFolder.reset(); s->nativeRevealItems.clear(); }
             SetActive(hwnd, !s->visible);
             if (reveal) BrowseNativeToInlineSelection(*s);
@@ -54520,7 +54672,18 @@ ComPtr<IShellItemArray> InlineSelectionItemArray(ViewState& state) {
 // menu (the selection bridge and CDefView::_GetItems): the same objects the GPU
 // keyboard and classic menu use. Other interfaces keep Explorer's answer
 // (E_NOINTERFACE here).
+// Whether the bridge answers `riid` for the selection (its own objects). An
+// interface it answers is never left to the view, whose answer holds only its
+// root rows, even when the built object lacks it (E_NOINTERFACE then is the
+// answer, as for IContextMenu3 on a menu without it).
+bool InlineSelectionAnswers(REFIID riid) {
+    return IsEqualIID(riid, IID_IShellItemArray) || IsEqualIID(riid, IID_IObjectCollection) ||
+        IsEqualIID(riid, IID_IObjectArray) || IsEqualIID(riid, IID_IContextMenu) ||
+        IsEqualIID(riid, IID_IContextMenu2) || IsEqualIID(riid, IID_IContextMenu3) || IsEqualIID(riid, IID_IDataObject);
+}
 HRESULT InlineSelectionViewObject(ViewState& state, REFIID riid, void** out) {
+    if (out) *out = nullptr; // Every failure leaves no stale pointer.
+    if (!out) return E_POINTER;
     if (IsEqualIID(riid, IID_IShellItemArray)) {
         auto array = InlineSelectionItemArray(state);
         return array ? array->QueryInterface(riid, out) : E_FAIL;
@@ -54569,7 +54732,7 @@ HRESULT STDMETHODCALLTYPE ViewGetItemObjectHook(IShellView* view, UINT item, REF
             ShownSelection shown(*state);
             // A selection the bridge owns never falls back to the view's own,
             // which holds only its root rows: a command would act on fewer items.
-            if (const HRESULT hr = InlineSelectionViewObject(*state, riid, out); hr != E_NOINTERFACE) return hr;
+            if (InlineSelectionAnswers(riid)) return InlineSelectionViewObject(*state, riid, out);
         }
     return g_viewGetItemObjectOriginal(view, item, riid, out);
 }
@@ -54603,7 +54766,7 @@ HRESULT STDMETHODCALLTYPE ViewItemsHook(IFolderView* view, UINT flags, REFIID ri
     if (out && (flags & SVGIO_TYPE_MASK) == SVGIO_SELECTION)
         if (auto* state = InlineSelectionViewOwner(view, __builtin_return_address(0))) {
             ShownSelection shown(*state);
-            if (const HRESULT hr = InlineSelectionViewObject(*state, riid, out); hr != E_NOINTERFACE) return hr;
+            if (InlineSelectionAnswers(riid)) return InlineSelectionViewObject(*state, riid, out);
         }
     return g_viewItemsOriginal(view, flags, riid, out);
 }
@@ -54862,7 +55025,7 @@ HRESULT DefViewGetItemsHook(void* self, UINT svgio, int option, REFIID riid, voi
             // Explorer's own answer (its root rows only) is used only for an
             // interface the bridge does not provide, never for a partial set.
             const HRESULT hr = InlineSelectionViewObject(*state, riid, out);
-            if (hr != E_NOINTERFACE) {
+            if (InlineSelectionAnswers(riid)) {
                 if (FAILED(hr) && g_perf.load(std::memory_order_relaxed))
                     Wh_Log(L"[GPU menu] the selection's items were unavailable (hr=0x%08X); the request is refused",
                         static_cast<unsigned>(hr));
@@ -55936,6 +56099,30 @@ bool NativeFileKeyConsumed(const ViewState& state, const MSG& msg, int index) {
             SameNativeFileKeyInput(active->input,msg)) return true;
     return false;
 }
+// A Paste that waited behind a Copy or Cut (InlineSelectionCache::Command):
+// into the folder its column lists, as the key would have pasted.
+void PasteIntoListedFolder(ViewState& state, int column, DWORD modifiers) {
+    std::optional<ColumnBinding> bound;
+    if (column >= 0) {
+        if (!MillerLayout(state) || size_t(column) >= state.miller.columns.size()) return;
+        if (ListColumn(state) != size_t(column)) {
+            bound.emplace(state, size_t(column), true);
+            if (!bound->Active()) return;
+        }
+    }
+    if (state.boundPane) {
+        ComPtr<IContextMenu> menu;
+        if (MillerFolderMenu(state, menu)) InvokeShellMenuVerb(state, menu.Get(), "paste", modifiers);
+        return;
+    }
+    ComPtr<IShellView> native;
+    if (FAILED(state.folderView.As(&native)) && state.shellBrowser) state.shellBrowser->QueryActiveShellView(&native);
+    if (!native) return;
+    ViewState::DeferredSelectionKey key;
+    key.key = 'V'; key.modifiers = modifiers;
+    const HRESULT hr = InvokeNativeFileKey(state, native.Get(), key);
+    if (FAILED(hr)) Wh_Log(L"[GPU selection] waiting Paste failed hr=0x%08X", static_cast<unsigned>(hr));
+}
 bool HandleNativeFileKey(const MSG& msg, ViewState* owner) {
     if (g_unloading.load(std::memory_order_relaxed)) return false;
     const int index=NativeFileKeyIndex(msg.wParam);
@@ -55957,7 +56144,17 @@ bool HandleNativeFileKey(const MSG& msg, ViewState* owner) {
             (direct && (!OverlayHasInputFocus(state) || !TabOwnsActiveView(state)))) return false;
         // Focused native lists keep their Paste accelerator, except for a Miller
         // column past the first: its folder is not the native view's.
-        if (paste && !direct && !state.boundPane) return false;
+        // A Copy or Cut still waiting for its items (ReceiveInlineIdentities)
+        // takes this Paste too, so it never pastes the previous clipboard.
+        const bool pasteWaits = paste && !state.inlineSelectionCache.commands.empty();
+        const auto queuePaste = [&] {
+            auto& command = state.inlineSelectionCache.commands.emplace_back();
+            command.paste = true; command.column = RequestColumn(state);
+            if (GetKeyState(VK_CONTROL)&0x8000) command.modifiers |= CMIC_MASK_CONTROL_DOWN;
+            if (GetKeyState(VK_SHIFT)&0x8000) command.modifiers |= CMIC_MASK_SHIFT_DOWN;
+            if (DiagnosticsEnabled()) Wh_Log(L"[GPU tree] Paste waits for %zu earlier command(s)", state.inlineSelectionCache.commands.size()-1);
+        };
+        if (paste && !direct && !state.boundPane && !pasteWaits) return false;
         // Inline children are outside the native selection: Delete, Copy and
         // Cut act on the whole GPU selection through its Shell objects, even
         // while the native list has focus (it would act on its part only).
@@ -55989,6 +56186,7 @@ bool HandleNativeFileKey(const MSG& msg, ViewState* owner) {
         if (state.boundPane) {
             if (paste && !(msg.lParam & (1LL<<30))) {
                 NativeFileKeyClaim claim(state,msg,index);
+                if (pasteWaits) { queuePaste(); return true; }
                 ComPtr<IContextMenu> menu;
                 if (MillerFolderMenu(state, menu)) InvokeShellMenuVerb(state, menu.Get(), "paste");
             }
@@ -55998,6 +56196,7 @@ bool HandleNativeFileKey(const MSG& msg, ViewState* owner) {
             !state.nativeSelectionImportPending && !state.nativeSelectionAwaitingRefresh) return false;
         if (msg.lParam & (1LL<<30)) return true;
         NativeFileKeyClaim claim(state,msg,index);
+        if (pasteWaits) { queuePaste(); return true; }
         if (!paste && !state.pendingNativeSelection && (state.nativeSelectionUnsafe ||
             state.nativeSelectionImportPending || state.nativeSelectionAwaitingRefresh)) return true;
         ViewState::DeferredSelectionKey key;

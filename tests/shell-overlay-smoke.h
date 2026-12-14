@@ -239,3 +239,24 @@ static void TestShellOverlays(const std::wstring& fixture) {
         "image-list artwork, reach the presentation lane, draw at Explorer's measured size and their native corner in LTR/RTL, survive item "
         "refresh and are never doubled by base artwork; overlays keep their native small-icon minimum and type badges track thumbnail height\n";
 }
+
+// A shortcut's thumbnail is its target's artwork with the shortcut arrow only:
+// a shortcut type (IsShortcut on its registered class, read here from the
+// registry independently) gets no type badge or treatment. The badge was once
+// the .lnk type icon, a second arrow in the thumbnail's corner.
+static void TestShortcutThumbnailNoBadge() {
+    ComPtr<IWICImagingFactory> factory;
+    Check(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))),"WIC factory");
+    for(const wchar_t* extension:{L".lnk",L".url"}) {
+        HKEY key=nullptr; bool shortcut=false;
+        if(SUCCEEDED(AssocQueryKeyW(ASSOCF_NONE,ASSOCKEY_CLASS,extension,nullptr,&key))) {
+            shortcut=RegQueryValueExW(key,L"IsShortcut",nullptr,nullptr,nullptr,nullptr)==ERROR_SUCCESS;
+            RegCloseKey(key);
+        }
+        if(!shortcut) continue; // Not registered as a shortcut type on this PC.
+        const auto style=LoadThumbnailStyle(factory.Get(),extension,32);
+        if(style.badge.Ready()) std::wcout<<L"CASE "<<extension<<L" thumbnail carries a type badge"<<std::endl;
+        Check(!style.badge.Ready() && !style.filmstrip,"a shortcut's thumbnail carries its shortcut type's badge");
+    }
+    std::cout<<"PASS: shortcut thumbnails carry no type badge\n";
+}

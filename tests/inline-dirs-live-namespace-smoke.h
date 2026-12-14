@@ -359,3 +359,71 @@ static void TestInlineDirsLiveNamespaceTiming(const std::wstring& fixture) {
     Check(inlineTimes[1]<=1.5*directTimes[1],"expanding an archive costs more than opening it");
     std::cout<<"PASS: an archive lists inline in about the time it takes to open it\n";
 }
+// A library's view (as Libraries > Desktop is) lists its locations' items by
+// the Shell's display names, which hide a shortcut's .lnk. Renaming one
+// renames that item (its own identity), as Explorer does; a single rename
+// once parsed the display name and failed with "file not found", and a batch
+// rename took the extension from it. A private library saved in the fixture.
+static void TestLibraryLocationRenameShortcut(const std::wstring& fixture) {
+    using namespace InlineNamespace;
+    const auto root=JoinPath(fixture,L"library-rename");
+    InlineDirs::MakeFolder(root);
+    const auto location=JoinPath(root,L"location");
+    InlineDirs::MakeFolder(location);
+    const auto target=JoinPath(location,L"target.txt");
+    InlineDirs::MakeFile(target);
+    const auto makeShortcut=[&](const wchar_t* name) {
+        ComPtr<IShellLinkW> link; ComPtr<IPersistFile> file;
+        Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link))) &&
+            SUCCEEDED(link->SetPath(target.c_str())) && SUCCEEDED(link.As(&file)) &&
+            SUCCEEDED(file->Save(JoinPath(location,name).c_str(),TRUE)),"a private shortcut");
+    };
+    makeShortcut(L"one.txt - Shortcut.lnk");
+    makeShortcut(L"two.txt - Shortcut.lnk");
+    makeShortcut(L"three.txt - Shortcut.lnk");
+    OwnedPidl library;
+    {
+        ComPtr<IShellLibrary> created; ComPtr<IShellItem> folder,into,saved;
+        Check(SUCCEEDED(SHCreateLibrary(IID_PPV_ARGS(&created))) &&
+            SUCCEEDED(SHCreateItemFromParsingName(location.c_str(),nullptr,IID_PPV_ARGS(&folder))) &&
+            SUCCEEDED(created->AddFolder(folder.Get())) &&
+            SUCCEEDED(SHCreateItemFromParsingName(root.c_str(),nullptr,IID_PPV_ARGS(&into))) &&
+            SUCCEEDED(created->Save(into.Get(),L"lib",LSF_FAILIFTHERE,&saved)),"a private library in the fixture");
+        PIDLIST_ABSOLUTE raw=nullptr;
+        Check(SUCCEEDED(SHGetIDListFromObject(saved.Get(),&raw)) && raw,"the library's identity");
+        library.reset(raw);
+    }
+    ModifierFixture::Session modifiers;
+    Live live(root,-1);
+    FocusFixture::Session focus(live.host.frame,live.state.hwnd);
+    auto& s=live.state;
+    live.host.NavigateIdentity(library.get(),4);
+    live.Settle("the library did not list");
+    live.root=location; // Rows are the location's items.
+    const int one=live.Row(L"one.txt - Shortcut.lnk");
+    Check(one>=0 && s.entries[size_t(one)].shellIdentity,"PRECONDITION: the library's rows are not the Shell's own items");
+    Check(_wcsicmp(s.entries[size_t(one)].name.c_str(),L"one.txt - Shortcut.lnk")!=0,
+        "PRECONDITION: the row's name is its file name (the case renamed by parsing it)");
+    RenameSet(live,{L"one.txt - Shortcut.lnk"},RenameText(live.Path(L"one.txt - Shortcut.lnk"),L"single.lnk").c_str());
+    Check(std::filesystem::exists(JoinPath(location,L"single.lnk")) &&
+        !std::filesystem::exists(JoinPath(location,L"one.txt - Shortcut.lnk")),
+        "a shortcut shown in a library was not renamed");
+    // The mod's own batch rename (items inside an expanded folder): each
+    // keeps its own extension (.lnk), not one from its display name. The
+    // library expanded inline from its parent folder.
+    live.host.Navigate(root,-1);
+    live.Settle("the fixture folder did not list");
+    live.root=root;
+    int libraryRow=-1;
+    for(int i=0;i<s.total;++i) if(s.entries[size_t(i)].path.ends_with(L".library-ms")) libraryRow=i;
+    Check(libraryRow>=0 && InlineTreeExpandable(s.entries[size_t(libraryRow)]),"PRECONDITION: the library is listed and expandable");
+    Expand(live,libraryRow,"the library did not list inline");
+    RenameSet(live,{L"location\\two.txt - Shortcut.lnk",L"location\\three.txt - Shortcut.lnk"},L"batch");
+    std::vector<std::wstring> names;
+    for(const auto& item:std::filesystem::directory_iterator(location)) names.push_back(item.path().filename().wstring());
+    std::sort(names.begin(),names.end());
+    const std::vector<std::wstring> expected{L"batch (1).lnk",L"batch (2).lnk",L"single.lnk",L"target.txt"};
+    if(names!=expected) for(const auto& n:names) std::wcout<<L"CASE on disk: "<<n<<std::endl;
+    Check(names==expected,"a batch rename of shortcuts shown in a library named them wrongly");
+    std::cout<<"PASS: shortcuts shown in a library rename by their own identity, keeping .lnk\n";
+}

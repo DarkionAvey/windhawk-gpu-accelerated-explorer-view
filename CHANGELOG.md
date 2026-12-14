@@ -10,6 +10,19 @@
 - **FIXED** Dragging over items while an expanded folder finished loading could highlight and drop onto the wrong item.
 - **FIXED** A drag that was still getting ready could start later under a different mouse press.
 - **FIXED** When a folder listed the same file twice (such as recent files in Home), expanding another folder could make those copies swap places in an animation.
+- **FIXED** Pressing Paste right after Copy or Cut on files inside an expanded folder could paste what was on the clipboard before.
+- **FIXED** A command, menu, drag or batch rename made on files inside an expanded folder that were still loading was lost if the view was re-sorted meanwhile. A batch rename keeps the numbering order you saw when you typed the name.
+- **FIXED** Switching to Explorer's own view right after selecting files inside an expanded folder could lose that selection instead of opening their folder with them selected.
+- **FIXED** A selection whose items could not be looked up no longer waits forever, and selecting the same items again retries the lookup (for example once a network share is back).
+- **FIXED** Some menu and command requests on files inside expanded folders could fall back to acting on only the top-level items.
+- **FIXED** Files shown in Miller columns now update their icons and thumbnails when they change, like files in the open folder.
+- **FIXED** When many files changed at once, their size and date could stay out of date until the folder was reopened.
+- **FIXED** An expanded folder that could no longer be read (access removed, network share offline) emptied itself instead of keeping the files it showed.
+- **FIXED** Hiding a file or making it read-only inside an expanded folder now updates its row even when nothing else about it changed.
+- **FIXED** Shortcut thumbnails showed a second shortcut arrow in the corner.
+- **FIXED** Renaming a shortcut in a library (or a folder opened through Libraries) failed with "file not found".
+- **FIXED** Renaming several shortcuts at once inside an expanded folder could drop their .lnk extension and break them.
+- **FIXED** The rename box now starts with the same name Explorer would show, so renaming can no longer remove a file's extension when the extension setting changed.
 
 ## 1.1.41
 - **ADDED** With "Single-click to open an item (point to select)" on, resting the mouse on an item selects it, as in Explorer. This now works in expanded folders and Miller columns too. In Miller columns the selected folder opens, as with the arrow keys. Holding Ctrl or Shift leaves the selection as it is.

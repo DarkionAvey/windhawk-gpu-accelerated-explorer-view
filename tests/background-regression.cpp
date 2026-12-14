@@ -2068,6 +2068,8 @@ static void TestPreviewInput() {
 #include "private-desktop-fixture.h"
 #include "inline-dirs-live-input-smoke.h"
 #include "inline-dirs-live-sort-smoke.h"
+#include "deferred-actions-smoke.h"
+#include "listing-refresh-smoke.h"
 #include "inline-dirs-live-caret-smoke.h"
 #include "inline-dirs-motion-smoke.h"
 #include "inline-dirs-live-namespace-smoke.h"

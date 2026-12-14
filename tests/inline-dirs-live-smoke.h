@@ -70,7 +70,8 @@ struct Live {
                 message.message==kMsgInlineTreeReady || message.message==kMsgAdoptNativeSelectAll ||
                 message.message==kMsgInlineTreeReopen || message.message==kMsgInlineSelectionNotice ||
                 message.message==kMsgReleaseShellNotify || message.message==kMsgDirectoryReady ||
-                message.message==kMsgInlineSelectionRename || message.message==kMsgPaletteReady ||                (message.message==WM_TIMER && message.wParam==kInlineTreeBusyTimerId));
+                message.message==kMsgInlineSelectionRename || message.message==kMsgPaletteReady ||
+                message.message==kMsgInlineIdentities || message.message==kMsgViewToggle ||                (message.message==WM_TIMER && message.wParam==kInlineTreeBusyTimerId));
             if(owned) OverlayProc(message.hwnd,message.message,message.wParam,message.lParam);
             else { TranslateMessage(&message); DispatchMessageW(&message); }
             if(each) each();
