@@ -533,6 +533,8 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("new-item-edit-request-nested", PARALLEL, TestNewItemEditRequest(fixture, true)),
     REGRESSION("miller-new-target", PARALLEL, TestMillerNewTarget(fixture)),
     REGRESSION("miller-new-column-menu", PARALLEL, TestMillerNewColumnMenu(fixture)),
+    REGRESSION("miller-new-unresolved-column", PARALLEL, TestMillerNewUnresolvedColumn(fixture)),
+    REGRESSION("folder-preview-stale-across-modes", PARALLEL, TestFolderPreviewStaleAcrossModes(fixture)),
     REGRESSION("miller-column-menu-window", PARALLEL, TestMillerColumnMenuWindow(fixture)),
     REGRESSION("miller-column-classic-direct", PARALLEL, TestMillerColumnClassicPopup(fixture, false)),
     REGRESSION("miller-column-classic-more-options", PARALLEL, TestMillerColumnClassicPopup(fixture, true)),

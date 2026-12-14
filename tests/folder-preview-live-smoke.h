@@ -285,3 +285,41 @@ static void TestViewStepWheelContentPulse(const std::wstring& fixture) {
     Check(pulsed, "Ctrl+wheel further in at Content did not bounce");
     std::cout << "PASS: Ctrl+wheel past Content bounces\n";
 }
+
+// Audit #13: a change inside a folder while the view shows no folder
+// previews (Details) still makes that folder's cached preview stale, so
+// returning to Large icons shows its new content, not the old artwork.
+static void TestFolderPreviewStaleAcrossModes(const std::wstring& fixture) {
+    using namespace InlineLive;
+    const auto root = JoinPath(fixture, L"preview-across-modes");
+    InlineDirs::MakeFolder(root);
+    const auto album = JoinPath(root, L"album");
+    InlineDirs::MakeFolder(album);
+    Live live(root, 1);
+    auto& s = live.state;
+    ApplyViewLayout(s, {FVM_ICON, 96}, false, true);
+    FinishColumnTransition(s); StopRowTransition(s);
+    live.Settle("Large icons did not settle");
+    Check(MakeIconKeyContext(s).folderPreviews, "PRECONDITION: Large icons do not show folder previews");
+    // The preview as resolved artwork (what an extraction leaves).
+    auto& record = s.icons[FolderPreviewKey(album)];
+    record.resolved = true; record.needsRefresh = false; record.pending = false;
+    ApplyViewLayout(s, {FVM_DETAILS, 16}, false, true);
+    FinishColumnTransition(s); StopRowTransition(s);
+    live.Settle("Details did not settle");
+    Check(!MakeIconKeyContext(s).folderPreviews, "PRECONDITION: Details show folder previews");
+    Check(!FolderSizesUsed(s), "PRECONDITION: Details here show folder sizes");
+    const auto file = JoinPath(album, L"new.txt");
+    InlineDirs::MakeFile(file);
+    const unsigned before = live.host.shellHints;
+    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, file.c_str(), nullptr);
+    Check(Eventually([&] { live.Pump(); return live.host.shellHints > before; }, 30000),
+        "PRECONDITION: the Shell's report never arrived");
+    FlushShellChangeHints(s, GetTickCount64() + kShellVisualCoalesceMs + 1);
+    ApplyViewLayout(s, {FVM_ICON, 96}, false, true);
+    FinishColumnTransition(s); StopRowTransition(s);
+    const auto now = s.icons.find(FolderPreviewKey(album));
+    const bool current = now != s.icons.end() && now->second.resolved && !now->second.needsRefresh;
+    Check(!current, "a change inside a folder made in Details left its cached preview current");
+    std::cout << "PASS: a change inside a folder in a view without previews still renews its preview\n";
+}

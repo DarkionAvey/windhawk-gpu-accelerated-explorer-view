@@ -15193,8 +15193,10 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
         if(treeJob) {
             InlineTreeResult result;
             // A re-sort's rows arrive shared with the node; copied here, off the owner.
+            // Not for a job already cancelled (a newer request replaced it).
             if (treeJob->source) {
-                if (treeJob->entries.empty()) treeJob->entries = *treeJob->source;
+                if (treeJob->entries.empty() && !treeJob->cancelled->load(std::memory_order_acquire))
+                    treeJob->entries = *treeJob->source;
                 treeJob->source.reset();
             }
             if (EnumerateInlineTreeFolder(work, lane, *treeJob, result)) {
@@ -17792,7 +17794,9 @@ bool WriteSaved(PCIDLIST_ABSOLUTE folder, const SortSpec& sort, const ShellGroup
         }
     }
     const bool ok = WriteSavedLocked(folder, sort, grouping, id);
-    if (ok && sequence) {
+    // Also after a failed write: the newest choice was this one, so an older
+    // one still queued must not be saved in its place.
+    if (sequence) {
         std::lock_guard newest(g_arrangementNewestMutex);
         auto& saved = g_arrangementNewest[destination];
         saved = std::max(saved, sequence);
@@ -20598,9 +20602,15 @@ void NoteInlineTreeChange(ViewState& state, const std::wstring& path, const std:
         }
     if (g_perf.load(std::memory_order_relaxed))
         Wh_Log(L"[GPU tree] Shell change gone=%d removed=%d: %s", gone, removed, path.c_str());
+    // Each parent once: a rename in place names the same folder twice, and a
+    // second request would only cancel and reissue the first.
+    ViewState::InlineTreeNode* requested = nullptr;
     for (const auto* item : {&path, &renamed})
         if (!item->empty())
-            if (auto* node = FindInlineTreeNode(state, InlineTreeParent(*item))) RequestInlineTreeNode(state, *node);
+            if (auto* node = FindInlineTreeNode(state, InlineTreeParent(*item)); node && node != requested) {
+                RequestInlineTreeNode(state, *node);
+                requested = node;
+            }
     if (removed) {
         SyncInlineTreeSpinners(state);
         ScheduleInlineTreeBusy(state);
@@ -48961,7 +48971,9 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         const bool folderSizes = s && FolderSizesUsed(*s);
         const bool folderPreviews = s && MakeIconKeyContext(*s).folderPreviews;
-        if (s && (structural || (event & SHCNE_UPDATEITEM)) && (folderSizes || folderPreviews)) {
+        // Also in a view without previews: a folder's cached preview must not
+        // survive a change inside it (shown again on return to large icons).
+        if (s && (structural || (event & SHCNE_UPDATEITEM)) && (folderSizes || folderPreviews || !s->icons.empty())) {
             // A change below a listed folder changes that row's contents and
             // provider-backed size, though not this folder's membership.
             std::wstring root = s->directoryWatch && !s->directoryWatch->path.empty() ?
@@ -48974,8 +48986,10 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 if (end == std::wstring::npos) return;
                 // Folder sizes re-query the row; a content preview alone only
                 // re-extracts that folder's artwork.
-                if (folderSizes) QueueShellItemUpdate(*s, path.substr(0, end));
-                else QueueFolderPreviewUpdate(*s, path.substr(0, end));
+                const std::wstring folder = path.substr(0, end);
+                if (folderSizes) QueueShellItemUpdate(*s, folder);
+                else if (folderPreviews || s->icons.find(FolderPreviewKey(folder)) != s->icons.end())
+                    QueueFolderPreviewUpdate(*s, folder);
             };
             containingRow(created);
             auto nestedStorage = std::make_unique<ShellPathStorage>();
@@ -54751,8 +54765,10 @@ HRESULT STDMETHODCALLTYPE ViewItemCountHook(IFolderView* view, UINT flags, int* 
             // The same identities the item array is built from (cached), so the
             // count and the items always agree.
             ShownSelection shown(*state);
-            std::vector<OwnedPidl> items;
-            if (InlineSelectionPidls(*state, items)) { *count = static_cast<int>(items.size()); return S_OK; }
+            // Counted, not copied (InlineSelectionPidls clones every one).
+            if (InlineIdentitiesSettled(*state) && !state->inlineSelectionCache.failed) {
+                *count = static_cast<int>(state->inlineSelectionCache.items.size()); return S_OK;
+            }
             // The rows rows selected; their items are refused until all resolve.
             int rows = 0;
             for (size_t i = 0; i < state->selectedFlags.size(); ++i) rows += state->selectedFlags[i] ? 1 : 0;
@@ -55090,7 +55106,7 @@ using NewItemInvoke_t = HRESULT (*)(void*, IShellItemArray*, IBindCtx*);
 using DefViewPopup_t = HRESULT (*)(void*, IUnknown*, UINT, POINT, int);
 NewMenuInitialize_t g_newMenuInitializeOriginal = nullptr;
 NewItemInvoke_t g_newItemInvokeOriginal = nullptr;
-SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller);
+SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller, bool* refuse = nullptr);
 DefViewPopup_t g_defViewPopupOriginal = nullptr;
 // One file-system folder: the only item of an array, as an absolute ID.
 OwnedPidl SingleFolderItem(IShellItemArray* items) {
@@ -55110,7 +55126,9 @@ HRESULT STDMETHODCALLTYPE NewMenuInitializeHook(IShellExtInit* self, PCIDLIST_AB
     if (t_newMenuFolder) return g_newMenuInitializeOriginal(self, t_newMenuFolder, data, key);
     // Elsewhere (the command bar's New), the Miller column in use. Retained by
     // MillerNewFolderFor: the menu keeps the ID it is given.
-    const SharedPidl working = MillerNewFolderFor(folder, L"init");
+    bool refuse = false;
+    const SharedPidl working = MillerNewFolderFor(folder, L"init", &refuse);
+    if (refuse) return E_FAIL;
     return g_newMenuInitializeOriginal(self, working ? working.get() : folder, data, key);
 }
 HRESULT NewItemInvokeHook(void* self, IShellItemArray* items, IBindCtx* context) {
@@ -55481,7 +55499,10 @@ ViewState* ColumnMenuOwner() {
 }
 // Audit #4 (1.1.39): which path clears the column menu, to find the signal
 // that marks Windows 11's menu as closed.
+void ForgetMillerNewRecord(const SharedPidl& folder);
 void EndColumnMenu(const wchar_t* why = L"cleanup") {
+    // The record the menu published for other threads ends with it.
+    if (t_columnMenu.owner && t_columnMenu.folder) ForgetMillerNewRecord(t_columnMenu.folder);
     if (t_columnMenu.owner && DiagnosticsEnabled())
         Wh_Log(L"[GPU menu] column menu cleared (%s) shown=%d repost=%d: %s", why, int(t_columnMenu.shown),
             int(t_columnMenu.repost), t_columnMenu.scope.c_str());
@@ -55648,6 +55669,11 @@ void PublishMillerNewRecord(PCIDLIST_ABSOLUTE column0, const SharedPidl& folder)
     g_millerNewColumn0 = copy ? SharedPidl(copy, TaskMemDeleter{}) : SharedPidl{};
     g_millerNewFolder = copy ? folder : SharedPidl{};
 }
+void ForgetMillerNewRecord(const SharedPidl& folder) {
+    std::lock_guard lock(g_millerNewRecordLock);
+    if (!g_millerNewFolder || !PidlBytesEqual(g_millerNewFolder.get(), folder.get())) return; // Another menu's record.
+    g_millerNewColumn0 = {}; g_millerNewFolder = {};
+}
 SharedPidl RecordedMillerNewFolder(PCIDLIST_ABSOLUTE given) {
     SharedPidl column0, folder;
     {
@@ -55669,7 +55695,8 @@ SharedPidl RetainMillerNewFolder(ViewState& state, SharedPidl folder) {
 // The folder of the Miller column in use when `folder` is column 0's of a
 // Miller tab on this thread (else the record its thread published); empty when
 // column 0 is in use or no tab matches.
-SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller) {
+SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller, bool* refuse) {
+    if (refuse) *refuse = false;
     if (!folder || g_unloading.load(std::memory_order_relaxed)) return {};
     MillerNewSearch search{folder};
     EnumThreadWindows(GetCurrentThreadId(), [](HWND, LPARAM context) -> BOOL {
@@ -55689,6 +55716,10 @@ SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller) {
             ColumnBinding bound(*state, focus, true);
             working = MillerPaneIdentity(*state);
             source = working ? L"focus" : L"focus-unresolved";
+            // A column whose folder cannot be named (gone, offline, a namespace
+            // path the Shell no longer parses) gets no New at all: never the
+            // open folder's, which would create the item in another folder.
+            if (!working && refuse) *refuse = true;
         } else source = L"column0";
         // Kept by the tab before it is published: the record's folder (read by
         // the menu's worker thread) also lives until the tab closes.
@@ -55712,12 +55743,16 @@ SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller) {
 }
 bool TargetReadOnlyHook(PCIDLIST_ABSOLUTE folder) {
     ApiCallbackGuard callback(ApiHook::InlineMenu);
-    const SharedPidl working = MillerNewFolderFor(folder, L"state");
+    bool refuse = false;
+    const SharedPidl working = MillerNewFolderFor(folder, L"state", &refuse);
+    if (refuse) return true; // As a read-only folder: New is unavailable.
     return g_targetReadOnlyOriginal(working ? working.get() : folder);
 }
 HRESULT NewItemSubCommandsCreateHook(PCIDLIST_ABSOLUTE folder, REFIID riid, void** out) {
     ApiCallbackGuard callback(ApiHook::InlineMenu);
-    const SharedPidl working = MillerNewFolderFor(folder, L"list");
+    bool refuse = false;
+    const SharedPidl working = MillerNewFolderFor(folder, L"list", &refuse);
+    if (refuse) { if (out) *out = nullptr; return E_FAIL; }
     return g_newItemSubCommandsCreateOriginal(working ? working.get() : folder, riid, out);
 }
 // The window's command bar, kept by each tab on the thread that navigated:

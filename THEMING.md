@@ -736,6 +736,8 @@ A `<variables>` tag changes some of the mod's internal values. Variables are not
 | `view-wheel-lines-grid` | Rows of items one mouse wheel notch scrolls in icon and tile views. Fractions are allowed (0.1 to 100). With `px` it is a distance instead, as for lists. | `1` |
 | `global-animation-duration-scale` | Multiplies the length of every animation, like the animation scale in Android's developer options (0 to 10, fractions allowed). `10` makes animations 10 times slower, `2` twice as slow, `0.5` twice as fast. `0` turns animations off: each change shows at once. | `1` |
 
+An explicit wheel distance takes precedence even when Windows is set to scroll zero lines. Pixel values are measured at 96 DPI, so `10px` scrolls 15 physical pixels at 150% scaling. Partial wheel turns move a proportional distance.
+
 ```xml
 <theme>
   <variables view-edge-margin-start="24px" view-edge-margin-end="4px"

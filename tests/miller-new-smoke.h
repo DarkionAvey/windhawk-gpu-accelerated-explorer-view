@@ -138,7 +138,11 @@ static void TestMillerNewColumnMenu(const std::wstring& fixture) {
         Check(MenuFixture::calls == 1, "PRECONDITION: the column's menu was not requested");
         EndColumnMenu();
     }
+    // Audit #9: the record for other threads ends with the menu, not with the
+    // tab's next lookup (none has happened yet).
+    const auto closedAnswer = onPool();
     Check(SamePath(menuAnswer, alpha), "New did not answer for the column whose menu is open");
+    Check(closedAnswer.empty(), "another thread got the closed menu's column before the tab asked again");
     Check(SamePath(viewAnswer, alpha), "the view did not answer its folder as the open menu's column");
     Check(SamePath(poolAnswer, alpha), "the menu's thread-pool thread did not get the open menu's column");
     ComPtr<IFolderView> view; ComPtr<IUnknown> unused;
@@ -717,4 +721,42 @@ static void TestInlineFileCommandSameCountOtherItems(const std::wstring& fixture
         "Delete did not run once both held the same items");
     Check(std::filesystem::exists(live.Path(L"gamma")), "Delete removed an item that was not selected");
     std::cout << "PASS: a file command does not run while Explorer's view holds other items of the same count\n";
+}
+
+// A later column whose folder can no longer be named (moved away, an offline
+// share) gets no New. New once fell back to the first column's folder and
+// created the item there, in a folder the user was not working in. The
+// Shell's own New menu, initialized as shell32 does for the command bar.
+static void TestMillerNewUnresolvedColumn(const std::wstring& fixture) {
+    using namespace MillerNew;
+    MillerMenu::Strip strip(fixture, L"miller-new-unresolved");
+    auto& s = strip.s;
+    NewMenuOriginal original;
+    const auto root = ParseFolder(strip.live.root);
+    const auto alpha = strip.Path(L"alpha");
+    ActivateMillerColumn(s, 1);
+    {
+        ColumnBinding bound(s, 1, true);
+        Check(s.boundPane && SamePath(s.boundPane->folder, alpha), "PRECONDITION: column 1 is not alpha");
+        Check(!s.boundPane->identity, "PRECONDITION: column 1 carries a Shell ID (resolved without its path)");
+    }
+    // The folder leaves its path; its column has not been told yet.
+    Check(MoveFileW(alpha.c_str(), (alpha + L"-moved").c_str()), "PRECONDITION: move alpha away");
+    const auto inRoot = NewItemFixture::Children(strip.live.root);
+    ComPtr<IShellExtInit> init; ComPtr<IContextMenu> menu;
+    Check(SUCCEEDED(CoCreateInstance(CLSID_NewMenu, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&init))), "Shell New menu");
+    if (SUCCEEDED(NewMenuInitializeHook(init.Get(), root.get(), nullptr, nullptr)) && SUCCEEDED(init.As(&menu))) {
+        const HMENU popup = CreatePopupMenu();
+        if (SUCCEEDED(menu->QueryContextMenu(popup, 0, 1, 0x7FFF, CMF_NORMAL))) {
+            CMINVOKECOMMANDINFOEX invoke{sizeof(invoke)};
+            invoke.fMask = CMIC_MASK_UNICODE | CMIC_MASK_FLAG_NO_UI; invoke.nShow = SW_SHOWNORMAL;
+            invoke.lpVerb = CMDSTR_NEWFOLDERA; invoke.lpVerbW = CMDSTR_NEWFOLDERW;
+            menu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&invoke));
+        }
+        DestroyMenu(popup);
+    }
+    const auto made = NewItemFixture::NewChild(inRoot, strip.live.root);
+    if (!made.empty()) std::wcout << L"CASE created in the first column: " << made << std::endl;
+    Check(made.empty(), "New for an unresolved column created the item in the first column's folder");
+    std::cout << "PASS: New for a column whose folder cannot be named creates nothing elsewhere\n";
 }
