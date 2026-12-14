@@ -11,6 +11,9 @@
 - **IMPROVED** The README now shows Miller columns, expandable folders and right-button drag.
 - **IMPROVED** The README now tells what Sort by and Group by in a Miller column save, and where.
 
+- **FIXED** In a grouped list with expanded folders, rows could be drawn on top of each other or leave blank lines after you saved or renamed a file. They could still be clicked where they should have been.
+- **FIXED** Grouping by file extension no longer shows the same group several times, or mixes up rows, when a folder has both `.TXT` and `.txt` files.
+- **FIXED** After a sort, a grouping change or a change on disk, items now slide from where they were. Before, some appeared from nowhere, vanished or jumped.
 - **FIXED** Expanded folders and Miller columns now follow every change on disk: new, renamed, moved and deleted items, also ones sent to the Recycle Bin or changed by another program. Before, a deleted item could stay in the list and give "cannot find the file" errors, or a new one could be missing.
 - **FIXED** A selected item inside an expanded folder keeps its selection when another program renames a folder above it.
 - **FIXED** The rename box now closes when its item is deleted, and the rename box of a new item opens, whichever program made the change.

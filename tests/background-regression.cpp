@@ -2119,6 +2119,7 @@ static void TestPreviewInput() {
 #include "submission-audit-smoke.h"
 #include "folder-new-menu-smoke.h"
 #include "column-divider-smoke.h"
+#include "group-layout-smoke.h"
 #include "regression-manifest.h"
 #include <set>
 

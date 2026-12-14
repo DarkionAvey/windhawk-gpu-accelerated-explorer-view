@@ -2520,6 +2520,19 @@ struct Entry : EntrySortKey {
     bool operator==(const Entry&) const = default;
 };
 
+// A shown row takes a newer record of its item in place. Its place in the list
+// is not the listing's to say: its level, its arrow and its group (a row inside
+// an expanded folder has its top-level folder's group, its listing has none).
+// A row without its group's key would split that group into two sections.
+void ReplaceRowRecord(Entry& row, Entry&& fresh) {
+    fresh.treeDepth = row.treeDepth;
+    fresh.treeExpanded = row.treeExpanded;
+    fresh.treeEmpty = row.treeEmpty;
+    fresh.treeError = row.treeError;
+    fresh.groupKey = row.groupKey;
+    fresh.groupTitle = row.groupTitle;
+    std::swap(row, fresh);
+}
 bool SameEntryIdentity(const Entry& a, const Entry& b) {
     if (a.shellIdentity && b.shellIdentity) return ILIsEqual(a.shellIdentity.get(), b.shellIdentity.get());
     return !a.path.empty() && !b.path.empty() && a.path == b.path;
@@ -7215,6 +7228,7 @@ void EndInitialLoading(ViewState& state) {
     // Publish the changed policy even when the input itself needs no repaint.
     Redraw(state);
 }
+std::vector<int> PresentedRows(const ViewState& state);
 int ViewHeight(ViewState& state);
 void SetActive(HWND hwnd, bool on);
 void RefreshViewToggleForFrame(HWND frame, bool deferred = false, bool invalidateGeometry = true);
@@ -8197,6 +8211,11 @@ void CaptureRowContext(const ViewState& state, int index, CapturedRow& capture);
 bool LiveLayoutTransition(const ViewState& state) {
     return state.zoomLayoutTransition || state.reflowLayoutTransition;
 }
+// Its rows are named one by one (RowMotion::newIndex): some move to or from
+// far beyond the view, and are drawn besides the rows around it.
+bool SparseRowTransition(const ViewState& state) {
+    return state.rowTransitionActive && state.groupingLayoutTransition;
+}
 
 float LayoutTransitionProgress(const ViewState& state, bool active, LARGE_INTEGER started,
                                LARGE_INTEGER sampled = {}) {
@@ -8223,6 +8242,22 @@ float CurrentRowProgress(const ViewState& state) {
         LayoutTransitionProgress(state,true,state.rowTransitionStartedQpc) : state.rowTransitionPresentedProgress;
 }
 
+// A row or heading moves at most one view's height: past that its one end is
+// out of sight, and a longer way only makes it race through the view (a row
+// from far away would show on the last frame alone, as a jump). The end on
+// screen is kept. `oldTop` is the place in the window when the motion started.
+void LimitRowTravel(const ViewState& state, float oldTop, float& from, float& to) {
+    if (state.zoomLayoutTransition) return; // The viewport itself moves there.
+    RECT client{};
+    ViewClientRect(state, &client);
+    const float bottom = static_cast<float>(client.bottom);
+    const float limit = std::max(0.f, bottom - state.headerPx) + state.rowPx;
+    const float travel = to - from;
+    if (fabsf(travel) <= limit) return;
+    const bool startShown = oldTop + state.rowPx > state.headerPx && oldTop < bottom;
+    if (startShown) to = from + std::copysign(limit, travel);
+    else from = to - std::copysign(limit, travel);
+}
 RowVisual LayoutGroupHeader(const ViewState& state, size_t section, float progress,
                             bool sticky = true) {
     RowVisual visual;
@@ -8233,7 +8268,8 @@ RowVisual LayoutGroupHeader(const ViewState& state, size_t section, float progre
             state.groupHeaderMotion.end(), static_cast<int>(section),
             [](const GroupHeaderMotion& motion, int id) { return motion.sectionIndex < id; });
         if (it != state.groupHeaderMotion.end() && it->sectionIndex == static_cast<int>(section)) {
-            const float from = it->oldTop - RowTransitionScrollDelta(state);
+            float from = it->oldTop - RowTransitionScrollDelta(state);
+            LimitRowTravel(state, it->oldTop, from, visual.top);
             visual.top = from + (visual.top - from) * progress;
             if(it->oldHeight>=0.f) {
                 visual.height=it->oldHeight+(visual.height-it->oldHeight)*progress;
@@ -12682,6 +12718,12 @@ struct RelativeDateGroups {
         entry.groupKey = std::to_wstring(rank);
     }
 };
+// The order of groups. Keys that only compare equal (".TXT" and ".txt") are
+// still different groups: each one's items stay together, as one section.
+int CompareGroupKeys(const Entry& a, const Entry& b) {
+    const int order = StrCmpLogicalW(a.groupKey.c_str(), b.groupKey.c_str());
+    return order ? order : a.groupKey.compare(b.groupKey);
+}
 void ResolveDirectoryGroups(std::vector<Entry>& entries, const ShellGroupSpec& group,
                             std::map<std::wstring, std::wstring>& typeCache,
                             TabBackground& work, unsigned long long token) {
@@ -12779,7 +12821,7 @@ void ResolveDirectoryGroups(std::vector<Entry>& entries, const ShellGroupSpec& g
     const bool ascending = group.ascending != FALSE;
     SortEntriesByIndex(entries, [ascending](const Entry& a,
             const Entry& b) {
-        const int comparison = StrCmpLogicalW(a.groupKey.c_str(), b.groupKey.c_str());
+        const int comparison = CompareGroupKeys(a, b);
         return ascending ? comparison < 0 : comparison > 0;
     });
 }
@@ -17038,8 +17080,7 @@ void CaptureItemSnapshot(ViewState& state, DirectoryJob& snapshot) {
         // A Shell grouping choice can also change the sort key. Capture the
         // displayed geometry before either change; the worker maps identities
         // and the shared commit decides which layout transition to animate.
-        const auto captureRows = VisibleItemRows(state,
-            static_cast<float>(kRowTransitionOverscan));
+        const auto captureRows = PresentedRows(state);
         snapshot.oldViewport.reserve(captureRows.size());
         const float captureProgress = CurrentRowProgress(state);
         if (snapshot.groupingChanged || state.grouping.enabled)
@@ -19079,6 +19120,88 @@ int IndexedPathRow(const std::vector<Entry>& rows, const EntryPathIndex& index, 
     }
     return folded;
 }
+// The rows of a list that is replaced by a newer listing, and where each was in
+// the window, also the ones out of view: a row that comes into view with the
+// change starts from its real place.
+struct RowsBefore {
+    std::vector<Entry> entries; // Moved in when the list lets go of them.
+    EntryPathIndex index;
+    EntryPathUpdates updates;
+    std::vector<ViewState::GroupSection> sections;
+    float heading, header, scroll, rowPx, itemWidth;
+    int perRow;
+    bool grid;
+    // While the list still shows the old rows.
+    explicit RowsBefore(const ViewState& state)
+        : sections(state.sections), heading(GroupHeadingHeight(state)), header(state.headerPx), scroll(state.scrollNow),
+          rowPx(state.rowPx), itemWidth(state.itemWidth), perRow(std::max(1, state.itemsPerRow)), grid(state.gridView) {}
+    const ViewState::GroupSection* Section(int row) const {
+        const auto after = std::upper_bound(sections.begin(), sections.end(), row,
+            [](int value, const ViewState::GroupSection& section) { return value < section.first; });
+        return after == sections.begin() ? nullptr : &*std::prev(after);
+    }
+    void Place(int row, CapturedRow& capture) const {
+        const auto* section = Section(row);
+        const int at = section ? row - section->first : row;
+        const float fraction = section ? section->fraction : 1.f;
+        capture.oldIndex = row;
+        capture.oldTop = header - scroll + (section ? section->documentTop + heading : 0.f) +
+            static_cast<float>(at / perRow) * rowPx * fraction;
+        capture.oldHeight = rowPx * fraction;
+        capture.oldOpacity = fraction;
+        capture.oldLeft = grid ? static_cast<float>(at % perRow) * itemWidth : 0.f;
+        capture.oldWidth = itemWidth;
+    }
+    int Find(const std::wstring& path) const {
+        if (const auto renamed = updates.find(SelectionPathHash(path)); renamed != updates.end())
+            for (int row : renamed->second)
+                if (row >= 0 && static_cast<size_t>(row) < entries.size() && entries[size_t(row)].path == path) return row;
+        if (index.size() == entries.size()) return IndexedPathRow(entries, index, path);
+        // A list without an index is a short one (This PC).
+        if (entries.size() > kMaxDirectNativeSelectionItems) return -1;
+        for (size_t i = 0; i < entries.size(); ++i) if (entries[i].path == path) return static_cast<int>(i);
+        return -1;
+    }
+};
+// Every row on screen now: those around the view, and those still moving out of
+// it or into it. The sample a new transition starts from.
+std::vector<int> PresentedRows(const ViewState& state) {
+    auto rows = VisibleItemRows(state, static_cast<float>(kRowTransitionOverscan));
+    if (!state.rowTransitionActive) return rows;
+    RECT client{};
+    ViewClientRect(state, &client);
+    const float progress = CurrentRowProgress(state);
+    for (size_t i = 0; i < state.rowMotion.size(); ++i) {
+        const int row = state.groupingLayoutTransition ? state.rowMotion[i].newIndex : state.rowMotionFirst + static_cast<int>(i);
+        if (row < 0 || row >= state.total) continue;
+        const RowVisual visual = LayoutRowVisual(state, row, progress);
+        if (visual.top + visual.height > state.headerPx && visual.top < client.bottom) rows.push_back(row);
+    }
+    std::sort(rows.begin(), rows.end());
+    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    return rows;
+}
+// Adds the rows in view after the change that were out of the captured sample
+// before it. A row the old list did not hold stays out: it is a new item.
+// Returns whether a row seen before goes beyond the rows around the new view.
+bool CompleteRowCaptures(ViewState& state, std::vector<CapturedRow>& captures, const RowsBefore& before) {
+    std::unordered_set<int> captured;
+    for (const auto& capture : captures) if (capture.newIndex >= 0) captured.insert(capture.newIndex);
+    for (int row : VisibleItemRows(state, static_cast<float>(kRowTransitionOverscan))) {
+        if (row < 0 || static_cast<size_t>(row) >= state.entries.size() || captured.contains(row)) continue;
+        const int old = before.Find(state.entries[size_t(row)].path);
+        if (old < 0) continue;
+        CapturedRow capture;
+        before.Place(old, capture);
+        capture.newIndex = row;
+        capture.entry = state.entries[size_t(row)];
+        captures.push_back(std::move(capture));
+    }
+    const auto around = VisibleItemRows(state, static_cast<float>(VisibleRows(state)));
+    return std::any_of(captures.begin(), captures.end(), [&](const CapturedRow& capture) {
+        return capture.newIndex >= 0 && !std::binary_search(around.begin(), around.end(), capture.newIndex);
+    });
+}
 // consume: the presented child rows are discarded right after (a rebuild),
 // so their details move into the listings instead of being copied.
 void HarvestInlineTreeRows(ViewState& state, bool consume) {
@@ -19316,7 +19439,7 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
         // the moving rows start from.
         const float progress = CurrentRowProgress(state);
         headers = CaptureVisibleGroupHeaders(state, progress);
-        for (int i : VisibleItemRows(state, static_cast<float>(kRowTransitionOverscan))) {
+        for (int i : PresentedRows(state)) {
             if (i < 0 || static_cast<size_t>(i) >= state.entries.size()) continue;
             CapturedRow capture;
             capture.oldIndex = i;
@@ -20195,7 +20318,7 @@ void FillMillerPane(ViewState& state, ListPane& pane, ViewState::InlineTreeNode&
     if (relist) {
         const float progress = CurrentRowProgress(state);
         if (state.grouping.enabled || node.grouping.enabled) oldHeaders = CaptureVisibleGroupHeaders(state);
-        for (int i : VisibleItemRows(state, static_cast<float>(kRowTransitionOverscan))) {
+        for (int i : PresentedRows(state)) {
             CapturedRow capture;
             capture.oldIndex = i;
             const RowVisual visual = LayoutRowVisual(state, i, progress);
@@ -20250,8 +20373,10 @@ void FillMillerPane(ViewState& state, ListPane& pane, ViewState::InlineTreeNode&
     }
     if (!prepared)
         for (auto& row : rows) { row.treeDepth = depth; row.treeExpanded = false; }
-    RetireCachedEntries(state, state.entries);
-    state.entries.swap(rows);
+    RowsBefore before(state);
+    before.entries = std::exchange(state.entries, std::move(rows));
+    before.index = std::exchange(state.entryPathIndex, {});
+    before.updates = std::exchange(state.entryPathUpdates, {});
     state.typeSearchCandidates.Reset();
     state.total = int(state.entries.size());
     state.rootTotal = 0; // No row of a column > 0 is the native view's.
@@ -20272,7 +20397,6 @@ void FillMillerPane(ViewState& state, ListPane& pane, ViewState::InlineTreeNode&
             state.entryPathIndex.emplace_back(SelectionPathHash(state.entries[i].path), int(i));
         std::sort(state.entryPathIndex.begin(), state.entryPathIndex.end());
     }
-    state.entryPathUpdates.clear();
     // The immutable names model a lane reads (as a listing publishes one).
     state.presentationEntries = prepared ? node.presented : std::make_shared<const std::vector<Entry>>(state.entries);
     state.presentationModelFolder = state.folderPath;
@@ -20290,6 +20414,7 @@ void FillMillerPane(ViewState& state, ListPane& pane, ViewState::InlineTreeNode&
     // the open folder's commit stamps it, so the lane can use it whole.
     state.presentationModelGrouping = state.displayedGrouping;
     UpdateMillerBarRoom(state); // Its rows changed.
+    ClampScroll(state); // Before the motion starts: it keeps the place it started at.
     if (relist && (!oldViewport.empty() || !oldHeaders.empty())) {
         // Identities by path through the column's own index (bounded by the
         // captured viewport); a row that left keeps newIndex -1.
@@ -20319,9 +20444,12 @@ void FillMillerPane(ViewState& state, ListPane& pane, ViewState::InlineTreeNode&
         if (DiagnosticsEnabled())
             ModLog(L"[GPU miller] column %zu relist transition rows=%zu headers=%zu grouped=%d->%d", column,
                 oldViewport.size(), oldHeaders.size(), int(wasGrouped), int(state.grouping.enabled));
+        CompleteRowCaptures(state, oldViewport, before);
         StartGroupingTransition(state, std::move(oldViewport), std::move(oldHeaders), oldRowPx);
         }
     }
+    RetireCachedEntries(state, before.entries);
+    RetireCachedEntries(state, before.updates);
     if (!state.millerRevealPath.empty()) {
         if (const int row = MillerListRow(state, state.millerRevealPath); row >= 0) { CenterRow(state, row); ClampScroll(state); }
         if (node.loaded && !node.orderPending && node.received == node.request) state.millerRevealPath.clear();
@@ -21128,9 +21256,7 @@ void ReceiveInlineTreeResults(ViewState& state) {
                 metadata = true;
                 Entry& row = state.entries[size_t(GpuRowForNativePath(state, result.entries[i].path))];
                 Entry fresh = result.entries[i];
-                fresh.treeDepth = row.treeDepth; fresh.treeExpanded = row.treeExpanded;
-                fresh.treeEmpty = row.treeEmpty; fresh.treeError = row.treeError;
-                row = std::move(fresh);
+                ReplaceRowRecord(row, std::move(fresh));
             }
             if (metadata) {
                 // The folder's own records follow (its column, its index).
@@ -21341,10 +21467,7 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
                 size_t next = 0;
                 for (auto& row : state.entries) {
                     if (row.treeDepth || next >= incoming.size()) continue;
-                    Entry& fresh = incoming[next++];
-                    fresh.treeExpanded = row.treeExpanded; fresh.treeEmpty = row.treeEmpty;
-                    fresh.treeError = row.treeError;
-                    std::swap(row, fresh);
+                    ReplaceRowRecord(row, std::move(incoming[next++])); // The old record is freed with the listing.
                 }
             } else state.entries.swap(incoming);
         }
@@ -21443,8 +21566,31 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     const float capturedProgress = continuingRows ? LayoutTransitionProgress(state,true,
         state.rowTransitionStartedQpc,rebaseAt) :
         CurrentRowProgress(state);
-    if (continuingRows && state.groupingLayoutTransition && !oldHeaders.empty())
+    if (!oldHeaders.empty())
         oldHeaders = CaptureVisibleGroupHeaders(state,capturedProgress);
+    // The sample was taken with the request. Since then the list may have
+    // scrolled, or an expanded folder changed the rows: what is on screen now
+    // is what moves.
+    if (!oldViewport.empty() && incomingIndex.size() == incoming.size()) {
+        std::unordered_set<std::wstring> sampled;
+        for (auto& old : oldViewport) {
+            sampled.insert(old.entry.path);
+            if (old.oldIndex < 0 || old.oldIndex >= state.total || state.entries[size_t(old.oldIndex)].path != old.entry.path)
+                if (const int at = GpuRowForNativePath(state, old.entry.path); at >= 0) old.oldIndex = at;
+        }
+        for (int row : PresentedRows(state)) {
+            if (row < 0 || static_cast<size_t>(row) >= state.entries.size() || sampled.contains(state.entries[size_t(row)].path)) continue;
+            CapturedRow capture;
+            capture.oldIndex = row;
+            capture.newIndex = IndexedPathRow(incoming, incomingIndex, state.entries[size_t(row)].path);
+            capture.entry = state.entries[size_t(row)];
+            CaptureRowContext(state, row, capture);
+            capture.selected = ModelSelected(state, row);
+            oldViewport.push_back(std::move(capture));
+        }
+        std::stable_sort(oldViewport.begin(), oldViewport.end(),
+            [](const CapturedRow& a, const CapturedRow& b) { return a.oldIndex < b.oldIndex; });
+    }
     for (auto& old : oldViewport) {
         if (old.oldIndex < 0 || old.oldIndex >= state.total ||
             !SameEntryIdentity(old.entry, state.entries[old.oldIndex])) continue;
@@ -21476,12 +21622,13 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
         (!complete || (!state.sort.explicitOrder && !state.grouping.enabled));
     if (!stablePreviewAppend) ResetMouseGestureForNavigation(state);
     state.typeSearchCandidates.Reset();
+    RowsBefore before(state);
     state.entries.swap(incoming);
+    before.entries = std::move(incoming);
     // The lookup follows the full sorted row vector. A provisional viewport
     // preview remains noninteractive and never has a native-selection lookup.
-    state.entryPathIndex = std::move(incomingIndex);
-    RetireCachedEntries(state, state.entryPathUpdates);
-    RetireCachedEntries(state, incoming);
+    before.index = std::exchange(state.entryPathIndex, std::move(incomingIndex));
+    before.updates = std::exchange(state.entryPathUpdates, {});
     state.total = static_cast<int>(state.entries.size());
     state.rootTotal = grafted ? incomingRoots : state.total;
     if (grafted) {
@@ -21614,7 +21761,11 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
             reinterpret_cast<WPARAM>(state.nativeHwnd), 0) != FALSE;
     if (!instantInteraction && complete && error == ERROR_SUCCESS && state.loaded &&
         SameSort(state.displayedSort, state.sort)) {
-        if (groupingChanged || !state.sections.empty() || !oldHeaders.empty())
+        // Rows that go far, or a view that went elsewhere with them (a sort
+        // reveals its first row): each row moves from its own old place.
+        bool farMoves = !oldViewport.empty() && CompleteRowCaptures(state, oldViewport, before);
+        farMoves |= !oldViewport.empty() && (!viewportUnmoved || fabsf(state.scrollNow - before.scroll) >= .5f);
+        if (groupingChanged || !state.sections.empty() || !oldHeaders.empty() || farMoves)
             StartGroupingTransition(state, std::move(oldViewport),
                 std::move(oldHeaders), oldRowPx);
         else if (viewportUnmoved)
@@ -21628,6 +21779,8 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
                     static_cast<double>(state.disappearingRows.size())}});
         }
     }
+    RetireCachedEntries(state, before.entries);
+    RetireCachedEntries(state, before.updates);
     RetargetZebraExtent(state, previousZebraExtent);
     // Only a real changed-key move requests this reveal. Ordinary enrichment
     // and index shifts around insertions/deletions retain viewport ownership.
@@ -22984,12 +23137,11 @@ void StartGroupingTransition(ViewState& state,
     }
     auto newRows = VisibleItemRows(state,
         static_cast<float>(kRowTransitionOverscan));
-    if (presented) {
-        for (const auto& capture : captures)
-            if (capture.newIndex >= 0 && capture.newIndex < state.total) newRows.push_back(capture.newIndex);
-        std::sort(newRows.begin(), newRows.end());
-        newRows.erase(std::unique(newRows.begin(), newRows.end()), newRows.end());
-    }
+    // Rows that leave the view keep moving until they are out of it.
+    for (const auto& capture : captures)
+        if (capture.newIndex >= 0 && capture.newIndex < state.total) newRows.push_back(capture.newIndex);
+    std::sort(newRows.begin(), newRows.end());
+    newRows.erase(std::unique(newRows.begin(), newRows.end()), newRows.end());
     const bool removedRows = std::any_of(captures.begin(),captures.end(),
         [](const CapturedRow& row) { return row.newIndex < 0; });
     if (newRows.empty() && oldHeaders.empty() && state.sections.empty() && !removedRows) return;
@@ -23121,7 +23273,7 @@ ItemGeometry GhostItem(ViewState& state, const CapturedRow& old, float top, floa
 RowVisual LayoutRowMotionVisual(const ViewState& state, int index,
                           float progress) {
     const float row = static_cast<float>(state.rowPx);
-    const float targetTop = state.headerPx + DocumentRowTop(state, index) - state.scrollNow;
+    float targetTop = state.headerPx + DocumentRowTop(state, index) - state.scrollNow;
     const float height = DisplayRowHeight(state, index);
     if (!state.rowTransitionActive ||
         (!state.groupingLayoutTransition &&
@@ -23144,7 +23296,8 @@ RowVisual LayoutRowMotionVisual(const ViewState& state, int index,
     const RowMotion& motion = *motionPtr;
     // Movement belongs to document space. Scroll translates BOTH endpoints
     // by the full viewport delta, independently of the collapse's progress.
-    const float fromTop = motion.oldTop - RowTransitionScrollDelta(state);
+    float fromTop = motion.oldTop - RowTransitionScrollDelta(state);
+    LimitRowTravel(state, motion.oldTop, fromTop, targetTop);
     const float top = fromTop + (targetTop - fromTop) * progress;
     const float oldHeight = motion.entering ? 0.f : motion.oldHeight;
     const float opacity = state.groupingLayoutTransition ?
@@ -27508,7 +27661,7 @@ IconRecord* FindIconRecord(ViewState& state, const std::wstring& key,
 std::vector<int> VisibleDemandRows(const ViewState& state, float overscanRows) {
     const auto visible = VisibleItemRows(state, 0.f);
     auto rows = VisibleItemRows(state, overscanRows);
-    if (LiveLayoutTransition(state)) {
+    if (SparseRowTransition(state)) {
         for (const auto& motion : state.rowMotion) rows.push_back(motion.newIndex);
         std::sort(rows.begin(), rows.end());
         rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
@@ -32858,7 +33011,7 @@ void Paint(ViewState& state) {
         visibleItems.clear();
         for(const auto& item:state.modeComposition.items) if(item.key>=0) visibleItems.push_back(item.key);
     }
-    if (LiveLayoutTransition(state)) {
+    if (SparseRowTransition(state)) {
         for (const auto& motion : state.rowMotion) visibleItems.push_back(motion.newIndex);
         std::sort(visibleItems.begin(), visibleItems.end());
         visibleItems.erase(std::unique(visibleItems.begin(), visibleItems.end()), visibleItems.end());
@@ -53855,7 +54008,7 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
         const bool ascending = state.grouping.ascending != FALSE;
         std::stable_sort(fresh.begin(), fresh.end(), [ascending](
                 const Entry& a, const Entry& b) {
-            const int cmp = StrCmpLogicalW(a.groupKey.c_str(), b.groupKey.c_str());
+            const int cmp = CompareGroupKeys(a, b);
             return ascending ? cmp < 0 : cmp > 0;
         });
     }
@@ -53908,13 +54061,7 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
             // Values only, in place: the grafted children stay where they are.
             size_t next = 0;
             for (auto& row : state.entries)
-                if (!row.treeDepth) {
-                    // The graft's own fields stay with the presented row.
-                    Entry& value = fresh[next++];
-                    value.treeExpanded = row.treeExpanded; value.treeEmpty = row.treeEmpty;
-                    value.treeError = row.treeError;
-                    std::swap(row, value);
-                }
+                if (!row.treeDepth) ReplaceRowRecord(row, std::move(fresh[next++]));
         } else state.entries.swap(fresh);
         RetireCachedEntries(state,fresh);
     } else if (!unchanged) {

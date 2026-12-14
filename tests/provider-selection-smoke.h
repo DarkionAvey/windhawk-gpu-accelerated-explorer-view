@@ -102,7 +102,10 @@ struct Browser {
         if (travelLog) { RegisterTabOverlay(frame,frame,state.hwnd); registered=true; }
         Check(SetWindowSubclass(state.hwnd, +[](HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data)->LRESULT {
             if (message==kMsgNativeCatalog || message==kMsgReleaseShellNotify || message==kMsgThisPcRows ||
-                message==kMsgTreeFoldersChanged) return OverlayProc(hwnd,message,wp,lp);
+                message==kMsgTreeFoldersChanged ||
+                // Posted once until it is handled: lost here (a Shell call that runs its own
+                // message loop dispatches it), the folder would never be listed again.
+                message==kMsgFlushDirectoryChanges) return OverlayProc(hwnd,message,wp,lp);
             if (message == kMsgShellItemCreated) {
                 ++reinterpret_cast<Browser*>(data)->shellHints;
                 return OverlayProc(hwnd, message, wp, lp);
