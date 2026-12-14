@@ -58,6 +58,16 @@
   a file, ctrl+wheel zooming, change of dir contents, etc. So it is not just 
   implementing the feature, but actually fitting it in the grand design of the mod.
 
+## Windhawk submission rules
+
+The Windhawk mod checker rejects or flags these; keep the source clear of them.
+- One statement per line where a line would be long: never pack three or more
+  statements into one line of more than 150 characters (`tests/submission-lint.ps1` checks these rules before every regression run). Split them.
+- Do not use `WH_EDITING`, do not `#undef`/redefine Windhawk symbols
+  (`Wh_Log`, `Wh_GetIntSetting`, ...) and do not call `InternalWh_*` APIs.
+  Gate or wrap Windhawk calls with the mod's own names instead (logging goes
+  through `ModLog`, which checks the "Log verbosity" option and calls `Wh_Log`).
+
 ## Regression tests
 
 - When starting a new mod draft, wait for the user to review and explicitly

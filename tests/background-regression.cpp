@@ -26,6 +26,9 @@
 #include "layered-pixels-fixture.h"
 #include "view-state-fixture.h"
 #include "shell-windows-fixture.h"
+// Every mod log line reaches the selection-log capture, whatever the
+// "Log verbosity" setting (the mod gates ModLog on it in Explorer).
+#define ModLog Wh_Log
 #include GPU_OVERLAY_SOURCE
 // Only the mod's own repaint requests are recorded; test code calls USER directly.
 #undef InvalidateRect

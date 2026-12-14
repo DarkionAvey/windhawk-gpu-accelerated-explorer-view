@@ -53,6 +53,7 @@ try {
     $testDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
     if (![IO.Path]::IsPathRooted($SourceFile)) { $SourceFile = Join-Path (Split-Path -Parent $testDirectory) $SourceFile }
     $sourcePath = (Resolve-Path -LiteralPath $SourceFile).ProviderPath
+    & (Join-Path $PSScriptRoot 'submission-lint.ps1') -SourceFile $sourcePath
     $sourceVersion = Get-ModVersion $sourcePath
     Write-Output "Testing $sourcePath (version $sourceVersion)"
     $executable = Join-Path $outputDirectory 'background-regression.exe'

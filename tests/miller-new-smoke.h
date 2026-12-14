@@ -518,13 +518,17 @@ static void TestMillerCopyAsPath(const std::wstring& fixture) {
     const auto realOpen = reinterpret_cast<BOOL(WINAPI*)(HWND)>(GetProcAddress(user32, "OpenClipboard"));
     const auto realClose = reinterpret_cast<BOOL(WINAPI*)()>(GetProcAddress(user32, "CloseClipboard"));
     Check(realOpen && realClose, "user32's clipboard functions");
-    const auto text = [&] {
-        // PRECONDITION: a clipboard reader (clipboard history) has closed it again.
+    // PRECONDITION: a clipboard reader (clipboard history) has closed it again;
+    // it reads after every change, ours and the Shell's.
+    const auto awaitFree = [&] {
         const ULONGLONG since = GetTickCount64();
         bool free = false;
         while (!(free = realOpen(nullptr) != FALSE) && GetTickCount64() - since < 5000) Sleep(1);
         if (free) realClose();
         Check(free, "PRECONDITION: another program kept the clipboard open");
+    };
+    const auto text = [&] {
+        awaitFree();
         ComPtr<IDataObject> held;
         FORMATETC format{CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
         STGMEDIUM medium{};
@@ -552,8 +556,10 @@ static void TestMillerCopyAsPath(const std::wstring& fixture) {
         strip.Select(column, {name});
         if (!column) Check(SyncNativeSelection(s), "PRECONDITION: Explorer's list holds the selection");
         AwaitSelectionIdentities(s);
+        awaitFree();
         Check(SUCCEEDED(OleSetClipboard(nullptr)) && realOpen(nullptr) && EmptyClipboard() && realClose(),
             "PRECONDITION: empty the clipboard");
+        awaitFree();
         const auto [fileKey, handled] = press('C', true);
         Check(fileKey && handled, "Ctrl+Shift+C was not handled as a file command");
         const auto copied = text();
