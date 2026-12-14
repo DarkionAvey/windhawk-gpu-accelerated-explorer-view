@@ -117,16 +117,16 @@ static void TestStyleEvents(const std::wstring& fixture) {
     Check(bubble==RGB(0x18,0xA0,0x60) && alpha>0 && alpha<255 && ColorContrast(blend,bubble)>=4.5,
         "accent event missed the cached bubble or translucent contrasting glyph");
     const auto changed=probes();
-    const auto wheel=g_wheelLines.load();
+    const auto wheel=g_wheelLines.load(), chars=g_wheelChars.load();
     for(UINT action:{UINT(SPI_SETWHEELSCROLLLINES),UINT(SPI_SETWHEELSCROLLCHARS)}) {
         for(UINT lines:{0u,7u,UINT(WHEEL_PAGESCROLL)}) {
-            StyleFixture::wheel=lines;
+            StyleFixture::wheel=lines; StyleFixture::wheelChars=lines ? 11u : 12u;
             Check(SystemStyleChangeMask(WM_SETTINGCHANGE,action,0)==kStyleInput,"wheel setting is not an input change");
             for(auto* state:{&first,&second}) QueueStyleChange(*state,SystemStyleChangeMask(WM_SETTINGCHANGE,action,0));
-            Check(drain()==2 && g_wheelLines==lines && probes()==changed,"queued wheel refresh missed value or queried colors");
+            Check(drain()==2 && g_wheelLines==lines && g_wheelChars==StyleFixture::wheelChars && probes()==changed,"queued wheel refresh missed value or queried colors");
         }
     }
-    g_wheelLines=wheel;
+    g_wheelLines=wheel; g_wheelChars=chars;
     for(UINT action:{UINT(SPI_SETWORKAREA),UINT(SPI_SETWHEELSCROLLLINES)})
         SendMessageW(frame,WM_SETTINGCHANGE,action,0);
     SendMessageW(frame,WM_SETTINGCHANGE,0,reinterpret_cast<LPARAM>(L"Environment"));

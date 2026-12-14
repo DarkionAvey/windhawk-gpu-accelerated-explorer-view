@@ -147,7 +147,10 @@ static void TestMillerItemTipInLaterColumn(const std::wstring& fixture) {
             while(PeekMessageW(&message,s.hwnd,kMsgItemTipReady,kMsgItemTipReady,PM_REMOVE)) OverlayProc(message.hwnd,message.message,message.wParam,message.lParam);
             return !s.itemTip.token;
         },30000),"the tooltip lane never finished (hung)");
-        Check(s.itemTip.item==path && s.itemTip.name==L"x.txt","a file in a later Miller column shows no tooltip");
+        // The name as Windows shows it: without its extension when the user hides them.
+        SHFILEINFOW shown{};
+        Check(SHGetFileInfoW(path.c_str(),0,&shown,sizeof(shown),SHGFI_DISPLAYNAME)!=0,"PRECONDITION: Windows' name of x.txt");
+        Check(s.itemTip.item==path && s.itemTip.name==shown.szDisplayName,"a file in a later Miller column shows no tooltip");
         Check(IsWindow(s.itemTip.hwnd) && IsWindowVisible(s.itemTip.hwnd),"the tooltip window is not shown");
         HideItemTip(s);
     }

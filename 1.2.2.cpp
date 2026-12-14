@@ -370,6 +370,7 @@ struct Variables {
     std::optional<int> viewItemGap96, viewItemGapCompact96;
     std::optional<double> viewWheelLinesList, viewWheelLinesGrid; // Rows per wheel detent.
     std::optional<double> viewWheelPxList, viewWheelPxGrid; // Or px at 96 DPI ("10px"); one of each pair.
+    std::optional<double> viewWheelLinesHorizontal, viewWheelPxHorizontal; // The same for sideways scrolling.
     std::optional<double> globalAnimationDurationScale;
 };
 struct Document {
@@ -1126,14 +1127,17 @@ void CompileVariables(Document& document) {
             // What a wheel detent moves: rows without a unit (fractions
             // allowed, 0.1 to 100), or a distance in px at 96 DPI (1 to 2000).
             // Any other unit is invalid (Number rejects it).
-            else if (name == L"view-wheel-lines-list" || name == L"view-wheel-lines-grid") {
-                const bool list = name == L"view-wheel-lines-list";
+            else if (name == L"view-wheel-lines-list" || name == L"view-wheel-lines-grid" ||
+                     name == L"view-wheel-lines-horizontal") {
+                const bool list = name == L"view-wheel-lines-list", grid = name == L"view-wheel-lines-grid";
                 auto value = Parser::Trim(text);
                 const bool px = value.ends_with(L"px");
                 if (px) value.remove_suffix(2);
                 const double amount = Number(value);
-                auto& rows = list ? compiled.viewWheelLinesList : compiled.viewWheelLinesGrid;
-                auto& distance = list ? compiled.viewWheelPxList : compiled.viewWheelPxGrid;
+                auto& rows = list ? compiled.viewWheelLinesList : grid ? compiled.viewWheelLinesGrid :
+                    compiled.viewWheelLinesHorizontal;
+                auto& distance = list ? compiled.viewWheelPxList : grid ? compiled.viewWheelPxGrid :
+                    compiled.viewWheelPxHorizontal;
                 if (px) { distance = std::clamp(amount, 1., 2000.); rows.reset(); }
                 else { rows = std::clamp(amount, .1, 100.); distance.reset(); }
             }
@@ -1947,6 +1951,7 @@ std::atomic<bool> g_touchpadDirectManipulation{true};
 std::atomic<bool> g_touchpadSwipeNavigation{false};
 std::atomic<bool> g_doubleClickUp{true}, g_middleClickNewTab{true}, g_twoFingerContextMenu{true};
 std::atomic<UINT> g_wheelLines{3};
+std::atomic<UINT> g_wheelChars{3}; // Windows' horizontal counterpart of g_wheelLines.
 enum class ViewOption { GridOnly, AlwaysOn, AlwaysOff };
 std::atomic<ViewOption> g_filenameOnly{ViewOption::GridOnly};
 std::atomic<ViewOption> g_middleEllipsis{ViewOption::GridOnly};
@@ -2025,6 +2030,10 @@ std::atomic<double> g_wheelLinesList{-1.}, g_wheelLinesGrid{-1.};
 // The same variables given in px ("10px"): the distance a detent moves at
 // 96 DPI, scaled with the view's DPI; -1 when given in rows or not at all.
 std::atomic<double> g_wheelPxList{-1.}, g_wheelPxGrid{-1.};
+// Theme variable view-wheel-lines-horizontal: the same for sideways scrolling
+// (Details columns, Miller columns), in steps as wide as a row is high, or in
+// px; -1 keeps the built-in (the system's characters per detent, as steps).
+std::atomic<double> g_wheelLinesHorizontal{-1.}, g_wheelPxHorizontal{-1.};
 int EdgeMargin96(const std::atomic<int>& side) {
     const int value = side.load(std::memory_order_relaxed);
     return value >= 0 ? value : g_edgeMargin96.load(std::memory_order_relaxed);
@@ -10651,10 +10660,14 @@ void QueueStyleChange(ViewState& state, unsigned changes) {
 }
 
 void RefreshWheelSettings() {
-    UINT wheelLines = 3;
-    if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &wheelLines, 0) ||
-        (wheelLines != WHEEL_PAGESCROLL && wheelLines > 100)) wheelLines = 3;
-    g_wheelLines.store(wheelLines, std::memory_order_relaxed);
+    const auto refresh = [](UINT action, std::atomic<UINT>& setting) {
+        UINT count = 3;
+        if (!SystemParametersInfoW(action, 0, &count, 0) ||
+            (count != WHEEL_PAGESCROLL && count > 100)) count = 3;
+        setting.store(count, std::memory_order_relaxed);
+    };
+    refresh(SPI_GETWHEELSCROLLLINES, g_wheelLines);
+    refresh(SPI_GETWHEELSCROLLCHARS, g_wheelChars);
 }
 
 bool LoadSettings() {
@@ -10779,6 +10792,8 @@ bool LoadSettings() {
         g_wheelLinesGrid.store(variables.viewWheelLinesGrid.value_or(-1.));
         g_wheelPxList.store(variables.viewWheelPxList.value_or(-1.));
         g_wheelPxGrid.store(variables.viewWheelPxGrid.value_or(-1.));
+        g_wheelLinesHorizontal.store(variables.viewWheelLinesHorizontal.value_or(-1.));
+        g_wheelPxHorizontal.store(variables.viewWheelPxHorizontal.value_or(-1.));
         g_animationDurationScale.store(variables.globalAnimationDurationScale.value_or(1.0));
         observed.emplace(L"variables.view-edge-margin-start", g_edgeMarginStart96.load());
         observed.emplace(L"variables.view-edge-margin-end", g_edgeMarginEnd96.load());
@@ -10788,6 +10803,8 @@ bool LoadSettings() {
         observed.emplace(L"variables.view-wheel-lines-grid", std::to_wstring(g_wheelLinesGrid.load()));
         observed.emplace(L"variables.view-wheel-lines-list.px", std::to_wstring(g_wheelPxList.load()));
         observed.emplace(L"variables.view-wheel-lines-grid.px", std::to_wstring(g_wheelPxGrid.load()));
+        observed.emplace(L"variables.view-wheel-lines-horizontal", std::to_wstring(g_wheelLinesHorizontal.load()));
+        observed.emplace(L"variables.view-wheel-lines-horizontal.px", std::to_wstring(g_wheelPxHorizontal.load()));
         observed.emplace(L"variables.global-animation-duration-scale",
             std::to_wstring(g_animationDurationScale.load()));
     }
@@ -22451,15 +22468,23 @@ int VisibleRows(ViewState& state) {
 // the eye can follow the items from detent to detent. A theme's
 // view-wheel-lines-list/-grid sets the rows instead (fractions allowed), or
 // a distance in px ("10px", at 96 DPI, scaled with the view's DPI).
-float WheelTravel(ViewState& state, UINT lines) {
-    const double px = (state.gridView ? g_wheelPxGrid : g_wheelPxList).load(std::memory_order_relaxed);
+// Sideways, a detent moves the system's characters per notch, each as wide as
+// a row is high: with equal settings both axes move the same distance. A
+// theme sets it with view-wheel-lines-horizontal.
+float HorizontalScrollViewport(ViewState& state);
+float WheelTravel(ViewState& state, bool horizontal = false) {
+    const auto pick = [&](const auto& list, const auto& grid, const auto& sideways) {
+        return (horizontal ? sideways : state.gridView ? grid : list).load(std::memory_order_relaxed);
+    };
+    const double px = pick(g_wheelPxList, g_wheelPxGrid, g_wheelPxHorizontal);
     if (px > 0.) return static_cast<float>(px * ViewDpi(state) / 96.);
     const float row = std::max(1.f, static_cast<float>(state.rowPx));
-    const double themed = (state.gridView ? g_wheelLinesGrid : g_wheelLinesList).load(std::memory_order_relaxed);
+    const double themed = pick(g_wheelLinesList, g_wheelLinesGrid, g_wheelLinesHorizontal);
     if (themed > 0.) return static_cast<float>(themed) * row;
+    const UINT lines = (horizontal ? g_wheelChars : g_wheelLines).load(std::memory_order_relaxed);
     if (!lines) return 0.f; // Windows' "0 lines per notch": the wheel does not scroll.
     if (state.gridView) return row;
-    const float view = static_cast<float>(std::max(1, ViewHeight(state)));
+    const float view = std::max(1.f, horizontal ? HorizontalScrollViewport(state) : static_cast<float>(ViewHeight(state)));
     const float rows = lines == WHEEL_PAGESCROLL ? std::floor(view / row) - 1.f :
         static_cast<float>(std::min(lines, 100u));
     return std::max(1.f, rows) * row;
@@ -28470,12 +28495,17 @@ void DrawScrollbar(ViewState& state, const ScrollbarGeometry& bar,
 
 // The horizontal scroll's range: Details columns past the viewport, or the
 // Miller strip past the view's whole width.
+bool MillerStripScrolls(const ViewState& state) {
+    return MillerLayout(state) && !state.miller.columns.empty() && !state.listClient;
+}
+float HorizontalScrollViewport(ViewState& state) {
+    if (!MillerStripScrolls(state)) return ListViewportWidth(state);
+    RECT full{}; FullClientRect(state, &full);
+    return float(full.right - full.left);
+}
 float HorizontalScrollLimit(ViewState& state) {
-    if (MillerLayout(state) && !state.miller.columns.empty() && !state.listClient) {
-        RECT full{}; FullClientRect(state, &full);
-        return std::max(0.f, state.miller.stripWidth - float(full.right - full.left));
-    }
-    return std::max(0.f, state.columnContentWidth - ListViewportWidth(state));
+    return std::max(0.f, (MillerStripScrolls(state) ? state.miller.stripWidth : state.columnContentWidth) -
+        HorizontalScrollViewport(state));
 }
 void SetHorizontalScroll(ViewState& state, float next) {
     if (!std::isfinite(next)) return;
@@ -28488,8 +28518,11 @@ void SetHorizontalScroll(ViewState& state, float next) {
     StopKeyboardSelectionAnimation(state);
     const float maximum = HorizontalScrollLimit(state);
     state.horizontalAnimating = false; // Direct manipulation wins over track easing.
+    const float before = state.horizontalScroll;
     state.horizontalScroll = std::clamp(next, 0.f, maximum);
     state.horizontalTarget = state.horizontalScroll;
+    // A resting pointer is now over another Miller column (SetScrollImmediate).
+    if (fabsf(state.horizontalScroll - before) > .01f) RefreshHoverUnderCursor(state);
     RepositionRenameEdit(state);
     // The text layout cache validates its own available-width key. Avoid
     // emptying it every frame while a high-refresh touchpad pan is running.
@@ -28498,7 +28531,7 @@ void SetHorizontalScroll(ViewState& state, float next) {
 
 bool AdvanceHorizontalTrack(ViewState& state);
 
-// Track clicks share the same DWM-paced frame worker as vertical scrolling.
+// Track clicks and the wheel share the same DWM-paced frame worker as vertical scrolling.
 // Horizontal thumb drags and touchpad pans call SetHorizontalScroll directly.
 void AnimateHorizontalTrackTo(ViewState& state, float next, bool transition) {
     if (!std::isfinite(next)) return;
@@ -28544,8 +28577,27 @@ bool AdvanceHorizontalTrack(ViewState& state) {
         state.horizontalScroll = state.horizontalTarget;
         state.horizontalAnimating = false;
     }
+    RefreshHoverUnderCursor(state);
     RepositionRenameEdit(state);
     return true;
+}
+// One wheel message on either axis, positive toward the document's end. Turns
+// add up on the target, so fast notches during the easing lose no distance;
+// a high-resolution wheel's partial detent moves its share.
+void ScrollByWheel(ViewState& state, int delta, bool horizontal) {
+    std::optional<StripScope> strip;
+    if (horizontal) strip.emplace(state); // A Miller column's wheel moves the strip.
+    AdvanceRowHeight(state, true);
+    const float travel = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * WheelTravel(state, horizontal);
+    const float from = horizontal ? state.horizontalTarget : state.scrollTarget;
+    const float target = std::clamp(from + travel, 0.f, horizontal ? HorizontalScrollLimit(state) : MaxScrollPx(state));
+    if (g_perf.load(std::memory_order_relaxed))
+        ModLog(L"[GPU scroll] wheel delta=%d horizontal=%d from=%.1f to=%.1f view=%d row=%.1f", delta, int(horizontal),
+            from, target, ViewHeight(state), double(state.rowPx));
+    if (horizontal) AnimateHorizontalTrackTo(state, target);
+    else MoveScroll(state, target);
+    QueueVisibleDataFrame(state);
+    Redraw(state);
 }
 float ScrollTrackTarget(const ScrollbarGeometry& bar, float pointer) {
     return ScrollFractionAt(bar, pointer, bar.thumbLength * .5f) * bar.scrollRange;
@@ -50381,10 +50433,8 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_MOUSEHWHEEL:
         if (s) DiscardCompletedMouseClick(*s);
         if (s && (s->columnsView || MillerLayout(*s))) {
-            const float change = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) /
-                WHEEL_DELTA * Scale96(54, DpiOf(hwnd));
-            SetHorizontalScroll(*s, s->horizontalScroll +
-                (s->rtlLayout ? -change : change));
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam); // Positive: physically right.
+            ScrollByWheel(*s, s->rtlLayout ? -delta : delta, true);
         }
         return 0;
     case WM_MOUSEWHEEL:
@@ -50395,14 +50445,17 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if ((s->manipulationFrameActive && s->touchpadPinching) ||
                 (s->touch.active && s->touchpadPinching)) return 0;
             const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            if ((GetKeyState(VK_SHIFT) & 0x8000) && (s->columnsView || MillerLayout(*s))) {
-                SetHorizontalScroll(*s, s->horizontalScroll -
-                    static_cast<float>(delta) / WHEEL_DELTA *
-                    Scale96(54, DpiOf(hwnd)));
+            const bool control = (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) || (GetKeyState(VK_CONTROL) & 0x8000);
+            const bool shift = (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) || (GetKeyState(VK_SHIFT) & 0x8000);
+            // Shift, or the pointer on the horizontal bar, turns the wheel
+            // sideways: down goes toward the last column in either direction.
+            POINT pointer{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if ((s->columnsView || MillerLayout(*s)) && (shift ||
+                (!control && ScreenToList(*s, pointer) && OnHorizontalBar(*s, pointer.x, pointer.y)))) {
+                ScrollByWheel(*s, -delta, true);
                 return 0;
             }
-            if ((GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) ||
-                (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (control) {
                 // Keep selection visible while changing row height and font size.
                 s->wheelRemainder += delta;
                 const int steps = s->wheelRemainder / WHEEL_DELTA;
@@ -50429,19 +50482,10 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     }
                 } else if (delta) ScheduleZoomAutoRefit(*s, false);
             } else {
-                AdvanceRowHeight(*s, true);
-                const UINT lines = g_wheelLines.load(std::memory_order_relaxed);
                 // Standard Win32 wheel support remains. This path does not
                 // attempt to intercept precision touchpad gestures handled by
-                // Explorer or its compositor. A detent moves WheelTravel at
-                // once; a high-resolution wheel's partial detent, its share.
-                const float travel = -static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * WheelTravel(*s, lines);
-                const float target = std::clamp(s->scrollTarget + travel, 0.f, MaxScrollPx(*s));
-                if (g_perf.load(std::memory_order_relaxed))
-                    ModLog(L"[GPU scroll] wheel delta=%d from=%.1f to=%.1f view=%d row=%.1f", int(delta), s->scrollTarget, target, ViewHeight(*s), double(s->rowPx));
-                MoveScroll(*s, target);
-                QueueVisibleDataFrame(*s);
-                Redraw(*s);
+                // Explorer or its compositor.
+                ScrollByWheel(*s, -delta, false);
             }
         }
         return 0;

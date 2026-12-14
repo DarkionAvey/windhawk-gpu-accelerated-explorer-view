@@ -1,6 +1,10 @@
  # Changelog
 
 ## 1.2.2
+- **ADDED** Turning the mouse wheel over the horizontal scroll bar now scrolls sideways.
+- **ADDED** Themes can set how far one wheel notch scrolls sideways with `view-wheel-lines-horizontal`, in steps or in pixels.
+
+- **IMPROVED** Scrolling sideways with Shift+wheel or a tilting wheel is now as smooth as scrolling up and down. One notch follows Windows' horizontal scrolling setting and, by default, moves the same distance as a vertical notch. This is farther than before.
 - **IMPROVED** Explorer no longer reads Windows' symbol files again at every start with the mod on. They are read once after a Windows update, then remembered.
 - **IMPROVED** **New** in a folder's menu now appears only in tabs that show the mod's view. Before, it was also added in tabs that show Explorer's own view and on the desktop.
 - **IMPROVED** Bug reports no longer ask for logs. **Log verbosity** is now described as a setting for developers.

@@ -638,6 +638,11 @@ static void TestThemeVariables() {
     const auto wheelUnit=variables(LR"(<variables view-wheel-lines-list="10em" view-wheel-lines-grid="3pt" />)");
     Check(!wheelUnit.viewWheelLinesList && !wheelUnit.viewWheelPxList && !wheelUnit.viewWheelLinesGrid &&
         !wheelUnit.viewWheelPxGrid,"a wheel lines unit other than px was accepted");
+    const auto sideways=variables(LR"(<variables view-wheel-lines-horizontal="0.5" view-wheel-lines-list="2" />)");
+    Check(sideways.viewWheelLinesHorizontal==.5 && sideways.viewWheelLinesList==2. && !sideways.viewWheelLinesGrid &&
+        !sideways.viewWheelPxHorizontal,"the sideways wheel variable was not read on its own");
+    const auto sidewaysPx=variables(LR"(<variables view-wheel-lines-horizontal="9000px" />)");
+    Check(sidewaysPx.viewWheelPxHorizontal==2000. && !sidewaysPx.viewWheelLinesHorizontal,"sideways wheel px were not limited to 1 to 2000");
     const auto recovered=variables(LR"(<theme><variables view-edge-margin-start="12px" broken=unquoted view-edge-margin-end="6px" />)");
     Check(recovered.viewEdgeMarginStart96==12 && recovered.viewEdgeMarginEnd96==6,"recovery lost intact variables");
 

@@ -227,7 +227,7 @@ static void TestUserOptions() {
     const auto family=ConfiguredFontFamily(); const auto placement=g_folderPlacement.load();
     const auto middle=g_middleEllipsis.load(),filename=g_filenameOnly.load();
     const auto antialiasing=g_textAntialiasing.load();
-    const auto rgb=g_selectionRgb.load(); const auto wheel=g_wheelLines.load();
+    const auto rgb=g_selectionRgb.load(); const auto wheel=g_wheelLines.load(), wheelChars=g_wheelChars.load();
     const bool accent=g_dynamicAccent.load(); const bool zoomChangesView=g_zoomChangesView.load();
     struct Restore {
         std::vector<std::function<void()>>& callbacks; std::function<void()> strings;
@@ -236,7 +236,7 @@ static void TestUserOptions() {
         AcquireSRWLockExclusive(&g_fontFamilyLock); g_fontFamily=family; ReleaseSRWLockExclusive(&g_fontFamilyLock);
         g_folderPlacement=placement; g_middleEllipsis=middle; g_filenameOnly=filename;
         g_textAntialiasing=antialiasing; ++g_textRenderingRevision;
-        g_selectionRgb=rgb; g_dynamicAccent=accent; g_wheelLines=wheel; g_zoomChangesView=zoomChangesView;
+        g_selectionRgb=rgb; g_dynamicAccent=accent; g_wheelLines=wheel; g_wheelChars=wheelChars; g_zoomChangesView=zoomChangesView;
     }};
     SettingsFixture::reads.clear(); SettingsFixture::values=&values; LoadSettings();
     Check(SettingsFixture::reads.size()==schema.size(),"an exposed option is not loaded");
@@ -360,7 +360,11 @@ static void TestUserOptions() {
         Check(g_wheelLines==WHEEL_PAGESCROLL,"page-scroll sentinel rejected");
         StyleFixture::wheel=0; LoadSettings(); Check(g_wheelLines==0,"disabled wheel scrolling rejected");
         StyleFixture::wheel=UINT_MAX-1; LoadSettings(); Check(g_wheelLines==3,"unusable wheel metric accepted");
-        StyleFixture::failSystem=true; LoadSettings(); Check(g_wheelLines==3,"failed wheel lookup retained old value");
+        StyleFixture::wheelChars=8; LoadSettings(); Check(g_wheelChars==8 && g_wheelLines==3,"horizontal wheel setting was not read on its own");
+        StyleFixture::wheelChars=0; LoadSettings(); Check(g_wheelChars==0,"disabled horizontal wheel scrolling rejected");
+        StyleFixture::wheelChars=UINT_MAX-1; LoadSettings(); Check(g_wheelChars==3,"unusable horizontal wheel metric accepted");
+        StyleFixture::wheelChars=8;
+        StyleFixture::failSystem=true; LoadSettings(); Check(g_wheelLines==3 && g_wheelChars==3,"failed wheel lookup retained old value");
     }
     values=schema; LoadSettings(); TestOptionConsumers(set);
     Check(!SettingsFixture::strings,"settings string ownership leaked");

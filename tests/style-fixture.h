@@ -19,7 +19,7 @@ inline std::atomic<COLORREF> workerAccent{0};
 inline std::atomic<unsigned> workerAccentReads{0};
 inline bool PaletteWorker() {const auto owner=paletteOwner.load(); return owner && owner!=GetCurrentThreadId();}
 inline thread_local bool enabled=false, highContrast=false, failApp=false, failSystem=false;
-inline thread_local UINT dpi=96, wheel=3;
+inline thread_local UINT dpi=96, wheel=3, wheelChars=3;
 inline thread_local unsigned activations=0, fontQueries=0, fillQueries=0;
 inline thread_local unsigned themeQueries=0, systemColorQueries=0, accentQueries=0;
 inline thread_local unsigned visibilityQueries=0;
@@ -118,12 +118,13 @@ inline BOOL Parameters(UINT action,void* value) {
     } else if(action==SPI_GETNONCLIENTMETRICS) {
         static_cast<NONCLIENTMETRICSW*>(value)->lfMessageFont=systemFont;
     } else if(action==SPI_GETWHEELSCROLLLINES) *static_cast<UINT*>(value)=wheel;
+    else if(action==SPI_GETWHEELSCROLLCHARS) *static_cast<UINT*>(value)=wheelChars;
     else return FALSE;
     return !failSystem;
 }
 inline BOOL WINAPI System(UINT action,UINT param,void* value,UINT flags) {
     return enabled && (action==SPI_GETHIGHCONTRAST || action==SPI_GETNONCLIENTMETRICS ||
-        action==SPI_GETWHEELSCROLLLINES) ? Parameters(action,value) :
+        action==SPI_GETWHEELSCROLLLINES || action==SPI_GETWHEELSCROLLCHARS) ? Parameters(action,value) :
         ::SystemParametersInfoW(action,param,value,flags);
 }
 inline BOOL WINAPI SystemDpi(UINT action,UINT param,void* value,UINT flags,UINT density) {
@@ -174,7 +175,7 @@ inline HRESULT WINAPI Activate(HSTRING name,IInspectable** value) {
     static AppColors instance; *value=&instance; return S_OK;
 }
 struct Session {
-    Session() {enabled=true; highContrast=failApp=failSystem=false; dpi=96; wheel=3;
+    Session() {enabled=true; highContrast=failApp=failSystem=false; dpi=96; wheel=wheelChars=3;
         activations=fontQueries=fillQueries=0; accentStatus=S_OK; accent=0xFF0078D7;
         themeQueries=systemColorQueries=accentQueries=0;
         visibilityQueries=clickQueries=0; showHidden=showProtected=singleClick=newWindow=iconsOnly=false;

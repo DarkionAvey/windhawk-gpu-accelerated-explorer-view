@@ -2114,6 +2114,7 @@ static void TestPreviewInput() {
 #include "long-path-smoke.h"
 #include "viewport-top-smoke.h"
 #include "miller-arrow-smoke.h"
+#include "horizontal-wheel-smoke.h"
 #include "submission-audit-smoke.h"
 #include "column-divider-smoke.h"
 #include "regression-manifest.h"
