@@ -217,10 +217,23 @@ static void TestTypeSearchInput(const std::wstring& fixture) {
     Check(Eventually([&] {live.Pump(); return state.typeSearch.empty();}),"native type-search timeout did not clear the query");
     Check(!OverlayKeyboardTarget(space),"idle Space no longer belongs to native preview extensions");
     Check(!OverlayKeyboardTarget(back),"idle Backspace no longer belongs to native navigation");
-    TypeToSelect(state,L'A');
+    // A search that matches nothing from its first letter starts over at once:
+    // "Bold" finds nothing, and "Pr" typed right after finds Program.
+    for(const wchar_t* p=L"Bold";*p;++p) TypeToSelect(state,*p);
+    Check(state.typeSearch.size()<=1,"a search matching nothing from its first letter kept its text");
+    TypeToSelect(state,L'P'); TypeToSelect(state,L'r');
+    Check(state.typeSearch==L"Pr" && state.entries[size_t(state.selected)].name==L"Program files.txt",
+        "a search after a cold miss waited for the timeout");
+    // A letter failing after a match keeps the text, so Backspace returns.
+    TypeToSelect(state,L'z');
+    Check(state.typeSearch==L"Prz","a failed letter after a match dropped the search");
+    TypeToSelect(state,L'\b');
+    Check(state.typeSearch==L"Pr","Backspace after a failed letter did not return to the match");
+    ClearTypeSearch(state);
+    TypeToSelect(state,L'Z');
     for(wchar_t ch:std::wstring(L"\U0001F600")) TypeToSelect(state,ch);
     TypeToSelect(state,L'\b');
-    Check(state.typeSearch==L"A","search Backspace left an orphaned emoji surrogate");
+    Check(state.typeSearch==L"Z","search Backspace left an orphaned emoji surrogate");
     ClearTypeSearch(state);
     g_dispatchOriginal=original;
     std::cout<<"PASS: Windows-translated Space routing, incremental whitespace/punctuation matching and real timeout\n";

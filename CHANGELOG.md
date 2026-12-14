@@ -25,6 +25,7 @@
 - **FIXED** The rename box now starts with the same name Explorer would show, so renaming can no longer remove a file's extension when the extension setting changed.
 - **FIXED** New in a Miller column whose folder was moved or went offline created the item in the first column's folder instead.
 - **FIXED** A folder's preview could stay out of date after its contents changed while the view showed no previews.
+- **FIXED** Type to select: after a search that matched nothing from its first letter, the next letters were ignored until the search timed out.
 
 ## 1.1.41
 - **ADDED** With "Single-click to open an item (point to select)" on, resting the mouse on an item selects it, as in Explorer. This now works in expanded folders and Miller columns too. In Miller columns the selected folder opens, as with the arrow keys. Holding Ctrl or Shift leaves the selection as it is.
