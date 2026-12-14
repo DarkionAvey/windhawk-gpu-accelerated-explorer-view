@@ -67,6 +67,10 @@ The Windhawk mod checker rejects or flags these; keep the source clear of them.
   (`Wh_Log`, `Wh_GetIntSetting`, ...) and do not call `InternalWh_*` APIs.
   Gate or wrap Windhawk calls with the mod's own names instead (logging goes
   through `ModLog`, which checks the "Log verbosity" option and calls `Wh_Log`).
+- Never refer to files of this repository (`docs/`, `tests/`, `tools/`, probe or
+  test file names) in the mod source. The Windhawk repository does not have them.
+  Write the facts the code relies on in the comment itself, briefly.
+  Links in the README and setting descriptions are allowed.
 
 ## Regression tests
 

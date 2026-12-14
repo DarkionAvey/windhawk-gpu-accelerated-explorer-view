@@ -1,5 +1,21 @@
  # Changelog
 
+## 1.2.2
+- **IMPROVED** Explorer no longer reads Windows' symbol files again at every start with the mod on. They are read once after a Windows update, then remembered.
+- **IMPROVED** **New** in a folder's menu now appears only in tabs that show the mod's view. Before, it was also added in tabs that show Explorer's own view and on the desktop.
+- **IMPROVED** Bug reports no longer ask for logs. **Log verbosity** is now described as a setting for developers.
+- **IMPROVED** The README now shows Miller columns, expandable folders and right-button drag.
+- **IMPROVED** The README now tells what Sort by and Group by in a Miller column save, and where.
+
+- **FIXED** Paste could put in what you copied earlier when the Copy or Cut just before it did not complete, for example when you clicked another item while files in an expanded folder were still loading. Paste now does nothing until you copy again.
+- **FIXED** Paste could run before its Copy, or the Copy could be lost, when the expanded folder was listed again in between.
+- **FIXED** Memory used for New in Miller columns grew with each tab, and was freed while Windows could still be using it.
+- **FIXED** Closing a tab or disabling the mod now releases the last menu opened in a Miller column.
+- **FIXED** Disabling or updating the mod could stay at "Uninitializing..." until Explorer was restarted, after you had right-clicked a folder in a tab that was still open. The new version could then not start. If this happens while you update from an older version, restart Explorer once.
+- **FIXED** Disabling or updating the mod could wait until you closed an open menu. The menu now closes by itself.
+- **FIXED** With Log verbosity on, disabling the mod just after Explorer started could wait until you closed the missing functions message.
+- **FIXED** Disabling the mod now releases everything it loaded for the command bar and for menus in expanded folders.
+
 ## 1.1.42
 - **ADDED** The theme variables `view-wheel-lines-list` and `view-wheel-lines-grid` also take a distance in pixels, for example `10px` scrolls 10 pixels per mouse wheel notch. A number without a unit is still rows.
 

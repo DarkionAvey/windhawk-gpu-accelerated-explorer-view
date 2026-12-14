@@ -14,15 +14,17 @@ A Windhawk mod for Windows 11 Explorer with GPU rendering for smooth animations 
 - Less likely to break in future Windows updates since it does not modify the default views of explorer but recreates them
 
 ## Features
+- **Expandable Folders** — Unfold a folder right inside the list and watch its files spring into place. 
 - **Adjustable Item Height** — Smooth zooming with Ctrl+mouse wheel or pinch gestures.
 - **Custom Fonts** — Personalize the appearance with your preferred fonts.
 - **Animated Selection & Hover States** — Smooth visual transitions, including a dedicated selection style for file names only.
 - **Smooth Scrolling** — Fluid scrolling for a more responsive browsing experience.
+- **Right-button drag** — Drag with the right mouse button, drop, and choose: copy, move or create a shortcut.
 - **Touch support** — Multi touch support with modern interactions.
 - **Seamless View Switching** — You can easily switch between the modded and native views directly from the Explorer window.
 - **Detailed Tooltips** — Includes all available file properties such as dimensions, bitrate, comments and tags.
-
-See the [theming guide](https://github.com/DarkionAvey/windhawk-gpu-accelerated-explorer-view/blob/main/THEMING.md) for XML theme instructions.
+- **Miller Columns** — Open a folder and the next one slides in right beside it. Glide through your whole folder tree in one sweeping view.
+- **Advanced themes** — Apply custom background gradients and borders to various elements. See the [theming guide](https://github.com/DarkionAvey/windhawk-gpu-accelerated-explorer-view/blob/main/THEMING.md) for XML theme instructions.
 
 ## Touch gestures
 - Swipe horizontally with one finger to start marquee selection. 
@@ -32,9 +34,12 @@ See the [theming guide](https://github.com/DarkionAvey/windhawk-gpu-accelerated-
 - To drag files: press and hold an item, then move your finger. Lift to drop.
 - The scrollbars remain large and easy to drag (even if they appear small, their trigger area remains comfortably large)
 
+## Good to know
+- **New in folder menus** — In tabs that show the mod's view, the context menu of a folder also has **New**. It creates the item inside that folder. Other tabs and the desktop keep Windows' own menu.
+- **Sort by and Group by in a Miller column** — A column is Explorer's view of that folder, shown beside its parent. When you choose **Sort by** or **Group by** in a column's menu, the choice is saved for that folder, as Explorer does for the same command. 
+
 ## Report bugs
-Report bugs in the mod's main repository [Here](https://github.com/DarkionAvey/windhawk-gpu-accelerated-explorer-view/issues). 
-Set **Log verbosity** to 1 (or 2, which leaves out the long pipeline trace) when reproducing a bug and include Windhawk's log in the report. Note: logs include file names and paths; scramble the file names before submitting the logs if you wish.
+Report bugs in the mod's main repository [Here](https://github.com/DarkionAvey/windhawk-gpu-accelerated-explorer-view/issues). Describe what you did and what you saw; a screenshot or a short video helps.
 
 
 

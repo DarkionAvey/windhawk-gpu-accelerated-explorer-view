@@ -34,7 +34,7 @@ static void TestWindowsAccent() {
     const COLORREF sentinel = RGB(1,2,3);
     // UI-thread path: a fresh process with no accent read yet.
     g_systemAccent = CLR_INVALID; g_selectionRgb = sentinel;
-    RefreshThemeColor();
+    RefreshAccentForTest();
     Check(g_selectionRgb == expected, "selection accent differs from the Windows accent");
     // Settings-load path on a thread with no COM/WinRT initialization: the
     // accent comes from UISettings when Windows allows activation there, and
@@ -44,7 +44,7 @@ static void TestWindowsAccent() {
     std::thread raw([&] {
         COLORREF ignored = CLR_INVALID;
         WindowsAccentForTest(ignored, &threadActivation);
-        RefreshThemeColor();
+        RefreshAccentForTest();
     });
     raw.join();
     Check(g_selectionRgb == expected, "settings thread replaced the Windows accent");

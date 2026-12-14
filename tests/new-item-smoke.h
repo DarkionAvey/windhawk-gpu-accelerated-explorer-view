@@ -198,7 +198,9 @@ static void TestNewItemFolderMenu(const std::wstring& fixture, bool nested) {
     const auto popup = std::exchange(g_defViewPopupOriginal, +[](void*, IUnknown* menu, UINT, POINT, int) -> HRESULT {
         shown.Reset(); if (menu) menu->QueryInterface(IID_PPV_ARGS(&shown)); return S_OK; });
     struct Restore { decltype(popup) value; ~Restore() { g_defViewPopupOriginal = value; shown.Reset(); } } restore{popup};
-    alignas(16) static char defView;
+    // The view the hook is called on: Explorer's own, bound to the tab.
+    ComPtr<IShellView> defView;
+    Check(SUCCEEDED(s.folderView.As(&defView)), "Explorer's view");
     const auto itemMenu = [&](const std::wstring& relative) {
         live.SelectOnly({relative.c_str()});
         Check(SyncNativeSelection(s), "menu selection");
@@ -208,7 +210,7 @@ static void TestNewItemFolderMenu(const std::wstring& fixture, bool nested) {
             // Explorer builds the menu inside the mod's request for this tab.
             const InlineMenuRequest previous = t_inlineMenuRequest;
             t_inlineMenuRequest = InlineMenuRequest{s.hwnd, s.lifetimeToken};
-            Check(InlineMenuOwner(&defView) == &s && SUCCEEDED(InlineSelectionViewObject(s, IID_PPV_ARGS(&menu))),
+            Check(InlineMenuOwner(defView.Get()) == &s && SUCCEEDED(InlineSelectionViewObject(s, IID_PPV_ARGS(&menu))),
                 "nested item menu");
             t_inlineMenuRequest = previous;
         } else {
@@ -217,7 +219,7 @@ static void TestNewItemFolderMenu(const std::wstring& fixture, bool nested) {
                 SUCCEEDED(view->GetItemObject(SVGIO_SELECTION, IID_PPV_ARGS(&menu))), "Explorer's item menu");
         }
         IUnknown_SetSite(menu.Get(), s.folderView.Get());
-        Check(SUCCEEDED(DefViewPopupHook(&defView, menu.Get(), 0, {}, 0)) && shown, "the item menu was not shown");
+        Check(SUCCEEDED(DefViewPopupHook(defView.Get(), menu.Get(), 0, {}, 0)) && shown, "the item menu was not shown");
         return std::pair{menu, shown};
     };
     {

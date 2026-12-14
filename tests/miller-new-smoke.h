@@ -49,7 +49,7 @@ struct NewMenuOriginal {
 
 // New follows the Miller column in use: the folder answered for column 0's
 // folder is the active column's (and none while column 0 is in use, or for
-// another folder), the tab keeps one copy of each folder it gives, and the
+// another folder), the mod keeps one copy of each folder it gives, and the
 // Shell's New menu initialized with the window's folder creates in that column.
 static void TestMillerNewTarget(const std::wstring& fixture) {
     using namespace MillerNew;
@@ -73,7 +73,7 @@ static void TestMillerNewTarget(const std::wstring& fixture) {
         const SharedPidl first = MillerNewFolderFor(root.get(), L"test");
         Check(SamePath(PathOf(first.get()), alpha), "New was not given the active column's folder");
         const SharedPidl again = MillerNewFolderFor(root.get(), L"test");
-        Check(again.get() == first.get() && s.newMenuFolders.size() == 1, "the tab did not keep one copy of the folder it gave");
+        Check(again.get() == first.get(), "the mod did not keep one copy of the folder it gave");
         const auto inRoot = NewItemFixture::Children(strip.live.root), inAlpha = NewItemFixture::Children(alpha);
         NewFolderFor(root.get());
         Check(!NewItemFixture::NewChild(inAlpha, alpha).empty(), "New did not create in the active column's folder");
@@ -460,7 +460,7 @@ static void TestMillerNewRenameKeepsOnFirstColumnListing(const std::wstring& fix
 // groups, and then get them back when the menu closed).
 static void TestMillerColumnMenuKeepsFirstColumnArrangement(const std::wstring& fixture) {
     // Explorer's menus for the columns, as when their shell32 symbols were
-    // found (InstallInlineNativeMenu, InstallColumnNativeMenu). The symbol
+    // found (InstallSymbolHooks). The symbol
     // hooks themselves are not installed here: the view gives its own answer.
     struct Route {
         bool item = g_inlineNativeMenu.exchange(true), column = g_columnNativeMenu.exchange(true);

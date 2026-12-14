@@ -69,7 +69,6 @@ static void TestInlineDirsLiveMenuViewOwner(const std::wstring& fixture) {
     live.Open(L"alpha");
     live.SelectOnly({L"alpha\\a.txt"});
     alignas(16) static char viewA, viewB;
-    t_inlineMenuViews.clear();
     Check(!InlineMenuOwner(&viewA),"a view was answered before any menu request");
     {
         const InlineMenuRequest previous=t_inlineMenuRequest;
@@ -93,8 +92,9 @@ static void TestInlineDirsLiveMenuViewOwner(const std::wstring& fixture) {
     // Another folder: the old view is never answered again.
     live.host.Navigate(live.Path(L"gamma"),2);
     Check(!InlineMenuOwner(&viewA),"a view of a folder the tab left was still answered");
-    Check(std::none_of(t_inlineMenuViews.begin(),t_inlineMenuViews.end(),[&](const auto& view) {return view.defView==&viewA;}),
-        "the left folder's view stayed recorded");
+    // Nor when the tab comes back to that folder: its view is a new object.
+    live.host.Navigate(root,4);
+    Check(!InlineMenuOwner(&viewA),"the left folder's view was answered again on return");
     std::cout<<"PASS: the item source answers only the requested tab's view, while needed, and forgets it on navigation\n";
 }
 

@@ -170,7 +170,7 @@ void SwipePanels(Device& input,const std::wstring& fixture) {
     struct Restore {unsigned long long palette; COLORREF selection; bool history,dynamic;
         ~Restore() {g_swipePalette=palette; g_selectionRgb=selection; g_touchpadSwipeNavigation=history; g_dynamicAccent=dynamic;}
     } restore{savedPalette,savedSelection,history,dynamic};
-    RefreshThemeColor();
+    RefreshAccentForTest();
     for(UINT dpi:{96u,192u}) for(bool rtl:{false,true}) for(bool backward:{true,false}) {
         StyleFixture::dpi=dpi;
         PresentationFixture::Tab tab(L"narrow swipe panel",0,rtl,false,false,240,1000);

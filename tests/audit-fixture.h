@@ -24,7 +24,10 @@ inline std::atomic<DWORD> busyPresentationThread{0};
 inline std::atomic<unsigned> busySharedProbes{0};
 inline thread_local HWND rejectSubclass=nullptr;
 inline thread_local unsigned eventsRemoved=0,eventRemovalFailures=0;
+// Runs when this thread is about to wait without a limit.
+inline thread_local std::function<void(HANDLE)> beforeWait;
 inline DWORD WINAPI Wait(HANDLE handle,DWORD delay) {
+    if (beforeWait && delay==INFINITE) beforeWait(handle);
     if (handle==busyFrame && busyFrame && delay==0) {++busyFrameProbes; return WAIT_TIMEOUT;}
     if (delay==0 && handle && GetCurrentThreadId()==busyPresentationThread.load(std::memory_order_relaxed)) {
         ++busySharedProbes; return WAIT_TIMEOUT;

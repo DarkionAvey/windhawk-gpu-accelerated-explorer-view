@@ -1,14 +1,29 @@
-# The Windhawk mod checker's source rules, checked before compiling:
-# no WH_EDITING, no redefined Windhawk symbols, no InternalWh_* API, no
-# line packing three or more statements into more than 150 characters of
-# code, and symbol hooks only as literal blocks that name their module.
+# The source rules of the windhawk-mods pull request checks (its
+# .github/pr_validation.py and extract_mod_symbols.py), checked before
+# compiling. Every broken rule is a failure and blocks the build, also those
+# that only hold a pull request for manual review there. Also this
+# repository's own rule: no references to its files.
 param([Parameter(Mandatory)][string]$SourceFile)
 $ErrorActionPreference = 'Stop'
 $problems = [Collections.Generic.List[string]]::new()
 $path = (Resolve-Path -LiteralPath $SourceFile).ProviderPath
+$bytes = [IO.File]::ReadAllBytes($path)
+if ($bytes.Count -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $problems.Add('Line 1: starts with a UTF-8 BOM') }
+# Words the check holds for manual review, in code and in comments.
+$held = '\b(WindhawkUtils\s*::\s*detail|WH_MOD|Wh_Find(First|Next|Close)Symbol|noUndecoratedSymbols|onlineCacheUrl|' +
+    'WH_HOOK_SYMBOLS_OPTIONS|Wh_SetFunctionHookT|__ptr64|__try)\b|(^|,)\s*GWLP?_WNDPROC\b'
 $number = 0
 foreach ($line in [IO.File]::ReadLines($path)) {
     ++$number
+    if ($line -cmatch $held -and $line -notmatch 'GetWindowLong(Ptr)?[AW]?\s*\([^,]+,\s*GWLP?_WNDPROC\s*\)') {
+        $problems.Add("Line ${number}: '$($Matches[0].Trim())' needs manual review")
+    }
+    if ($line -match '[\p{Cf}\p{Cc}\p{Zs}-[ \t]]') { $problems.Add("Line ${number}: has a control character or a non-standard space") }
+    if ($line.Length -gt 4096) { $problems.Add("Line ${number}: is longer than 4096 characters") }
+    # The Windhawk repository does not have this repository's files. Links are not references.
+    if (($line -replace 'https?://\S+', '') -match '(?<![\w/.-])(docs|tests|tools|scripts|previous-versions)/\w|\w-(smoke|fixture)\.h\b|\b(AGENTS|CHANGELOG|THEMING)\.md\b') {
+        $problems.Add("Line ${number}: refers to a file of this repository ($($Matches[0])); write the fact in the comment instead")
+    }
     # Code only: string and character literals and line comments removed.
     $code = $line -replace '"(\\.|[^"\\])*"', '""' -replace "'(\\.|[^'\\])*'", "''" -replace '//.*$', ''
     if ($code -match '\bWH_EDITING\b') { $problems.Add("Line ${number}: uses WH_EDITING") }
@@ -25,12 +40,8 @@ foreach ($line in [IO.File]::ReadLines($path)) {
 # named by the array (shell32DllHooks -> shell32.dll) or by a comment on the
 # line above (// shell32.dll, windows.storage.dll). A list built at run time
 # cannot be read, and the PR is held for manual review.
-# TEMPORARY (1.2.1): a warning only until the hooks become literal blocks
-# after the pending audit. Then set to $true: this rule is strict, since the
-# GitHub check holds any such PR for manual review.
-$symbolRuleStrict = $false
 $symbolProblems = [Collections.Generic.List[string]]::new()
-$text = [IO.File]::ReadAllText($path)
+$text = [IO.File]::ReadAllText($path).Replace("`r`n", "`n") # As Git gives it to the check.
 $code = [regex]::Replace($text, '/\*[\s\S]*?\*/|//[^\r\n]*', { param($m) [regex]::Replace($m.Value, '[^\r\n]', ' ') })
 $lines = $text -split '\r?\n'
 $pattern = '(?m)^[ \t]*(?:(?:static|const)[ \t]+)*(?:WindhawkUtils::)?SYMBOL_HOOK[ \t]+(\w+)\s*[\[={][\s\S]*?\};[ \t]*$'
@@ -45,6 +56,7 @@ foreach ($block in $blocks) {
     if (-not ($named -or $commented)) {
         $symbolProblems.Add("Line ${line}: symbol block '$($block.Groups[1].Value)' names no module (call it <module>DllHooks or put '// <module>.dll' on the line above)")
     }
+    if ($named -and $commented) { $symbolProblems.Add("Line ${line}: symbol block '$($block.Groups[1].Value)' names its module twice (use the name or the comment)") }
     if ($block.Value -notmatch '"') { $symbolProblems.Add("Line ${line}: symbol block '$($block.Groups[1].Value)' has no literal symbol names") }
 }
 $mentions = [regex]::Replace($code, '(?m)^[ \t]*using[ \t]+COMBINED_SH[ \t]*=[ \t]*(?:WindhawkUtils::)?SYMBOL_HOOK[ \t]*;', '')
@@ -59,8 +71,7 @@ if ($all.Count -ne $blocks.Count) {
     }
 }
 
-if ($symbolRuleStrict) { $problems.AddRange($symbolProblems) }
-else { $symbolProblems | ForEach-Object { Write-Output "WARNING: submission rule (to become a failure): $_" } }
+$problems.AddRange($symbolProblems)
 if ($problems.Count) {
     $problems | ForEach-Object { Write-Output "FAIL: submission rule: $_" }
     throw "Windhawk submission rules: $($problems.Count) problem(s) in $SourceFile"

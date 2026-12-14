@@ -368,3 +368,43 @@ static void TestMillerArrangementNewestChoiceWins(const std::wstring& fixture) {
     CheckSaved(bags, folder.get(), a, &PKEY_ItemTypeText, true);
     std::cout << "PASS: the newest arrangement choice for a folder is kept, whichever tab saves last\n";
 }
+
+// README "Good to know": the mod writes Explorer's saved folder views only
+// when the user chooses Sort by or Group by in a column's menu. Listing,
+// opening and closing columns and a sort of the open folder in Explorer write
+// nothing; a column's choice writes that folder only, and only these values.
+static void TestMillerArrangementSavedOnlyOnRequest(const std::wstring& fixture) {
+    using namespace MillerArrangementSave;
+    ViewStateFixture::Session bags;
+    const auto written = [&] { return bags.Writers().size(); };
+    {
+        Pair pair(fixture, L"miller-arrangement-on-request");
+        auto& s = pair.nested.state;
+        ComPtr<IFolderView2> native;
+        Check(SUCCEEDED(pair.top.state.folderView.As(&native)) && native, "PRECONDITION: Explorer's view has no IFolderView2");
+        const SORTCOLUMN size[]{{PKEY_Size, SORT_DESCENDING}};
+        Check(SUCCEEDED(native->SetSortColumns(size, 1)), "PRECONDITION: Explorer did not take the sort");
+        RefreshSortFromExplorer(pair.top.state, true, true);
+        pair.top.Settle("the open folder's re-sort did not complete");
+        {
+            Reopened browsing(pair.root); // Opens a column, then closes the tab.
+            Check(written() == 0, "opening a column or sorting the open folder wrote Explorer's saved folder views");
+        }
+        Check(written() == 0, "closing a strip wrote Explorer's saved folder views");
+        ShellGroupSpec grouping; grouping.enabled = true; grouping.key = PKEY_ItemTypeText; grouping.ascending = true;
+        ApplyMillerArrangement(s, ColumnFolder(s, 1), pair.Scope(), {{PKEY_Size, SORT_ASCENDING}}, grouping);
+        pair.nested.Settle("the column's arrangement did not complete");
+    }
+    const std::set<std::wstring> documented{L"Sort", L"GroupView", L"GroupByKey:FMTID", L"GroupByKey:PID", L"GroupByDirection"};
+    std::set<std::wstring> names; size_t folders = 0;
+    {
+        std::lock_guard guard(ViewStateFixture::lock);
+        for (const auto& [bag, values] : bags.data.bags) {
+            if (!values.empty()) ++folders; // A bag only read has no values.
+            for (const auto& [name, value] : values) names.insert(name);
+        }
+    }
+    Check(folders == 1, "a column's Sort by wrote the saved view of another folder");
+    Check(names == documented, "the mod writes other values than the ones README names");
+    std::cout << "PASS: Explorer's saved folder views are written only on a column's Sort by or Group by, and only the documented values\n";
+}

@@ -1,6 +1,17 @@
 #include <fstream>
 #include <regex>
 
+// Reads the accent as a tab's palette job does (ReadAccentPalette) into the
+// defaults that a view without a palette of its own draws with.
+static void RefreshAccentForTest() {
+    HIGHCONTRASTW contrast{sizeof(contrast)};
+    const bool high=SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0) &&
+        (contrast.dwFlags&HCF_HIGHCONTRASTON);
+    const auto palette=ReadAccentPalette(high,g_swipePalette.load());
+    g_swipePalette=palette;
+    if(g_dynamicAccent.load()) g_selectionRgb=COLORREF(palette&0xffffff);
+}
+
 template<class Set>
 static void TestOptionConsumers(Set set) {
     const auto factory=g_writeFactory;
@@ -316,33 +327,33 @@ static void TestUserOptions() {
         // The Windows accent (UISettings) wins over a different DWM title-bar
         // colorization, as with an automatic accent picked from the wallpaper.
         StyleFixture::accent=0xFFAACC11;
-        set(L"Selection.selectionColor",L"#C08040"); RefreshThemeColor();
-        set(L"Selection.selectionColor",L"accent"); RefreshThemeColor();
+        set(L"Selection.selectionColor",L"#C08040"); RefreshAccentForTest();
+        set(L"Selection.selectionColor",L"accent"); RefreshAccentForTest();
         Check(g_dynamicAccent && g_selectionRgb==RGB(0x2E,0x7D,0x32),
             "selection used DWM colorization instead of the Windows accent");
         // A settings thread that cannot activate UISettings keeps the last real
         // accent, never the DWM color.
         StyleFixture::failApp=true;
-        set(L"Selection.selectionColor",L"#C08040"); RefreshThemeColor();
-        set(L"Selection.selectionColor",L"accent"); RefreshThemeColor();
+        set(L"Selection.selectionColor",L"#C08040"); RefreshAccentForTest();
+        set(L"Selection.selectionColor",L"accent"); RefreshAccentForTest();
         Check(g_selectionRgb==RGB(0x2E,0x7D,0x32),
             "accent lookup without UISettings replaced the last Windows accent");
         // No Windows accent ever read: DWM colorization, then the system
         // highlight, are the only fallbacks.
         g_systemAccent=CLR_INVALID;
-        set(L"Selection.selectionColor",L"#C08040"); RefreshThemeColor();
+        set(L"Selection.selectionColor",L"#C08040"); RefreshAccentForTest();
         StyleFixture::accentStatus=E_FAIL;
-        set(L"Selection.selectionColor",L"invalid"); RefreshThemeColor();
+        set(L"Selection.selectionColor",L"invalid"); RefreshAccentForTest();
         Check(g_dynamicAccent && g_selectionRgb==RGB(12,110,210),
             "failed accent lookup retained the previous custom color");
         StyleFixture::accentStatus=S_OK; StyleFixture::accent=0;
-        set(L"Selection.selectionColor",L"accent"); RefreshThemeColor();
+        set(L"Selection.selectionColor",L"accent"); RefreshAccentForTest();
         Check(g_selectionRgb==RGB(12,110,210),"transparent/uninitialized accent accepted");
         StyleFixture::failApp=false; StyleFixture::appAccent.A=0;
-        set(L"Selection.selectionColor",L"accent"); RefreshThemeColor();
+        set(L"Selection.selectionColor",L"accent"); RefreshAccentForTest();
         Check(g_selectionRgb==RGB(12,110,210),"transparent Windows accent accepted");
         StyleFixture::accent=0xFFAACC11;
-        set(L"Selection.selectionColor",L" accent\t"); RefreshThemeColor();
+        set(L"Selection.selectionColor",L" accent\t"); RefreshAccentForTest();
         Check(g_dynamicAccent && g_selectionRgb==RGB(0xAA,0xCC,0x11),"valid DWM fallback conversion/trim");
         g_systemAccent=knownAccent;
         StyleFixture::wheel=WHEEL_PAGESCROLL; LoadSettings();

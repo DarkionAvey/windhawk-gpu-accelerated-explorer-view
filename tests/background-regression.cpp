@@ -19,6 +19,7 @@
 #include "selection-log-fixture.h"
 #include "animation-clock-fixture.h"
 #include "menu-fixture.h"
+#include "symbol-hook-fixture.h"
 #include "style-fixture.h"
 #include "touch-packet-fixture.h"
 #include "tab-activation-fixture.h"
@@ -2113,6 +2114,7 @@ static void TestPreviewInput() {
 #include "long-path-smoke.h"
 #include "viewport-top-smoke.h"
 #include "miller-arrow-smoke.h"
+#include "submission-audit-smoke.h"
 #include "column-divider-smoke.h"
 #include "regression-manifest.h"
 #include <set>

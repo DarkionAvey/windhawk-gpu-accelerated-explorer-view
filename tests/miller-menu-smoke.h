@@ -18,7 +18,7 @@ struct Strip {
         ~NativeMenu() { g_inlineNativeMenu=previous; }
     } nativeMenu;
     // Explorer's own empty-space menu for later columns, as when its view
-    // and settings symbols were found (InstallColumnNativeMenu).
+    // and settings symbols were found (InstallSymbolHooks).
     struct ColumnMenuRoute {
         bool previous=g_columnNativeMenu.exchange(true);
         ~ColumnMenuRoute() { g_columnNativeMenu=previous; EndColumnMenu(); }
@@ -226,7 +226,6 @@ static void TestMillerColumnMenuViewOwner(const std::wstring& fixture) {
     MillerMenu::Strip strip(fixture,L"miller-menu-owner");
     auto& s=strip.s;
     alignas(16) static char view;
-    t_inlineMenuViews.clear();
     strip.Select(1,{L"a.txt"});
     {
         const InlineMenuRequest previous=t_inlineMenuRequest;
@@ -250,7 +249,6 @@ static void TestMillerShowMoreOptionsItems(const std::wstring& fixture) {
     MillerMenu::Strip strip(fixture,L"miller-more-options",true);
     auto& s=strip.s;
     alignas(16) static char view;
-    t_inlineMenuViews.clear();
     strip.Select(2,{L"deep.txt"});
     AwaitSelectionIdentities(s);
     {
@@ -279,7 +277,6 @@ static void TestMillerShowMoreOptionsItems(const std::wstring& fixture) {
     const std::wstring target=named ? path : L"";
     CoTaskMemFree(path);
     Check(!_wcsicmp(target.c_str(),strip.Path(L"alpha\\sub").c_str()),"New in a later column's folder menu was not for that folder");
-    t_inlineMenuViews.clear();
     std::cout<<"PASS: Show more options in a later column gets that column's selection and folder\n";
 }
 

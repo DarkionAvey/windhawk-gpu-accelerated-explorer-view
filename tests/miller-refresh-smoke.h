@@ -182,8 +182,8 @@ static void TestMillerMenuNamespaceRootPart(const std::wstring& fixture) {
     // This PC's classes are hooked (CRegFolder over CDrivesFolder).
     size_t reg=std::size(kColumnHostFolders),drives=reg;
     for(size_t i=0;i<std::size(kColumnHostFolders);++i) {
-        if(wcsstr(kColumnHostFolders[i],L" CRegFolder::")) reg=i;
-        if(wcsstr(kColumnHostFolders[i],L" CDrivesFolder::")) drives=i;
+        if(!wcscmp(kColumnHostFolders[i],L"CRegFolder")) reg=i;
+        if(!wcscmp(kColumnHostFolders[i],L"CDrivesFolder")) drives=i;
     }
     Check(reg<std::size(kColumnHostFolders) && drives<std::size(kColumnHostFolders),"This PC's menu factories are not hooked");
     // Read-only OS probe: This PC's folder object, found through Windows.
