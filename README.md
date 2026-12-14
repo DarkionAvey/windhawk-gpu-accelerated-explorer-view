@@ -26,13 +26,15 @@ A Windhawk mod for Windows 11 Explorer with GPU rendering for smooth animations 
 - **Miller Columns** — Open a folder and the next one slides in right beside it. Glide through your whole folder tree in one sweeping view.
 - **Advanced themes** — Apply custom background gradients and borders to various elements. See the [theming guide](https://github.com/DarkionAvey/windhawk-gpu-accelerated-explorer-view/blob/main/THEMING.md) for XML theme instructions.
 
-## Touch gestures
+## Touch gestures and other interactions
 - Swipe horizontally with one finger to start marquee selection. 
 - Two finger horizontal swipes will start Back or Forward gestures (disabled by default). 
 - Pinch to resize, tap to select, and double-tap to open. 
 - For context menu: press and hold, or tap with two fingers. 
 - To drag files: press and hold an item, then move your finger. Lift to drop.
 - The scrollbars remain large and easy to drag (even if they appear small, their trigger area remains comfortably large)
+- Hold **Shift** while you turn the mouse wheel to scroll sideways, or turn it over the horizontal scroll bar.
+- Shake a column header to auto fit all columns; double click the divider of a column to fit that column.
 
 ## Good to know
 - **New in folder menus** — In tabs that show the mod's view, the context menu of a folder also has **New**. It creates the item inside that folder. Other tabs and the desktop keep Windows' own menu.
