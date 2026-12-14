@@ -2,7 +2,7 @@
 
 ## Add a theme
 
-Open the mod's settings and find **Theme XML (experimental)**. Paste your XML
+Open the mod's settings and find **Theme XML**. Paste your XML
 and save the settings. Leave the field blank to clear it.
 
 The whole theme can go on one line. Examples below use line breaks to make them
@@ -734,6 +734,7 @@ A `<variables>` tag changes some of the mod's internal values. Variables are not
 | `view-item-gap-compact` | The same space between rows when Explorer's **Compact view** is on, in px. It stops at the item's content in the same way. Icon views always use `view-item-gap`. | `0px` (rows touch) |
 | `view-wheel-lines-list` | Rows one mouse wheel notch scrolls in Details, List, Compact and Content views. Fractions are allowed (0.1 to 100). With `px` it is a distance instead: `10px` scrolls 10 px per notch (1 to 2000 px). Other units are invalid. | Windows' "lines to scroll at a time" |
 | `view-wheel-lines-grid` | Rows of items one mouse wheel notch scrolls in icon and tile views. Fractions are allowed (0.1 to 100). With `px` it is a distance instead, as for lists. | `1` |
+| `view-wheel-lines-horizontal` | Steps one mouse wheel notch scrolls sideways in Details view and Miller columns (Shift+wheel, a tilting wheel, or the wheel over the horizontal scroll bar). One step is as wide as a row is high, so equal numbers move the same distance sideways and down. Fractions are allowed (0.1 to 100). With `px` it is a distance instead, as for lists. | Windows' "characters to scroll at a time" for horizontal scrolling |
 | `global-animation-duration-scale` | Multiplies the length of every animation, like the animation scale in Android's developer options (0 to 10, fractions allowed). `10` makes animations 10 times slower, `2` twice as slow, `0.5` twice as fast. `0` turns animations off: each change shows at once. | `1` |
 
 An explicit wheel distance takes precedence even when Windows is set to scroll zero lines. Pixel values are measured at 96 DPI, so `10px` scrolls 15 physical pixels at 150% scaling. Partial wheel turns move a proportional distance.
