@@ -35,7 +35,7 @@ static void TestInlineDirsLiveRename(const std::wstring& fixture) {
         "the item inside the expanded folder was not renamed on disk");
     Check(!std::filesystem::exists(live.Path(L"alpha\\sub\\deep.txt")) && !std::filesystem::exists(live.Path(L"renamed.txt")) &&
         !std::filesystem::exists(live.Path(L"alpha\\renamed.txt")),"the rename landed in the wrong folder");
-    live.Flush({L"alpha\\sub"});
+    live.Changed();
     live.Settled([&] {return live.Row(L"alpha\\sub\\renamed.txt")>=0 && live.Row(L"alpha\\sub\\deep.txt")<0;},
         "the renamed row did not follow");
     Check(s.selected==live.Row(L"alpha\\sub\\renamed.txt"),"the renamed item lost its selection");
@@ -158,8 +158,7 @@ static void TestInlineDirsLiveRenameEditedItemRemoved(const std::wstring& fixtur
     Check(s.rename.editor!=nullptr,"no rename editor");
     const HWND editor=s.rename.editor;
     Check(DeleteFileW(live.Path(L"gamma\\c.txt").c_str()),"remove an unrelated item");
-    Notify(SHCNE_DELETE,live.Path(L"gamma\\c.txt")); // Flushed: delivered before it returns.
-    live.Settle("the unrelated removal's re-list");
+    live.Changed();
     // As for the open folder's own items: the change is held while the field
     // is open, and shown once it closes.
     Check(s.rename.editor==editor && IsWindow(editor) && s.rename.path==live.Path(L"alpha\\a.txt"),
@@ -173,9 +172,9 @@ static void TestInlineDirsLiveRenameEditedItemRemoved(const std::wstring& fixtur
     BeginRename(s,live.Row(L"alpha\\a.txt"));
     Check(s.rename.editor!=nullptr,"no rename editor after the field closed");
     Check(DeleteFileW(live.Path(L"alpha\\a.txt").c_str()),"remove the edited item");
-    Notify(SHCNE_DELETE,live.Path(L"alpha\\a.txt"));
+    live.Changed();
     live.Settled([&] {return !s.rename.editor && live.Row(L"alpha\\a.txt")<0;},
-        "the rename field stayed open for an item the Shell removed");
+        "the rename field stayed open for an item that is gone");
     live.CheckConsistent("after the edited item was removed");
     std::cout<<"PASS: removing the edited item inside an expanded folder closes the field; unrelated removals do not\n";
 }

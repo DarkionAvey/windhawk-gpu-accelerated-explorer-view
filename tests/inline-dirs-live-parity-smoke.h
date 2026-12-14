@@ -456,7 +456,7 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
     paste(L"gamma\\inner");
     Check(std::filesystem::exists(live.Path(L"gamma\\inner\\a.txt")) && std::filesystem::exists(live.Path(L"alpha\\a.txt")),
         "the copied item was not written into the target folder, or the original moved");
-    live.Flush({L"gamma\\inner"});
+    live.Changed();
     live.Settled([&] {return live.Row(L"gamma\\inner\\a.txt")>=0;},"the copied item's row did not appear");
     // Cut two items of different folders, paste onto another expanded folder's subfolder.
     live.SelectOnly({L"alpha\\b.txt",L"gamma\\c.txt"});
@@ -469,7 +469,7 @@ static void TestInlineDirsLiveClipboardCommands(const std::wstring& fixture) {
         "the cut items were not moved");
     // The folders' refresh report (SHCNE_UPDATEDIR), as Windows sends after a
     // burst of changes: the open folder re-lists on it, so must expanded ones.
-    live.Flush({L"alpha",L"alpha\\sub",L"gamma"});
+    live.Changed();
     live.Settled([&] {return live.Row(L"alpha\\sub\\b.txt")>=0 && live.Row(L"alpha\\sub\\c.txt")>=0 &&
         live.Row(L"alpha\\b.txt")<0 && live.Row(L"gamma\\c.txt")<0;},
         "GAP: a folder refresh report (SHCNE_UPDATEDIR) for an expanded folder did not re-list it");

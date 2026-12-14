@@ -19,8 +19,7 @@ static void TestNewItemAtTopShows(const std::wstring& fixture) {
         Check(s.scrollNow==0.f && live.Row(L"m00.txt")==0,"PRECONDITION: the view is not at its top");
         const auto made=JoinPath(folder,L"a.txt");
         InlineLive::MakeFile(made);
-        const auto identity=LongPath::Identity(made);
-        LongPath::Report(live,SHCNE_CREATE,identity.get());
+        live.Changed();
         live.Settled([&] {return live.Row(L"a.txt")>=0;},"the new item did not show");
         Check(live.Row(L"a.txt")==0,"PRECONDITION: the new item does not sort first");
         Check(s.scrollNow==0.f,"a new first item at the top of the view was scrolled out of sight");

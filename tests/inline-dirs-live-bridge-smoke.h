@@ -125,8 +125,8 @@ static void TestInlineDirsLiveSelectionNotice(const std::wstring& fixture) {
     std::cout<<"PASS: selections entering or leaving expanded folders are announced to Explorer's readers\n";
 }
 
-// Deleting inside an expanded folder removes the row as soon as the Shell
-// reports it, as for the open folder's own rows; a selection whose item is
+// Deleting inside an expanded folder removes the row, whatever deleted it; a
+// selection whose item is
 // gone answers nothing (and is not parsed again on every poll) until the rows
 // change.
 static void TestInlineDirsLiveDeleteImmediate(const std::wstring& fixture) {
@@ -147,20 +147,20 @@ static void TestInlineDirsLiveDeleteImmediate(const std::wstring& fixture) {
     Check(!InlineSelectionPidls(s,items) && s.inlineSelectionCache.failed,"a vanished item was handed to Explorer");
     AwaitSelectionIdentities(s);
     Check(!InlineSelectionPidls(s,items),"the missing identity was answered on a later poll");
-    // The Shell's report: the row leaves at once, before its folder's re-list.
-    NoteInlineTreeChange(s,live.Path(L"alpha\\b.txt"),L"",true);
-    Check(live.Row(L"alpha\\b.txt")<0,"the deleted row waited for its folder's re-list");
+    live.Changed();
+    Check(live.Row(L"alpha\\b.txt")<0,"the deleted row stayed");
     Check(!s.inlineSelectionCache.failed,"the missing identity outlived the rows' change");
     AwaitSelectionIdentities(s);
     Check(InlineSelectionPidls(s,items) && items.size()==1,"the remaining selection has no identity");
     // A rename report is not a removal: the row stays until its new name arrives.
     Check(MoveFileW(live.Path(L"gamma\\c.txt").c_str(),live.Path(L"gamma\\moved.txt").c_str()),"rename outside");
-    NoteInlineTreeChange(s,live.Path(L"gamma\\c.txt"),live.Path(L"gamma\\moved.txt"),true);
-    Check(live.Row(L"gamma\\c.txt")>=0,"a renamed row left before its new name arrived");
+    bool gap=false; // Checked after every message.
+    live.Changed([&] { gap=gap || (live.Row(L"gamma\\c.txt")<0 && live.Row(L"gamma\\moved.txt")<0); });
+    Check(!gap,"a renamed row left before its new name arrived");
     live.Settled([&] {return live.Row(L"gamma\\moved.txt")>=0 && live.Row(L"gamma\\c.txt")<0;},
         "the renamed row did not take its new name");
     live.CheckConsistent("after deletions");
-    std::cout<<"PASS: deleted items inside expanded folders leave at once; vanished identities are never handed out\n";
+    std::cout<<"PASS: deleted items inside expanded folders leave; vanished identities are never handed out\n";
 }
 
 // Explorer asks the view to edit an item (SVSI_EDIT) both for the Shell's
@@ -258,18 +258,21 @@ static void TestInlineDirsLiveFolderRefresh(const std::wstring& fixture) {
     };
     // No change on disk: only the refresh report itself can start a listing.
     const auto alpha=request(L"alpha"), gamma=request(L"gamma");
-    live.Flush({L"alpha",L"alpha\\sub"});
+    const unsigned hints=live.host.shellHints;
+    for(const auto* relative:{L"alpha",L"alpha\\sub"})
+        SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSH,live.Path(relative).c_str(),nullptr);
+    Check(Eventually([&] {live.Pump(); return live.host.shellHints>hints;},30000),"the Shell's refresh report never arrived");
     live.Settle("the refreshed folder's listing did not finish");
     report(request(L"alpha")!=alpha,"a refresh report for an expanded folder did not list it again");
     Check(request(L"gamma")==gamma,"a refresh report for one folder listed another");
     Check(!FindInlineTreeNode(s,live.Path(L"alpha\\sub")),"a refresh report expanded a collapsed folder");
-    // A change the refresh report stands for appears with it.
+    // A change on disk appears without one.
     {
         const HANDLE file=CreateFileW(live.Path(L"gamma\\fresh.txt").c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
         Check(file!=INVALID_HANDLE_VALUE,"create a file outside the view");
         CloseHandle(file);
     }
-    live.Flush({L"gamma"});
+    live.Changed();
     live.Settle("the refreshed folder's listing did not finish");
     report(live.Row(L"gamma\\fresh.txt")>=0,"the refreshed folder's new item did not appear");
     live.CheckConsistent("after folder refresh reports");
@@ -347,7 +350,7 @@ static void TestInlineIdentitiesFollowRelist(const std::wstring& fixture) {
     Check(GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&disk),"PRECONDITION: the replacement on disk");
     const auto newSize=(ULONGLONG(disk.nFileSizeHigh)<<32)|disk.nFileSizeLow;
     Check(newSize!=oldSize,"PRECONDITION: the replacement differs");
-    live.Flush({L"alpha"});
+    live.Changed();
     live.Settle("the folder did not list again");
     Check(live.Row(L"alpha\\a.txt")>=0,"PRECONDITION: the replaced file is listed");
     live.SelectOnly({L"alpha\\a.txt"});

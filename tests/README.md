@@ -91,7 +91,9 @@ per-test timeouts. A test near the limit is split along its natural dimensions
 itself (`Eventually(outcome, 30000)` turns every wrong result into a stall).
 - Synchronous calls (`IFileOperation`, `SetNameOf`, verbs with
   `CMIC_MASK_FLAG_NO_UI`) have finished when they return.
-- Deliver the Shell's report with `SHChangeNotify(..., SHCNF_FLUSH)`, wait
+- A change in an expanded folder or Miller column: change the file, then call
+  `live.Changed()`. Never send a report for it; the mod must see it itself.
+- For a test about a report itself, deliver it with `SHChangeNotify(..., SHCNF_FLUSH)`, wait
   only for the mod's completion state (`Live::Settled`), then check once.
 - Emulate known instants with `AnimationClockFixture` or a due time; don't
   wait them out. Assert "still animating" only at a held clock instant.

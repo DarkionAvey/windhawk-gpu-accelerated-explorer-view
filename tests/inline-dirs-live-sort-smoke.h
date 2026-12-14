@@ -460,7 +460,7 @@ static void TestInlineDirsLiveFreshMetadata(const std::wstring& fixture) {
     }
     // A fresh listing of the folder (its Shell change report), not F5: F5
     // asks for every visible row's details again by design.
-    live.Flush({L"alpha"});
+    live.Changed();
     live.Settle("the re-list did not complete");
     const auto& kept=entry(L"alpha\\b.txt");
     if(!kept.detailsReady || kept.detailsPending) std::cout<<"FRESH kept ready="<<kept.detailsReady<<" pending="<<kept.detailsPending<<" cells="<<kept.cells.size()<<"/"<<keptCells.size()<<std::endl;

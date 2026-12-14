@@ -11,6 +11,11 @@
 - **IMPROVED** The README now shows Miller columns, expandable folders and right-button drag.
 - **IMPROVED** The README now tells what Sort by and Group by in a Miller column save, and where.
 
+- **FIXED** Expanded folders and Miller columns now follow every change on disk: new, renamed, moved and deleted items, also ones sent to the Recycle Bin or changed by another program. Before, a deleted item could stay in the list and give "cannot find the file" errors, or a new one could be missing.
+- **FIXED** A selected item inside an expanded folder keeps its selection when another program renames a folder above it.
+- **FIXED** The rename box now closes when its item is deleted, and the rename box of a new item opens, whichever program made the change.
+- **FIXED** **New** in a folder's right-click menu now always belongs to that folder, in expanded folders and in Miller columns. Before, it was greyed out when you started from This PC, and offered only Folder when you started from a drive such as C:.
+- **FIXED** In Miller columns, the small highlight that shows which folder is open no longer runs under the end of the folder's name.
 - **FIXED** Paste could put in what you copied earlier when the Copy or Cut just before it did not complete, for example when you clicked another item while files in an expanded folder were still loading. Paste now does nothing until you copy again.
 - **FIXED** Paste could run before its Copy, or the Copy could be lost, when the expanded folder was listed again in between.
 - **FIXED** Memory used for New in Miller columns grew with each tab, and was freed while Windows could still be using it.

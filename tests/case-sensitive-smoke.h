@@ -493,7 +493,7 @@ static void TestCaseMillerSelectionLeavesWithItem(const std::wstring& fixture) {
     }
     Check(DeleteFileW(JoinPath(lower, L"lower.txt").c_str()) && RemoveDirectoryW(lower.c_str()),
         "PRECONDITION: delete report");
-    columns.live.Flush({L"pair"});
+    columns.live.Changed();
     columns.live.Settle("the column did not list the deletion");
     ColumnBinding bound(s, 1, true);
     Check(columns.Row(1, lower) < 0, "PRECONDITION: the column still lists the deleted report");
@@ -734,10 +734,10 @@ static void TestCaseNewRecordKeepsItsFolder(const std::wstring& fixture) {
     };
     const auto upper = parse(JoinPath(root, L"REPORT")), lower = parse(JoinPath(root, L"report"));
     const auto column = parse(JoinPath(root, L"REPORT"));
-    PublishMillerNewRecord(upper.get(), column);
-    Check(RecordedMillerNewFolder(upper.get()) != nullptr, "PRECONDITION: the record does not answer for its own folder");
-    const bool wrong = RecordedMillerNewFolder(lower.get()) != nullptr;
-    PublishMillerNewRecord(upper.get(), SharedPidl{});
+    PublishNewTarget(upper.get(), column);
+    Check(RecordedNewTarget(upper.get()) != nullptr, "PRECONDITION: the record does not answer for its own folder");
+    const bool wrong = RecordedNewTarget(lower.get()) != nullptr;
+    PublishNewTarget(upper.get(), SharedPidl{});
     Check(!wrong, "the New record for REPORT answered for its case sibling report");
     std::cout << "PASS: the New record answers only for its own folder, not its case sibling\n";
 }

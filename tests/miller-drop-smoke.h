@@ -100,7 +100,7 @@ static void TestMillerCrossColumnDrop(const std::wstring& fixture) {
     live.Settle("the folder's column did not list");
     Check(s.miller.columns.size()==2,"PRECONDITION: the folder did not open as a column");
     const auto settle=[&](const char* what) {
-        live.Flush({L"",L"alpha",L"gamma"});
+        live.Changed();
         live.Settle(what);
         Check(s.miller.columns.size()==2,"a drop closed the folder's column");
     };
@@ -324,11 +324,19 @@ static void TestMillerZipColumnDrop(const std::wstring& fixture) {
         Regression::Scope scope("into the archive's column");
         const DWORD expected=ShellDrop(JoinPath(source,L"zeta.txt"),JoinPath(reference,L"pack.zip"));
         Check(expected!=DROPEFFECT_NONE,"PRECONDITION: Explorer does not take drops into the archive");
+        const auto packed=[&] {
+            std::error_code ignored;
+            return std::filesystem::file_size(JoinPath(root,L"pack.zip"),ignored);
+        };
+        const auto before=packed();
         const DWORD effect=DragTo(live,ItemPoint(s,0,L"zeta.txt"),BlankPoint(s,1));
         Check(effect!=DROPEFFECT_NONE,"the archive's column refused a drop Explorer takes");
         Check(ArchiveNames(JoinPath(root,L"pack.zip"))==ArchiveNames(JoinPath(reference,L"pack.zip")),
             "a drop into the archive's column left other contents than Explorer's own drop");
-        live.Flush({L""});
+        // Windows shows the item at once and writes the archive a moment later.
+        Check(Eventually([&] {live.Pump(); const auto now=packed(); return now!=before && now!=std::uintmax_t(-1);},30000),
+            "PRECONDITION: Windows never wrote the archive");
+        live.Changed();
         live.Settle("after the drop into the archive");
         Check(NamedRow(s,1,L"zeta.txt")>=0,"the archive's column does not show the dropped item");
     }

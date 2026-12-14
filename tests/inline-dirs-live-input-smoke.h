@@ -375,7 +375,7 @@ static void TestInlineDirsLiveParityFileKeys(const std::wstring& fixture) {
         "Shift+Delete did not delete the selected items");
     Check(std::filesystem::exists(live.Path(L"alpha\\b.txt")) && std::filesystem::exists(live.Path(L"zeta.txt")),
         "Shift+Delete deleted an item that was not selected");
-    live.Flush({L"alpha",L"gamma"});
+    live.Changed();
     live.Settled([&] {return live.Row(L"alpha\\a.txt")<0 && live.Row(L"gamma\\c.txt")<0;},"the deleted items kept their rows");
     live.CheckConsistent("after the file keys");
     std::cout<<"PASS: F2 and Shift+Delete on items inside expanded folders take Explorer's key route to the whole selection\n";
@@ -434,7 +434,7 @@ static void TestInlineDirsLiveParityUndo(const std::wstring& fixture) {
         Check(SetWindowTextW(s.rename.editor,PathFindFileNameW(c.renamed)),"rename text");
         FinishRename(s,true);
         Check(std::filesystem::exists(live.Path(c.renamed)),"PRECONDITION: the rename did not happen");
-        live.Flush({c.folder}); live.Settle("re-list after the rename");
+        live.Changed(); live.Settle("re-list after the rename");
         // Undo runs as a Shell file operation on its own thread: it is done
         // when the folder's names change on disk (the file system's own
         // change signal); the deadline only guards against a hung Undo.
@@ -452,7 +452,7 @@ static void TestInlineDirsLiveParityUndo(const std::wstring& fixture) {
         Check(Eventually([&] {live.Pump(); return WaitForSingleObject(changed,0)==WAIT_OBJECT_0;},30000),
             "Undo did not change the folder");
         restored[index]=std::filesystem::exists(live.Path(c.item)) && !std::filesystem::exists(live.Path(c.renamed));
-        live.Flush({c.folder}); live.Settle("re-list after Undo");
+        live.Changed(); live.Settle("re-list after Undo");
         if(restored[index]) Check(live.Row(c.item)>=0 && live.Row(c.renamed)<0,"Undo restored the name but not the row");
         selected[index]=live.Row(c.item)>=0 && s.selectedFlags[size_t(live.Row(c.item))];
         ++index;

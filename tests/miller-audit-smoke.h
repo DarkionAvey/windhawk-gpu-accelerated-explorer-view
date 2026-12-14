@@ -151,7 +151,7 @@ static void TestMillerRenameOpenColumn(const std::wstring& fixture) {
             Check(SetWindowTextW(s.rename.editor,renamed),"PRECONDITION: rename text");
             FinishRename(s,true);
         }
-        strip.live.Flush({folder});
+        strip.live.Changed();
         strip.live.Settle("the strip did not settle after the rename");
     };
     const auto columnFolder=[&](size_t column) {

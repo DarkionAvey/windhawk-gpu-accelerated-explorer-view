@@ -101,7 +101,8 @@ struct Browser {
         SetWindowLongPtrW(state.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
         if (travelLog) { RegisterTabOverlay(frame,frame,state.hwnd); registered=true; }
         Check(SetWindowSubclass(state.hwnd, +[](HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data)->LRESULT {
-            if (message==kMsgNativeCatalog || message==kMsgReleaseShellNotify || message==kMsgThisPcRows) return OverlayProc(hwnd,message,wp,lp);
+            if (message==kMsgNativeCatalog || message==kMsgReleaseShellNotify || message==kMsgThisPcRows ||
+                message==kMsgTreeFoldersChanged) return OverlayProc(hwnd,message,wp,lp);
             if (message == kMsgShellItemCreated) {
                 ++reinterpret_cast<Browser*>(data)->shellHints;
                 return OverlayProc(hwnd, message, wp, lp);

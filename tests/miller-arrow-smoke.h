@@ -432,7 +432,7 @@ static void TestMillerOpenFolderSquareMargin(const std::wstring& fixture) {
         const auto [squareLeft,squareRight]=span(middle(alpha));
         const auto [rowLeft,rowRight]=span(middle(zeta));
         Check(squareRight>=0.f && rowRight>=0.f,"PRECONDITION: the square or the selection did not draw");
-        const float inside=end-float(Scale96(24,ViewDpi(s)));
+        const float inside=start+s.miller.columns[0].width-float(Scale96(24,ViewDpi(s))); // The column's true end, a fraction of a pixel.
         const float expected=radius ? inside : rowRight;
         if(squareRight<expected-3.f || squareRight>expected+1.f)
             std::cout<<"CASE square "<<squareLeft<<".."<<squareRight<<", expected end "<<expected<<", row ends "<<rowRight<<std::endl;
@@ -443,6 +443,103 @@ static void TestMillerOpenFolderSquareMargin(const std::wstring& fixture) {
         Check(squareLeft<inside-4.f && squareLeft>rowLeft+4.f,"the open folder's square does not start on its chevron");
     }
     std::cout<<"PASS: the open folder's square reaches the edge with square selections and stays inside the margin with rounded ones\n";
+}
+
+// The open folder's square yields to the name: with its room on both sides of
+// the chevron, the square would reach under a long name. It starts after the name's last
+// drawn pixel, with a margin, and still covers the chevron. A short name leaves
+// it square. A filename-only selection puts it in the same place.
+// Pixels of the view's own Paint, with and without the highlight.
+static void TestMillerOpenFolderClearOfName(const std::wstring& fixture) {
+    const std::wstring lengthy=L"lengthy-folder-name-that-does-not-fit-in-its-column-and-is-cut-in-the-middle-by-the-view";
+    const auto root=MillerStripFixture::Tree(fixture,L"miller-square-name");
+    InlineLive::MakeFolder(JoinPath(root,lengthy));
+    InlineLive::MakeFile(JoinPath(root,lengthy+L"\\inside.txt"));
+    struct Language { LANGID value=UiLocaleFixture::language; ~Language() { UiLocaleFixture::language=value; } } language;
+    for(const bool rtl:{false,true}) for(const bool filenameOnly:{false,true}) for(const bool cut:{false,true}) {
+        Regression::Scope scope(std::string(rtl ? "rtl" : "ltr")+(filenameOnly ? ", filename only" : ", full row")+(cut ? ", long name" : ", short name"));
+        OptionEffects::Settings settings;
+        settings.Set(L"Columns.millerColumns",L"1");
+        settings.Set(L"Selection.selectionColor",L"#00C800");
+        settings.Set(L"Selection.selectionOpacity",L"100");
+        settings.Set(L"Selection.selectionRadius",L"0");
+        settings.Set(L"Selection.filenameOnlySelection",filenameOnly ? L"alwaysOn" : L"alwaysOff");
+        settings.Set(L"Appearance.edgeMargin",L"12"); // With square corners: drawn past it, to the edge.
+        if(rtl) UiLocaleFixture::language=MAKELANGID(LANG_ARABIC,SUBLANG_ARABIC_SAUDI_ARABIA);
+        else UiLocaleFixture::language=language.value;
+        LoadSettings();
+        AnimationClockFixture::Freeze clock;
+        InlineLive::Live live(root,3);
+        auto& s=live.state;
+        s.rtlLayout=ShellUiIsRtl(s);
+        s.textFormatsDirty=true; MakeTextFormats(s); UpdateMetrics(s); // Formats carry the direction.
+        Check(s.rtlLayout==rtl,"PRECONDITION: the reading direction");
+        MillerStripFixture::Strip(live);
+        const int folder=MillerStripFixture::RowIn(s,0,cut ? lengthy.c_str() : L"alpha");
+        const int file=MillerStripFixture::RowIn(s,0,L"zeta.txt");
+        Check(folder>=0 && file>=0,"PRECONDITION: the items are not in column 0");
+        OpenMillerFolder(s,0,folder);
+        live.Settle("the folder did not list");
+        { ColumnBinding bound(s,0,true); Select(s,file,true); }
+        UpdateMillerPathCollapse(s);
+        MillerStripFixture::Advance(s,1.5);
+        FitMillerColumns(s);
+        Check(s.millerPathRow==folder && MillerPathCollapse(s)==1.f,"PRECONDITION: the open folder's highlight did not shrink");
+        D2D1_RECT_F row{};
+        {
+            ColumnBinding bound(s,0,true);
+            row=LayoutRowVisual(s,folder,1.f).top>=0.f ? LayoutItem(s,LayoutRowVisual(s,folder,1.f)).cell : D2D1_RECT_F{};
+        }
+        const int width=int(s.miller.columns[0].width)-2; // Short of the divider.
+        const float origin=MillerColumnOriginX(s,0);
+        const int dpi=ViewDpi(s);
+        // A pixel of column 0, counted from the row's trailing end.
+        const auto pixel=[&](const ChevronInk::Frame& shot,int fromEnd,int y) {
+            const int x=int(std::lround(origin))+(rtl ? 1+fromEnd : width-1-fromEnd);
+            return shot.pixels.data()+(size_t(y)*shot.width+size_t(x))*4;
+        };
+        const auto green=[](const BYTE* p) { return p[1]>p[0]+60 && p[1]>p[2]+60; };
+        // Without the highlight: the chevron's and the name's ink alone.
+        s.millerPathRow=-1;
+        const ChevronInk::Frame plain(s);
+        s.millerPathRow=folder;
+        const ChevronInk::Frame shot(s);
+        const int top=int(row.top)+3, bottom=int(row.bottom)-3;
+        const auto inked=[&](int fromEnd) {
+            const BYTE* clear=pixel(plain,fromEnd,top);
+            for(int y=top;y<bottom;++y) {
+                const BYTE* p=pixel(plain,fromEnd,y);
+                for(int c=0;c<4;++c) if(abs(int(p[c])-int(clear[c]))>24) return true;
+            }
+            return false;
+        };
+        int chevron=0; while(chevron<width && !inked(chevron)) ++chevron;
+        int blank=0, name=chevron;
+        int chevronEnd=chevron;
+        // The chevron ends at the first gap of some pixels; the name follows it.
+        for(;name<width;++name) {
+            if(!inked(name)) { ++blank; continue; }
+            if(blank>=Scale96(4,dpi)) break;
+            blank=0; chevronEnd=name;
+        }
+        if(chevron>=width || name>=width) std::cout<<"INK chevron="<<chevron<<" name="<<name<<" width="<<width<<" row="<<row.top<<".."<<row.bottom<<" origin="<<origin<<" shot="<<shot.width<<std::endl;
+        Check(chevron<width && name<width,"PRECONDITION: the chevron or the name did not draw");
+        const int margin=Scale96(12,dpi);
+        int reach=0;
+        const int edge=top; // Above the name and the chevron.
+        for(int i=0;i<width;++i) if(green(pixel(shot,i,edge))) reach=i+1;
+        int height=0;
+        for(int y=int(row.top)-4;y<int(row.bottom)+4;++y) if(y>=0 && green(pixel(shot,margin+Scale96(3,dpi),y))) ++height;
+        // The whole square: as wide as tall, or the chevron with equal room on
+        // both sides, from the side margin on.
+        const int square=margin+std::max(height,chevron+chevronEnd+1-2*margin);
+        std::cout<<"SQUARE reach="<<reach<<" square="<<square<<" height="<<height<<" chevron="<<chevron<<".."<<chevronEnd<<" name="<<name<<" width="<<width<<std::endl;
+        Check(reach>chevronEnd,"the open folder's highlight does not cover its chevron");
+        Check(name-reach>=Scale96(2,dpi),"the open folder's highlight reaches under its name");
+        if(cut) Check(name<square,"PRECONDITION: the name was not in the square's way");
+        else Check(abs(reach-square)<=Scale96(4,dpi),"a short name changed the open folder's square");
+    }
+    std::cout<<"PASS: a Miller column's open-folder square stays clear of the name\n";
 }
 
 // Each Miller column has its own divider at its end, drawn with it. The last

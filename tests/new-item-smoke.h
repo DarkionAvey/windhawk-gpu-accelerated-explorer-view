@@ -343,7 +343,7 @@ static void TestNewItemEditRequest(const std::wstring& fixture, bool nested) {
             "the request for an item that does not exist yet was not kept");
         HANDLE file = CreateFileW(item.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
         Check(file != INVALID_HANDLE_VALUE, "late item"); CloseHandle(file);
-        Notify(SHCNE_CREATE, item);
+        live.Changed();
         SettleCreation(live, "the late item's rename never opened");
         ShellRenameFixture::CheckRenameBoxShown(s, item, "late item rename box");
         CancelRename(s); FocusFixture::focus = s.hwnd; // Back to the list, as closing the box does.
@@ -372,17 +372,7 @@ static void TestNewItemEditRequest(const std::wstring& fixture, bool nested) {
         Check(s.expectedEditPath.empty(), "a key before the item existed did not cancel its rename");
         HANDLE file = CreateFileW(item.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
         Check(file != INVALID_HANDLE_VALUE, "cancelled item"); CloseHandle(file);
-        const unsigned hints = live.host.shellHints;
-        Notify(SHCNE_CREATE, item);
-        if (nested) live.Flush({L"alpha"}); // The expanded folder lists the item on its refresh report.
-        else {
-            // The creation report itself, delivered (SHCNF_FLUSH) and received
-            // here. No refresh of the open folder: Explorer's own view, closed
-            // right after this test, keeps a directory handle on a folder it
-            // was told to refresh (docs/1.1.26-new-item-handle.md).
-            Check(Eventually([&] { live.Pump(); return live.host.shellHints > hints; }, 30000),
-                "the Shell's creation report never arrived");
-        }
+        live.Changed();
         SettleOverlay(live, "after the cancelled item");
         Check(!s.rename.editor, "a cancelled request still opened the rename box");
     }
@@ -427,7 +417,7 @@ static void TestInlineDirsLiveRenameExpanded(const std::wstring& fixture) {
         NestedMotion motion;
         FinishRename(s, true);
         motion.Record(s);
-        live.Flush({L"", slash == std::wstring::npos ? std::wstring() : to.substr(0, slash)});
+        live.Changed();
         motion.Settle(live, "the committed rename did not settle");
         Check(std::filesystem::is_directory(live.Path(to)), "the folder was not renamed");
         Check(!FindInlineTreeNode(s, live.Path(from)), "the old name stayed expanded");
@@ -446,9 +436,7 @@ static void TestInlineDirsLiveRenameExpanded(const std::wstring& fixture) {
             SUCCEEDED(operation->RenameItem(item.Get(), L"gamma2", nullptr)) && SUCCEEDED(operation->PerformOperations()),
             "Shell rename");
         NestedMotion motion;
-        // The Shell's rename report, delivered now (FLUSH) before judging.
-        Notify(SHCNE_RENAMEFOLDER, live.Path(L"gamma"), live.Path(L"gamma2"));
-        live.Flush({L"", L"gamma2"});
+        live.Changed();
         motion.Settle(live, "the Shell rename did not settle");
         kept(L"gamma2", {L"gamma2\\c.txt", L"gamma2\\inner", L"gamma2\\inner\\i.txt"});
         Check(FindInlineTreeNode(s, live.Path(L"gamma2\\inner")) != nullptr, "a folder inside the renamed folder collapsed");
@@ -465,8 +453,7 @@ static void TestInlineDirsLiveRenameExpanded(const std::wstring& fixture) {
             SUCCEEDED(SHCreateItemFromParsingName(live.Path(L"beta").c_str(), nullptr, IID_PPV_ARGS(&into))) &&
             SUCCEEDED(operation->MoveItem(item.Get(), into.Get(), nullptr, nullptr)) &&
             SUCCEEDED(operation->PerformOperations()), "Shell move");
-        Notify(SHCNE_RENAMEFOLDER, live.Path(L"gamma2"), live.Path(L"beta\\gamma2"));
-        live.Flush({L"", L"beta"});
+        live.Changed();
         live.Settle("the move did not settle");
         Check(!FindInlineTreeNode(s, live.Path(L"gamma2")) && !FindInlineTreeNode(s, live.Path(L"gamma2\\inner")),
             "a folder moved away stayed expanded");
@@ -505,8 +492,7 @@ static void TestInlineDirsLiveRebuildKeepsPlace(const std::wstring& fixture) {
     s.scrollNow = s.scrollTarget = DocumentRowTop(s, top); ClampScroll(s);
     const float before = DocumentRowTop(s, top) - s.scrollNow;
     MakeFile(JoinPath(JoinPath(root, L"aa"), L"inner099.txt"));
-    Notify(SHCNE_CREATE, live.Path(L"aa\\inner099.txt"));
-    live.Flush({L"aa"});
+    live.Changed();
     live.Settle("the expanded folder's new item did not list");
     Check(live.Row(L"aa\\inner099.txt") >= 0, "the new item above the view was not listed");
     const float after = DocumentRowTop(s, live.Row(L"zz130.txt")) - s.scrollNow;

@@ -73,13 +73,6 @@ inline OwnedPidl Identity(const std::wstring& path) {
     Check(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&raw,0,nullptr)),"long item identity");
     return OwnedPidl(raw);
 }
-// An item's own report, as Explorer sends it for its file operations,
-// delivered (SHCNF_FLUSH) and received by the view.
-inline void Report(InlineLive::Live& live,LONG event,PCIDLIST_ABSOLUTE item,PCIDLIST_ABSOLUTE renamed=nullptr) {
-    const unsigned before=live.host.shellHints;
-    SHChangeNotify(event,SHCNF_IDLIST|SHCNF_FLUSH,item,renamed);
-    Check(Eventually([&] {live.Pump(); return live.host.shellHints>before;},30000),"the Shell's item report never arrived");
-}
 // The open folder, by the Shell's plain spelling (within MAX_PATH).
 inline void Opened(InlineLive::Live& live) {
     live.Settle("the folder did not list");
@@ -178,16 +171,14 @@ static void TestLongPathChanges(const std::wstring& fixture) {
         Check(GetTypeName(types,item,false)==expected.szTypeName,"the type of an item past MAX_PATH was not read");
         const auto made=live.Path(kAlpha+L"\\made.txt"), renamed=live.Path(kAlpha+L"\\renamed.txt");
         LongPath::MakeFile(made);
-        const auto madeIdentity=LongPath::Identity(made);
-        LongPath::Report(live,SHCNE_CREATE,madeIdentity.get());
+        live.Changed();
         live.Settled([&] {return live.Row(kAlpha+L"\\made.txt")>=0;},"an item made in a folder past MAX_PATH did not show");
         Check(MoveFileW(LongPath::Extended(made).c_str(),LongPath::Extended(renamed).c_str()) != FALSE,"long path rename");
-        const auto renamedIdentity=LongPath::Identity(renamed);
-        LongPath::Report(live,SHCNE_RENAMEITEM,madeIdentity.get(),renamedIdentity.get());
+        live.Changed();
         live.Settled([&] {return live.Row(kAlpha+L"\\made.txt")<0 && live.Row(kAlpha+L"\\renamed.txt")>=0;},
             "an item renamed in a folder past MAX_PATH did not change");
         Check(DeleteFileW(LongPath::Extended(renamed).c_str()) != FALSE,"long path delete");
-        LongPath::Report(live,SHCNE_DELETE,renamedIdentity.get());
+        live.Changed();
         live.Settled([&] {return live.Row(kAlpha+L"\\renamed.txt")<0;},"an item deleted in a folder past MAX_PATH did not leave");
     }
     std::cout<<"PASS: items made, renamed and deleted in a folder past MAX_PATH show, change and leave\n";

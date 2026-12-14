@@ -155,11 +155,11 @@ static void TestNewMenuFolderOutlivesTab(const std::wstring& fixture) {
         const auto alpha=strip.Path(L"alpha");
         const auto root=MillerNew::ParseFolder(strip.live.root);
         ActivateMillerColumn(strip.s,1);
-        given=MillerNewFolderFor(root.get(),L"test").get();
+        given=NewTargetFolder(root.get(),L"test").get();
         Check(MillerNew::SamePath(MillerNew::PathOf(given),alpha),"PRECONDITION: New was not given the column's folder");
         bytes=Bytes(given);
         Check(StillHeld(given,bytes),"PRECONDITION: the given folder ID is not a heap block");
-        Check(MillerNewFolderFor(root.get(),L"test").get()==given,"a second request made another copy of the same folder");
+        Check(NewTargetFolder(root.get(),L"test").get()==given,"a second request made another copy of the same folder");
     }
     Check(StillHeld(given,bytes),"closing the tab freed a folder ID that shell32 was given");
     std::cout<<"PASS: a folder ID given to shell32's New outlives the tab\n";

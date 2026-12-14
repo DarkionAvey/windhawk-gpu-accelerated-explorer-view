@@ -71,7 +71,9 @@ struct Live {
                 message.message==kMsgInlineTreeReopen || message.message==kMsgInlineSelectionNotice ||
                 message.message==kMsgReleaseShellNotify || message.message==kMsgDirectoryReady ||
                 message.message==kMsgInlineSelectionRename || message.message==kMsgPaletteReady ||
-                message.message==kMsgInlineIdentities || message.message==kMsgViewToggle ||                (message.message==WM_TIMER && message.wParam==kInlineTreeBusyTimerId));
+                message.message==kMsgInlineIdentities || message.message==kMsgViewToggle ||
+                message.message==kMsgTreeFoldersChanged || message.message==kMsgFilesystemChanged ||
+                (message.message==WM_TIMER && message.wParam==kInlineTreeBusyTimerId));
             if(owned) OverlayProc(message.hwnd,message.message,message.wParam,message.lParam);
             else { TranslateMessage(&message); DispatchMessageW(&message); }
             if(each) each();
@@ -80,13 +82,20 @@ struct Live {
     // The mod's own completion state: the open folder and every expanded
     // folder listed in their final order (InlineDirs::TreeSettled).
     bool Idle() {
-        // The folder's change watch is in place too: a change made before its
-        // Shell registration exists is never reported.
-        return InlineDirs::TreeSettled(state) && state.loaded && !state.directoryPending && !state.watchedChangePending &&
+        // The folders' change watches are in place too, and nothing they saw waits.
+        {
+            ExclusiveSrwLock lock(state.background->directoryLock);
+            const auto& work=*state.background;
+            if(work.treeWatchReady!=work.treeWatchWanted || work.treeChangesQueued || !work.treeChanges.Empty()) return false;
+        }
+        if(state.dirChange!=INVALID_HANDLE_VALUE && WaitForSingleObject(state.dirChange,0)==WAIT_OBJECT_0) return false;
+        return InlineDirs::TreeSettled(state) && state.loaded && !state.directoryPending &&
+            // A change of the open folder is held on purpose while a rename field is open.
+            (!state.watchedChangePending || state.rename.editor) &&
             (!state.watchToken || state.watchReceivedToken==state.watchToken);
     }
-    void Settle(const char* what) {
-        const bool idle=Eventually([&] { Pump(); ReceiveDirectoryResults(state); ReceiveInlineTreeResults(state); return Idle(); },30000);
+    void Settle(const char* what,const std::function<void()>& each={}) {
+        const bool idle=Eventually([&] { Pump(true,each); ReceiveDirectoryResults(state); ReceiveInlineTreeResults(state); return Idle(); },30000);
         if(!idle) {
             // What the mod was still waiting for: its queues, then each node.
             size_t jobs=0,sorts=0,results=0;
@@ -107,20 +116,26 @@ struct Live {
         Check(idle,what);
         StopRowTransition(state);
     }
-    // Completion, not time: deliver the Shell's change reports for these
-    // folders now (SHCNF_FLUSH returns once they are delivered), let the mod
-    // finish every job they start (Idle), then judge the outcome once. A wrong
-    // outcome fails at once instead of waiting out a deadline.
-    void Flush(std::initializer_list<std::wstring> relatives) {
-        const unsigned before=host.shellHints;
-        for(const auto& relative:relatives) {
-            const auto folder=relative.empty() ? root : Path(relative);
-            SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSH,folder.c_str(),nullptr);
+    // After real changes on disk: waits until the mod has answered them all.
+    // The system completes a folder watch before the change itself returns, so
+    // once the watch lane has been around again (it answers what it saw before
+    // it answers a wake) nothing is still unseen. No report is sent, and no
+    // listing is asked for: a change the mod misses stays missed.
+    // each: called after every message (Pump).
+    void Changed(const std::function<void()>& each={}) {
+        auto& work=*state.background;
+        unsigned long long asked=0;
+        {
+            ExclusiveSrwLock lock(work.directoryLock);
+            asked=++work.treeWatchWanted;
         }
-        // SHCNF_FLUSH returns once the Shell has sent its reports; under load
-        // they reach this window's queue later. Delivered means received here
-        // (the Shell may merge the reports into one).
-        Check(Eventually([&] {Pump(); return host.shellHints>before;},30000),"the Shell's refresh report never arrived");
+        SetEvent(work.watch.wake);
+        Check(Eventually([&] {
+            Pump(true,each);
+            ExclusiveSrwLock lock(work.directoryLock);
+            return work.treeWatchReady>=asked;
+        },30000),"the watch lane never answered");
+        Settle("the changed folders did not list",each);
     }
     template<class Done> void Settled(Done done,const char* what) {
         Settle(what);
@@ -435,28 +450,28 @@ static void TestInlineDirsLiveOutsideChanges(const std::wstring& fixture) {
     // A burst of creations in a nested folder.
     for(int i=0;i<20;++i) {
         const auto path=live.Path(L"alpha\\sub\\new"+std::to_wstring(i)+L".txt");
-        MakeFile(path); Notify(SHCNE_CREATE,path);
+        MakeFile(path);
     }
-    live.Until([&] {return live.Row(L"alpha\\sub\\new19.txt")>=0 && live.Row(L"alpha\\sub\\new0.txt")>=0 && live.Idle();},
+    live.Changed();
+    live.Settled([&] {return live.Row(L"alpha\\sub\\new19.txt")>=0 && live.Row(L"alpha\\sub\\new0.txt")>=0;},
         "files created inside an expanded folder did not appear");
     live.CheckConsistent("after creations");
     // Delete and rename children.
     Check(DeleteFileW(live.Path(L"alpha\\b.txt").c_str()),"outside delete");
-    Notify(SHCNE_DELETE,live.Path(L"alpha\\b.txt"));
     Check(MoveFileW(live.Path(L"gamma\\c.txt").c_str(),live.Path(L"gamma\\renamed.txt").c_str()),"outside rename");
-    Notify(SHCNE_RENAMEITEM,live.Path(L"gamma\\c.txt"),live.Path(L"gamma\\renamed.txt"));
-    live.Until([&] {return live.Row(L"alpha\\b.txt")<0 && live.Row(L"gamma\\c.txt")<0 &&
-        live.Row(L"gamma\\renamed.txt")>=0 && live.Idle();},"outside deletes/renames inside expanded folders were missed");
-    // Rename an expanded folder away: its tree state goes; the row follows.
+    live.Changed();
+    live.Settled([&] {return live.Row(L"alpha\\b.txt")<0 && live.Row(L"gamma\\c.txt")<0 &&
+        live.Row(L"gamma\\renamed.txt")>=0;},"outside deletes/renames inside expanded folders were missed");
+    // Rename an expanded folder: it stays expanded under its new name.
     Check(MoveFileW(live.Path(L"alpha\\sub").c_str(),live.Path(L"alpha\\moved").c_str()),"rename expanded folder");
-    Notify(SHCNE_RENAMEFOLDER,live.Path(L"alpha\\sub"),live.Path(L"alpha\\moved"));
-    live.Until([&] {return live.Row(L"alpha\\sub")<0 && live.Row(L"alpha\\moved")>=0 &&
-        live.Row(L"alpha\\sub\\deep.txt")<0 && live.Idle();},"a renamed expanded folder kept its old rows");
+    live.Changed();
+    live.Settled([&] {return live.Row(L"alpha\\sub")<0 && live.Row(L"alpha\\moved")>=0 &&
+        live.Row(L"alpha\\sub\\deep.txt")<0 && live.Row(L"alpha\\moved\\deep.txt")>=0;},"a renamed expanded folder kept its old rows or collapsed");
     Check(!FindInlineTreeNode(s,live.Path(L"alpha\\sub")),"a renamed expanded folder kept stale tree state");
     // Remove an expanded folder tree from under the view.
     std::filesystem::remove_all(live.Path(L"gamma"));
-    Notify(SHCNE_RMDIR,live.Path(L"gamma"));
-    live.Until([&] {return live.Row(L"gamma")<0 && live.Row(L"gamma\\inner\\i.txt")<0 && live.Idle();},
+    live.Changed();
+    live.Settled([&] {return live.Row(L"gamma")<0 && live.Row(L"gamma\\inner\\i.txt")<0;},
         "a removed expanded folder kept its rows");
     Check(!FindInlineTreeNode(s,live.Path(L"gamma\\inner")),"a removed folder's expanded child kept tree state");
     live.CheckConsistent("after outside changes");
@@ -825,17 +840,9 @@ static void TestInlineDirsLiveUnshownRename(const std::wstring& fixture) {
             [&](const auto& rename) { return !_wcsicmp(rename.from.c_str(),before.c_str()); });
     };
     Check(MoveFileW(before.c_str(),after.c_str()),"PRECONDITION: the file was not renamed on disk");
-    SHChangeNotify(SHCNE_RENAMEITEM,SHCNF_PATHW|SHCNF_FLUSH,before.c_str(),after.c_str());
-    // The mod's own record that it handled this report.
-    const auto handled=[&] {
-        return std::any_of(treeLog.begin(),treeLog.end(),[&](const std::wstring& line) {
-            return line.find(L"Shell change gone=")!=std::wstring::npos && line.find(before)!=std::wstring::npos; });
-    };
-    Check(Eventually([&] { live.Pump(true,observe); return handled(); },30000),
-        "PRECONDITION: the view never handled the Shell's rename report");
-    live.Settle("the folder did not settle after the rename");
+    live.Changed(observe);
     const bool gone=std::any_of(treeLog.begin(),treeLog.end(),[&](const std::wstring& line) {
-        return line.find(L"Shell change gone=1")!=std::wstring::npos && line.find(before)!=std::wstring::npos; });
+        return line.find(L"rename late=")!=std::wstring::npos && line.find(before)!=std::wstring::npos; });
     if(recorded || gone) {
         std::cout<<"CASE recorded="<<recorded<<" gone="<<gone<<std::endl;
         for(const auto& line:treeLog) std::wcout<<L"  "<<line<<std::endl;

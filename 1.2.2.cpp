@@ -1729,6 +1729,8 @@ constexpr UINT kMsgInlineSelectionRename = WM_APP + 91;
 constexpr UINT kMsgReleaseShellNotify = WM_APP + 92;
 // A selection's Shell IDs resolved on the tab's identity lane (InlineSelectionPidls).
 constexpr UINT kMsgInlineIdentities = WM_APP + 93;
+// The watch lane saw changes in expanded folders (ReceiveTreeChanges).
+constexpr UINT kMsgTreeFoldersChanged = WM_APP + 94;
 constexpr UINT kMsgThemeSettings = WM_APP + 85;
 // A multiple rename that could not be performed: shown from its own dispatch
 // after the rename transaction has unwound (lParam: the view token).
@@ -4351,6 +4353,27 @@ struct TabBackground : std::enable_shared_from_this<TabBackground> {
     std::deque<InlineTreeJob> treeSortJobs;
     std::deque<InlineTreeResult> treeResults;
     bool treeNotificationQueued = false;
+    // The file system watch of the expanded folders (TreeWatch, watch lane);
+    // directoryLock guards all of it. The owner publishes the folders to watch
+    // before it lists them; the lane answers with the folders to list again.
+    // An archive is a file: a change to it lists its node.
+    struct WatchedFolder {
+        std::wstring path;
+        bool archive = false;
+        bool operator==(const WatchedFolder&) const = default;
+    };
+    struct TreeChanges {
+        std::vector<std::wstring> folders; // Something in them changed; as the view spells them.
+        std::vector<std::pair<std::wstring, std::wstring>> renames; // Old and new path, in order.
+        std::vector<std::wstring> unwatched; // Folders the file system cannot watch.
+        bool Empty() const { return folders.empty() && renames.empty() && unwatched.empty(); }
+    };
+    std::wstring treeWatchOpenFolder; // Empty when the open folder is not on a disk.
+    std::vector<WatchedFolder> treeWatchFolders;
+    // Published; and watched, with every change before it answered.
+    unsigned long long treeWatchWanted = 0, treeWatchReady = 0;
+    TreeChanges treeChanges;
+    bool treeChangesQueued = false;
     using RetiredPayload=std::variant<std::vector<Entry>, RowDetailsCache,
         std::shared_ptr<const NamespaceIdentities>, std::shared_ptr<const std::vector<Entry>>,
         std::shared_ptr<const PresentationModel>, std::vector<IconPixels>, ClipboardPaths, EntryPathUpdates,
@@ -4723,7 +4746,9 @@ struct WorkerComApartment {
     // before returning to Windows. Dedicated lanes pump while awaiting work.
     HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     ~WorkerComApartment() { if (SUCCEEDED(result)) CoUninitialize(); }
-    DWORD Wait(HANDLE wake, HANDLE observed = INVALID_HANDLE_VALUE) const {
+    // more: further handles (the expanded folders' watches). WAIT_OBJECT_0 is
+    // the wake, + 1 the observed handle, + 2 any of `more`.
+    DWORD Wait(HANDLE wake, HANDLE observed = INVALID_HANDLE_VALUE, const std::vector<HANDLE>& more = {}) const {
         for (;;) {
             MSG message{};
             for (unsigned i = 0; i < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
@@ -4731,10 +4756,16 @@ struct WorkerComApartment {
                 DispatchMessageW(&message);
             }
             if (!wake) return WAIT_OBJECT_0;
-            HANDLE handles[]{wake, observed};
-            const DWORD count = observed == INVALID_HANDLE_VALUE ? 1 : 2;
-            const DWORD result = MsgWaitForMultipleObjectsEx(count, handles, INFINITE,
+            std::array<HANDLE, MAXIMUM_WAIT_OBJECTS - 1> handles{wake};
+            DWORD count = 1;
+            const bool observes = observed != INVALID_HANDLE_VALUE;
+            if (observes) handles[count++] = observed;
+            for (const HANDLE handle : more)
+                if (count < handles.size()) handles[count++] = handle;
+            const DWORD result = MsgWaitForMultipleObjectsEx(count, handles.data(), INFINITE,
                 QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (result > WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + count)
+                return observes && result == WAIT_OBJECT_0 + 1 ? result : WAIT_OBJECT_0 + 2;
             if (result != WAIT_OBJECT_0 + count) return result;
         }
     }
@@ -5557,8 +5588,11 @@ struct ViewState : FolderModel {
         // the Shell (archives, namespace folders) rather than Win32.
         SharedPidl identity;
         bool shell = false;
-        // Shell-listed nodes: the Shell's change reports for this folder.
+        // The Shell's change reports for this folder, where the file system
+        // watch cannot follow it: Shell-listed nodes, and `unwatched` ones.
         std::shared_ptr<ShellNotifyRegistration> registration;
+        bool unwatched = false; // The watch lane could not watch this folder's disk.
+        bool changedAgain = false; // Changed while its listing was on its way: list once more.
         // Where it is expanded: the paths of the expanded rows above it and its
         // own, joined by kInlineScopeSeparator (just its path at the top level).
         // The same item can show in two places (a drive in the open folder and
@@ -12233,9 +12267,9 @@ void WatchDirectory(ViewState& state) {
     CloseDirectoryWatch(state, !sameCreationContext);
     auto& work = *state.background;
     if (!work.hwnd) work.hwnd = state.hwnd;
-    // This PC too: its rows are a projection, but folders expanded from it
-    // (inline rows, Miller columns) take their change reports from this
-    // recursive Shell registration, as under any other root.
+    // This PC too: its rows are a projection, but items shown in folders
+    // expanded from it take their icon and property updates from this
+    // recursive Shell registration.
     if (!state.hwnd || !IsSupportedLocation(state.folderPath) ||
         !StartTabWorker(state.background, work.watch, DirectoryWorkerProc, THREAD_PRIORITY_NORMAL)) return;
     state.watchToken = g_nextToken.fetch_add(1);
@@ -14914,10 +14948,9 @@ bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
         }
         job.entries.clear();
         job.error = ERROR_SUCCESS;
-        // Its own change reports, for a folder outside the open folder's
-        // recursive filesystem watch: archives and namespace folders, and any
-        // folder expanded under a virtual root (This PC reports a recycled
-        // item's removal only to its folder's own registration).
+        // Its own change reports, for a folder the file system watch
+        // (TreeWatch) does not follow: archives, namespace folders, and
+        // folders on a disk that cannot be watched.
         const auto watchFolder = [&](PCIDLIST_ABSOLUTE folder) {
             if (!job.watch || !folder || !work.hwnd) return;
             SHChangeNotifyEntry entry{folder, FALSE};
@@ -15062,6 +15095,261 @@ bool EnumerateInlineTreeFolder(TabBackground& work, TabBackground::Worker& lane,
     return true;
 }
 
+// An exact match wins over a case-folded one (see the inline folder tree).
+template <class It, class PathOf>
+It FindPathPreferExact(It first, It last, const std::wstring& path, PathOf pathOf) {
+    It folded = last;
+    for (; first != last; ++first) {
+        const std::wstring& candidate = pathOf(*first);
+        if (candidate == path) return first;
+        if (folded == last && !_wcsicmp(candidate.c_str(), path.c_str())) folded = first;
+    }
+    return folded;
+}
+// Exact: a case-distinct sibling ("report" beside "Report") is not inside it.
+bool InlineTreeWithin(const std::wstring& path, const std::wstring& ancestor) {
+    if (path.size() <= ancestor.size() || ancestor.empty() ||
+        path.compare(0, ancestor.size(), ancestor) != 0) return false;
+    return path[ancestor.size()] == L'\\' || ancestor.back() == L'\\';
+}
+// An item's folder as the view spells folders: a drive root keeps its
+// backslash ("C:\"), so it compares equal to folderPath and node paths.
+std::wstring InlineTreeParent(const std::wstring& item) {
+    const size_t slash = item.find_last_of(L'\\');
+    return slash == std::wstring::npos ? std::wstring() :
+        item.substr(0, slash == 2 && item.size() > 1 && item[1] == L':' ? slash + 1 : slash);
+}
+// Whether the folders from `root` (not itself) down to `path` include a link
+// (a junction, symbolic link or mounted volume): its contents are elsewhere,
+// so a watch on `root` does not see them.
+bool FolderBehindLink(const std::wstring& root, const std::wstring& path) {
+    for (size_t at = root.size() + (root.ends_with(L'\\') ? 0 : 1); at < path.size();) {
+        const size_t end = std::min(path.find(L'\\', at), path.size());
+        WIN32_FIND_DATAW found{};
+        const HANDLE find = FindFirstFileW(LongPathForm(path.substr(0, end)).c_str(), &found);
+        if (find != INVALID_HANDLE_VALUE) {
+            FindClose(find);
+            if ((found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                IsReparseTagNameSurrogate(found.dwReserved0)) return true;
+        }
+        at = end + 1;
+    }
+    return false;
+}
+// A drive the user may want to remove: an open handle on it refuses "Safely
+// remove". The Shell's own registration gives way then.
+bool RemovableVolume(const std::wstring& path) {
+    if (path.size() < 3 || path[1] != L':') return false; // A network folder.
+    const UINT type = GetDriveTypeW(path.substr(0, 3).c_str());
+    if (type != DRIVE_FIXED) return type != DRIVE_REMOTE;
+    const HANDLE volume = CreateFileW((L"\\\\.\\" + path.substr(0, 2)).c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (volume == INVALID_HANDLE_VALUE) return false;
+    STORAGE_HOTPLUG_INFO info{};
+    DWORD bytes = 0;
+    const bool known = DeviceIoControl(volume, IOCTL_STORAGE_GET_HOTPLUG_INFO, nullptr, 0,
+        &info, sizeof(info), &bytes, nullptr);
+    CloseHandle(volume);
+    return known && (info.MediaRemovable || info.MediaHotplug || info.DeviceHotplug);
+}
+// The file system's own change reports for every expanded folder and Miller
+// column on a disk, whatever program made the change. One recursive watch
+// covers all of them below the open folder, however deep and in whichever
+// branch: one handle, and (unlike a handle in each folder) it does not stop
+// the folders between from being renamed. A folder outside it (below This PC
+// or a library) or behind a link is the top of a watch of its own. A change
+// only names the folder to list again; what left or arrived is what that
+// listing says. Lives on, and is only used by, the watch lane.
+class TreeWatch {
+    struct Root {
+        std::wstring path;
+        HANDLE folder = INVALID_HANDLE_VALUE, event = nullptr;
+        OVERLAPPED io{};
+        std::vector<DWORD> buffer = std::vector<DWORD>(16 * 1024); // 64 KB: the most a network folder takes.
+        std::wstring renamedFrom; // A rename's first half; the second follows.
+        bool listening = false;
+        explicit Root(const std::wstring& top) : path(top) {
+            event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (event) folder = CreateFileW(LongPathForm(top).c_str(), FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+        }
+        Root(const Root&) = delete;
+        Root& operator=(const Root&) = delete;
+        ~Root() {
+            if (listening) {
+                // The system owns the buffer until the request has ended.
+                DWORD bytes = 0;
+                CancelIoEx(folder, &io);
+                GetOverlappedResult(folder, &io, &bytes, TRUE);
+            }
+            if (folder != INVALID_HANDLE_VALUE) CloseHandle(folder);
+            if (event) CloseHandle(event);
+        }
+        bool Listen() {
+            io = {};
+            io.hEvent = event;
+            listening = folder != INVALID_HANDLE_VALUE && ReadDirectoryChangesW(folder, buffer.data(),
+                static_cast<DWORD>(buffer.size() * sizeof(DWORD)), TRUE,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
+                FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_CREATION,
+                nullptr, &io, nullptr);
+            return listening;
+        }
+    };
+    using Folder = TabBackground::WatchedFolder;
+    TabBackground& work;
+    std::vector<std::unique_ptr<Root>> roots;
+    std::map<std::wstring, Root*> covered; // Each folder's watch; null: the file system cannot watch it.
+    std::vector<Folder> folders;
+
+    static void AddOnce(std::vector<std::wstring>& list, const std::wstring& path) {
+        if (std::find(list.begin(), list.end(), path) == list.end()) list.push_back(path);
+    }
+    void Publish(TabBackground::TreeChanges&& found, unsigned long long ready) {
+        bool notify = false;
+        {
+            ExclusiveSrwLock lock(work.directoryLock);
+            auto& queued = work.treeChanges;
+            for (const auto& path : found.folders) AddOnce(queued.folders, path);
+            for (const auto& path : found.unwatched) AddOnce(queued.unwatched, path);
+            for (auto& rename : found.renames) queued.renames.push_back(std::move(rename));
+            work.treeWatchReady = ready;
+            if (!queued.Empty() && !work.stopping.load(std::memory_order_acquire))
+                notify = !std::exchange(work.treeChangesQueued, true);
+        }
+        if (notify && !PostMessageW(work.hwnd, kMsgTreeFoldersChanged, 0, 0)) {
+            ExclusiveSrwLock lock(work.directoryLock);
+            work.treeChangesQueued = false;
+        }
+    }
+    const Folder* Shown(const std::wstring& path) const {
+        const auto found = FindPathPreferExact(folders.begin(), folders.end(), path,
+            [](const Folder& folder) -> const std::wstring& { return folder.path; });
+        return found == folders.end() ? nullptr : &*found;
+    }
+    // The shown folder `item` is in. A change made through a short (8.3) name
+    // can be reported by it: then the parent's long name is asked for.
+    const Folder* ShownParent(const std::wstring& item) const {
+        const auto parent = InlineTreeParent(item);
+        const auto* shown = Shown(parent);
+        if (shown || parent.find(L'~') == std::wstring::npos) return shown;
+        std::vector<wchar_t> name(32768);
+        const DWORD length = GetLongPathNameW(LongPathForm(parent).c_str(), name.data(), static_cast<DWORD>(name.size()));
+        return length && length < name.size() ? Shown(std::wstring(name.data(), length)) : nullptr;
+    }
+    void AllOf(const Root& root, std::vector<std::wstring>& list) const {
+        for (const auto& [path, watch] : covered) if (watch == &root) AddOnce(list, path);
+    }
+    // Its watch ended (the folder or its drive is gone, or the share refused
+    // it): its folders take the Shell's reports instead and are listed again.
+    void Lose(Root& root, TabBackground::TreeChanges& found) {
+        if (g_perf.load(std::memory_order_relaxed))
+            ModLog(L"[GPU tree] the file system watch ended: %s", root.path.c_str());
+        AllOf(root, found.unwatched);
+        for (auto& [path, watch] : covered) if (watch == &root) watch = nullptr;
+        std::erase_if(roots, [&](const auto& other) { return other.get() == &root; });
+    }
+    void Collect(Root& root, TabBackground::TreeChanges& found) {
+        DWORD bytes = 0;
+        const bool read = GetOverlappedResult(root.folder, &root.io, &bytes, FALSE) != FALSE;
+        const DWORD error = read ? ERROR_SUCCESS : GetLastError();
+        if (error == ERROR_IO_INCOMPLETE) return;
+        root.listening = false;
+        if (error != ERROR_SUCCESS && error != ERROR_NOTIFY_ENUM_DIR) { Lose(root, found); return; }
+        // More changes than the buffer holds: which folders is unknown.
+        if (!bytes) { root.renamedFrom.clear(); AllOf(root, found.folders); }
+        for (size_t at = 0; at < bytes;) {
+            const auto* change = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(
+                reinterpret_cast<const BYTE*>(root.buffer.data()) + at);
+            const auto item = JoinPath(root.path,
+                std::wstring(change->FileName, change->FileNameLength / sizeof(wchar_t)));
+            const auto* parent = ShownParent(item);
+            if (parent) AddOnce(found.folders, parent->path);
+            if (const auto* self = Shown(item); self && self->archive) AddOnce(found.folders, self->path);
+            if (change->Action == FILE_ACTION_RENAMED_OLD_NAME) root.renamedFrom = item;
+            else if (change->Action == FILE_ACTION_RENAMED_NEW_NAME) {
+                const auto from = std::exchange(root.renamedFrom, {});
+                if (!from.empty() && (parent || Shown(from))) found.renames.emplace_back(from, item);
+            }
+            if (!change->NextEntryOffset) break;
+            at += change->NextEntryOffset;
+        }
+        // The system keeps the changes made since for this handle.
+        if (!root.Listen()) Lose(root, found);
+    }
+    // The watch `folder` is in, a new one if none covers it; null: none can.
+    Root* Cover(const Folder& folder, const std::wstring& openFolder) {
+        for (const auto& root : roots)
+            if (root->path == folder.path || (InlineTreeWithin(folder.path, root->path) &&
+                !FolderBehindLink(root->path, folder.path))) return root.get();
+        if (roots.size() >= MAXIMUM_WAIT_OBJECTS - 4) return nullptr;
+        const bool below = !openFolder.empty() && InlineTreeWithin(folder.path, openFolder);
+        if (!below && RemovableVolume(folder.path)) return nullptr;
+        // An archive is a file: the folder it is in is watched.
+        const bool file = folder.archive && !PathIsDirectoryW(LongPathForm(folder.path).c_str());
+        const std::wstring top = file ? InlineTreeParent(folder.path) : folder.path;
+        auto root = std::make_unique<Root>(below && !FolderBehindLink(openFolder, top) ? openFolder : top);
+        if (!root->Listen()) return nullptr;
+        if (g_perf.load(std::memory_order_relaxed))
+            ModLog(L"[GPU tree] file system watch on %s", root->path.c_str());
+        roots.push_back(std::move(root));
+        return roots.back().get();
+    }
+    void DropUnused() {
+        std::erase_if(roots, [&](const auto& root) {
+            return std::none_of(covered.begin(), covered.end(), [&](const auto& item) { return item.second == root.get(); });
+        });
+    }
+public:
+    explicit TreeWatch(TabBackground& owner) : work(owner) {}
+    std::vector<HANDLE> Events() const {
+        std::vector<HANDLE> events;
+        for (const auto& root : roots) events.push_back(root->event);
+        return events;
+    }
+    // Answers every change reported so far, then watches the folders the owner
+    // published last.
+    void Update() {
+        std::wstring openFolder;
+        unsigned long long wanted = 0, ready = 0;
+        {
+            ExclusiveSrwLock lock(work.directoryLock);
+            wanted = work.treeWatchWanted;
+            ready = work.treeWatchReady;
+            folders = work.treeWatchFolders; // Changes are matched to the folders shown now.
+            openFolder = work.treeWatchOpenFolder;
+        }
+        TabBackground::TreeChanges found;
+        for (size_t i = roots.size(); i-- > 0;)
+            if (WaitForSingleObject(roots[i]->event, 0) == WAIT_OBJECT_0) Collect(*roots[i], found);
+        if (wanted != ready) {
+            std::erase_if(covered, [&](const auto& item) {
+                return std::none_of(folders.begin(), folders.end(),
+                    [&](const Folder& folder) { return folder.path == item.first; });
+            });
+            DropUnused();
+            // Outer folders first: an inner one is then inside their watch.
+            std::sort(folders.begin(), folders.end(),
+                [](const Folder& a, const Folder& b) { return a.path.size() < b.path.size(); });
+            for (const auto& folder : folders) {
+                if (covered.contains(folder.path)) continue;
+                const size_t before = roots.size();
+                auto* root = Cover(folder, openFolder);
+                covered[folder.path] = root;
+                if (!root && !folder.archive) found.unwatched.push_back(folder.path);
+                // A new watch: what changed between the folders' listings and it.
+                if (roots.size() != before)
+                    for (const auto& other : folders)
+                        if (other.path == root->path || InlineTreeWithin(other.path, root->path))
+                            AddOnce(found.folders, other.path);
+            }
+            DropUnused();
+        }
+        if (!found.Empty() || wanted != ready) Publish(std::move(found), wanted);
+    }
+};
+
 DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
     auto& lane = *static_cast<TabBackground::Worker*>(context);
     auto& work = *lane.owner;
@@ -15079,6 +15367,8 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
     std::shared_ptr<FolderChangeStamp> observedFolder;
     unsigned long long observedToken = 0;
     bool watchNotified = false;
+    std::optional<TreeWatch> treeWatch;
+    if (watchLane) treeWatch.emplace(work);
     ShellSizeBinding sizeBinding; // Declared after the apartment; released before it.
     StatusIconCache statusIconCache;
     for (;;) {
@@ -15086,7 +15376,12 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
             observedFolder.reset();
         const HANDLE change = observedFolder && !watchNotified ?
             observedFolder->change : INVALID_HANDLE_VALUE;
-        const DWORD wakeResult = apartment.Wait(lane.wake, change);
+        const DWORD wakeResult = apartment.Wait(lane.wake, change,
+            treeWatch ? treeWatch->Events() : std::vector<HANDLE>{});
+        if (wakeResult == WAIT_OBJECT_0 + 2 && !work.stopping.load(std::memory_order_acquire)) {
+            treeWatch->Update();
+            continue;
+        }
         if (wakeResult == WAIT_OBJECT_0 + 1 && !work.stopping.load(std::memory_order_acquire)) {
             if (observedFolder &&
                 work.watchGeneration.load(std::memory_order_acquire) == observedToken) {
@@ -15109,6 +15404,7 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
         // Before any listing, which may read a folder's saved arrangement.
         if (namesLane) SaveQueuedArrangements(work);
         watchNotified = false; // The owner rearmed the event, or changed folders.
+        if (treeWatch) treeWatch->Update();
         DirectoryJob directory;
         DetailJob detail;
         DirectoryWatchJob watch;
@@ -15183,6 +15479,8 @@ DWORD WINAPI DirectoryWorkerProc(LPVOID context) {
             } else if (propertiesLane && !work.retiredEntries.empty()) {
                 retired = std::move(work.retiredEntries.front());
                 work.retiredEntries.pop_front();
+            } else if (watchLane && work.treeWatchWanted != work.treeWatchReady) {
+                // Folders published since the update above: the wake stays set.
             } else if (lane.wake) { ResetEvent(lane.wake); if (work.stopping.load(std::memory_order_acquire)) SetEvent(lane.wake); }
             else {
                 lane.scheduled.store(false, std::memory_order_release);
@@ -17039,6 +17337,9 @@ void RevalidateActiveSort(ViewState& state, const std::vector<std::wstring>* ite
 // rebuilds the rows with the usual insert/remove motion, so an unchanged tree
 // shows nothing, and a folder already shown never brings back its spinner.
 bool RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node, bool reorder = false);
+void PublishTreeWatch(ViewState& state);
+void NoteInlineItemChange(ViewState& state, const std::wstring& path);
+void ReviewEditedItem(ViewState& state, const std::wstring& folder);
 // expandedFolders: also list every expanded folder again (F5, returning to
 // the tab). Explorer's own enumeration events describe its folder only, so
 // they leave expanded folders to their own change notifications.
@@ -17107,6 +17408,7 @@ void ObserveDirectoryWatch(ViewState& state, ULONGLONG now, bool shellNotificati
             return;
         }
         if (state.background->watch.wake) SetEvent(state.background->watch.wake);
+        ReviewEditedItem(state, state.folderPath);
     }
     if (!state.watchedChangePending) {
         state.watchedChangeVerifyOnly = verifyOnly;
@@ -18419,33 +18721,10 @@ float RestoredViewportAnchorTarget(const ViewState& state, int index,
 // case-folded one, as in IndexedPathRow and GpuRowForNativePath; the folded
 // match stays for a path spelled otherwise (a Shell report). Scopes are the
 // view's own keys and compare exactly (FindInlineTreeScope).
-template <class It, class PathOf>
-It FindPathPreferExact(It first, It last, const std::wstring& path, PathOf pathOf) {
-    It folded = last;
-    for (; first != last; ++first) {
-        const std::wstring& candidate = pathOf(*first);
-        if (candidate == path) return first;
-        if (folded == last && !_wcsicmp(candidate.c_str(), path.c_str())) folded = first;
-    }
-    return folded;
-}
 ViewState::InlineTreeNode* FindInlineTreeNode(ViewState& state, const std::wstring& path) {
     const auto node = FindPathPreferExact(state.inlineTree.begin(), state.inlineTree.end(), path,
         [](const auto& n) -> const std::wstring& { return n.path; });
     return node != state.inlineTree.end() ? &*node : nullptr;
-}
-// Exact: a case-distinct sibling ("report" beside "Report") is not inside it.
-bool InlineTreeWithin(const std::wstring& path, const std::wstring& ancestor) {
-    if (path.size() <= ancestor.size() || ancestor.empty() ||
-        path.compare(0, ancestor.size(), ancestor) != 0) return false;
-    return path[ancestor.size()] == L'\\' || ancestor.back() == L'\\';
-}
-// An item's folder as the view spells folders: a drive root keeps its
-// backslash ("C:\"), so it compares equal to folderPath and node paths.
-std::wstring InlineTreeParent(const std::wstring& item) {
-    const size_t slash = item.find_last_of(L'\\');
-    return slash == std::wstring::npos ? std::wstring() :
-        item.substr(0, slash == 2 && item.size() > 1 && item[1] == L':' ? slash + 1 : slash);
 }
 std::wstring InlineChildScope(const std::wstring& ownerScope, const std::wstring& path) {
     return ownerScope.empty() ? path : ownerScope + kInlineScopeSeparator + path;
@@ -18579,6 +18858,7 @@ void ClearInlineTreeNodes(ViewState& state) {
     }
     state.inlineTree.clear();
     state.inlineTreeFolder.clear();
+    PublishTreeWatch(state);
     state.inlineTreeLastExpanded.clear();
     state.inlineTreeLastExpandedScope.clear();
     state.inlineHiddenSelection.clear();
@@ -18645,6 +18925,31 @@ void InlineTreeBusyTick(ViewState& state) {
     if (shown || state.inlineTreeSpinners.size() != before) { RegisterViewAnimation(state); Redraw(state); }
     ScheduleInlineTreeBusy(state);
 }
+// Tells the watch lane which expanded folders (and Miller columns) are shown.
+// Called wherever one is listed, renamed or closed; the same set costs a compare.
+void PublishTreeWatch(ViewState& state) {
+    if (!state.background) return;
+    auto& work = *state.background;
+    std::vector<TabBackground::WatchedFolder> folders;
+    if (state.inlineTreeFolder == state.folderPath)
+        for (const auto& node : state.inlineTree) {
+            if (!IsTargetPath(node.path)) continue;
+            TabBackground::WatchedFolder folder{node.path, node.shell};
+            if (std::find(folders.begin(), folders.end(), folder) == folders.end()) folders.push_back(std::move(folder));
+        }
+    const std::wstring openFolder = IsTargetPath(state.folderPath) && !state.namespaceIdentities ?
+        state.folderPath : std::wstring();
+    {
+        ExclusiveSrwLock lock(work.directoryLock);
+        if (work.treeWatchFolders == folders && (folders.empty() || work.treeWatchOpenFolder == openFolder)) return;
+        work.treeWatchFolders = std::move(folders);
+        work.treeWatchOpenFolder = openFolder;
+        ++work.treeWatchWanted;
+    }
+    if (!work.hwnd) work.hwnd = state.hwnd;
+    if (StartTabWorker(state.background, work.watch, DirectoryWorkerProc, THREAD_PRIORITY_NORMAL))
+        SetEvent(work.watch.wake);
+}
 bool RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node, bool reorder) {
     if (DiagnosticsEnabled() && MillerLayout(state))
         ModLog(L"[GPU miller] relist node=%s reorder=%d caller=%p", node.path.c_str(), int(reorder), __builtin_return_address(0));
@@ -18655,6 +18960,8 @@ bool RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node, bo
     const bool sortOnly = reorder && node.loaded && node.received == node.request &&
         node.error == ERROR_SUCCESS;
     CancelInlineTreeNode(node);
+    if (!sortOnly) node.changedAgain = false; // This listing starts after the change.
+    PublishTreeWatch(state); // Watched before it is listed: no change falls between.
     node.cancelled = std::make_shared<std::atomic<bool>>(false);
     node.request = ++state.inlineTreeRequest;
     // A Miller column keeps its folder's own order (resolved on the lane);
@@ -18704,13 +19011,8 @@ bool RequestInlineTreeNode(ViewState& state, ViewState::InlineTreeNode& node, bo
     job.depth = node.depth;
     job.folder = node.identity;
     job.shell = node.shell;
-    // A filesystem folder under a virtual root (This PC, a library) is outside
-    // any recursive filesystem watch of the open folder: it watches itself.
-    // A library's path is a drive path too, but it is listed by its Shell
-    // provider (namespace identities), and its registration does not cover
-    // its locations' folders.
-    job.watch = !node.registration && (node.shell || !IsTargetPath(state.folderPath) ||
-        state.namespaceIdentities);
+    // A folder on a disk is watched by the file system (TreeWatch).
+    job.watch = !node.registration && (node.shell || node.unwatched);
     if (sortOnly) {
         // The lane copies the rows from the node's shared snapshot; only a
         // node whose rows the owner edited since is copied here.
@@ -19368,6 +19670,7 @@ void CloseInlineTreeScope(ViewState& state, const std::wstring& scope) {
         state.inlineTree.erase(state.inlineTree.begin() + ptrdiff_t(i));
     }
     std::erase_if(state.miller.owned, inside);
+    PublishTreeWatch(state);
     SyncInlineTreeSpinners(state);
     ScheduleInlineTreeBusy(state);
 }
@@ -20477,12 +20780,6 @@ void RevealInlineTreeReturn(ViewState& state) {
     if (!loading || (best >= 0 && state.entries[size_t(best)].path == target))
         state.inlineTreeReturnPath.clear();
 }
-// A Shell change below an expanded folder (the tab's notifications are
-// recursive): that folder is listed again, latest request wins. An expanded
-// folder that was deleted or moved away is forgotten with its descendants;
-// its own row leaves through its parent's listing (or the tab's own folder's).
-// A folder renamed in place keeps its expansion (and its descendants') under
-// the new name, whoever renamed it.
 void SetIndexedEntryPath(ViewState& state, int row, const std::wstring& path);
 void RenameInlineTreeItem(ViewState& state, const std::wstring& oldPath, const std::wstring& newPath,
                           const std::wstring& name, const std::wstring& label);
@@ -20527,6 +20824,7 @@ bool ForgetInlineTreeNodes(ViewState& state, const std::wstring& path) {
         state.inlineTree.erase(state.inlineTree.begin() + ptrdiff_t(i));
         removed = true;
     }
+    if (removed) PublishTreeWatch(state);
     return removed;
 }
 // The expanded folders (Miller column folders) directly inside `parent` that
@@ -20555,98 +20853,80 @@ bool ForgetMissingInlineNodes(ViewState& state, const std::vector<std::wstring>&
     }
     return removed;
 }
-void NoteInlineTreeChange(ViewState& state, const std::wstring& path, const std::wstring& renamed, bool gone) {
-    if (DiagnosticsEnabled())
-        ModLog(L"[GPU miller ns] change gone=%d nodes=%zu parentNode=%d treeFolder=%s root=%s path=%s renamed=%s",
-            int(gone), state.inlineTree.size(), int(FindInlineTreeNode(state, InlineTreeParent(path)) != nullptr),
-            state.inlineTreeFolder.c_str(), state.folderPath.c_str(), path.c_str(), renamed.c_str());
+// Something in an expanded folder (or column) changed, whoever says so: the
+// folder is listed again, and that listing alone decides which rows stay,
+// leave or arrive. While a listing is on its way one more follows it, so a
+// folder that changes all the time still shows each listing.
+void ListChangedInlineFolder(ViewState& state, ViewState::InlineTreeNode& node) {
+    if (node.received != node.request || node.orderPending) node.changedAgain = true;
+    else RequestInlineTreeNode(state, node);
+}
+// An item changed, appeared or left: the expanded folder it is in is listed
+// again, and so is the item itself if it is an expanded archive.
+void NoteInlineItemChange(ViewState& state, const std::wstring& path) {
     if (state.inlineTree.empty() || state.inlineTreeFolder != state.folderPath) return;
-    // An item the view does not show (inside a folder that is not expanded):
-    // no row or expansion changes, so no disk check and no rename work runs
-    // on this thread. An expanded parent still lists again (below).
-    if (gone && !InlineTreeShowsItem(state, path)) {
-        if (g_perf.load(std::memory_order_relaxed))
-            ModLog(L"[GPU tree] Shell change outside the shown items: %s", path.c_str());
-        gone = false;
-    }
-    // A file saved by replacing it (archivers, many editors: write a new file,
-    // delete the old, rename the new into place) is reported deleted although
-    // it is there again: it stays expanded and is listed again instead.
-    if (gone && renamed.empty() && GetFileAttributesW(LongPathForm(path).c_str()) != INVALID_FILE_ATTRIBUTES) {
-        for (auto& node : state.inlineTree)
-            if (node.path == path) RequestInlineTreeNode(state, node);
-        gone = false;
-    }
-    // A late report of a rename the item has since left (a case-only rename
-    // and back: "report" -> "Report" reported after the view shows "report"
-    // again) names a spelling the file system no longer holds: it changes no
-    // row or expansion; the re-lists below confirm the folder. The file system
-    // decides (DiskSpellingOf); a name outside a file-system folder (an
-    // archive or namespace item) is handled as before.
-    // Nor does a report whose old name the file system holds again, spelled
-    // so (a new item made with the old name before the report came): which
-    // row is which is unknown until the re-lists below.
-    if (gone && !renamed.empty()) {
+    const auto* folder = FindInlineTreeNode(state, InlineTreeParent(path));
+    const auto* self = FindInlineTreeNode(state, path);
+    for (auto& node : state.inlineTree) // A folder can show in two places.
+        if ((folder && node.path == folder->path) || (self && self->shell && node.path == self->path))
+            ListChangedInlineFolder(state, node);
+}
+// An item was renamed, whoever renamed it. In the same folder, its row keeps
+// its selection and its expansion (its descendants' too) under the new name;
+// a move to another folder is a change of both folders.
+// A report can come late: the file system then no longer holds the new name
+// spelled so, or holds the old one again (a new item), and which row is which
+// is unknown until the folder's listing. A name outside a file-system folder
+// (an archive or namespace item) is taken as reported.
+void NoteInlineItemRename(ViewState& state, const std::wstring& path, const std::wstring& renamed) {
+    if (state.inlineTree.empty() || state.inlineTreeFolder != state.folderPath) return;
+    if (InlineTreeParent(path) == InlineTreeParent(renamed) && InlineTreeShowsItem(state, path)) {
         const auto spelling = DiskSpellingOf(renamed);
-        if (spelling == DiskSpelling::OtherCase || spelling == DiskSpelling::Missing ||
-            DiskSpellingOf(path) == DiskSpelling::Exact) {
-            if (g_perf.load(std::memory_order_relaxed))
-                ModLog(L"[GPU tree] Shell rename report is stale: %s -> %s", path.c_str(), renamed.c_str());
-            gone = false;
-        }
-    }
-    bool removed = false;
-    const bool renamedInPlace = gone && !renamed.empty() && InlineTreeParent(path) == InlineTreeParent(renamed);
-    if (renamedInPlace) {
-        // Its row (in its folder's listing) and every expanded node at or
-        // below it follow the new name; the re-lists confirm them.
-        const size_t slash = renamed.find_last_of(L'\\');
-        const std::wstring leaf = slash == std::wstring::npos ? renamed : renamed.substr(slash + 1);
-        // A folder of the open folder's own rows takes the new name at once,
-        // as the rename box's commit does: a rebuild before the open folder
-        // re-lists still finds its expanded node under it (no rows leave).
-        if (const int row = RowLeftByRename(state, path); row >= 0 && !state.entries[size_t(row)].treeDepth) {
-            state.entries[size_t(row)].name = leaf; state.entries[size_t(row)].label.clear();
-            SetIndexedEntryPath(state, row, renamed);
-        }
-        RenameInlineTreeItem(state, path, renamed, leaf, L"");
+        const bool late = spelling == DiskSpelling::OtherCase || spelling == DiskSpelling::Missing ||
+            DiskSpellingOf(path) == DiskSpelling::Exact;
         if (g_perf.load(std::memory_order_relaxed))
-            ModLog(L"[GPU tree] Shell rename keeps expansion: %s -> %s", path.c_str(), renamed.c_str());
-    }
-    if (gone && !renamedInPlace) removed |= ForgetInlineTreeNodes(state, path);
-    // A deleted item leaves its folder's listing at once, as an open folder's
-    // own rows do; the re-list below still confirms the folder. A rename keeps
-    // its row until the re-list publishes the new name (no gap). A move out of
-    // the folder (the Recycle Bin's report too) leaves it as a delete does.
-    if (gone && !renamedInPlace)
-        if (auto* node = FindInlineTreeNode(state, InlineTreeParent(path))) {
-            auto& children = node->children;
-            const auto end = std::remove_if(children.begin(), children.end(), [&](const Entry& child) {
-                return child.path == path;
-            });
-            if (end != children.end()) {
-                std::vector<Entry> retired(std::make_move_iterator(end), std::make_move_iterator(children.end()));
-                children.erase(end, children.end());
-                RetireCachedEntries(state, node->presented); RetireCachedEntries(state, node->paneRows); node->childPathIndex.reset(); // No longer these rows.
-                RetireCachedEntries(state, retired);
-                removed = true;
+            ModLog(L"[GPU tree] rename late=%d: %s -> %s", int(late), path.c_str(), renamed.c_str());
+        if (!late) {
+            const size_t slash = renamed.find_last_of(L'\\');
+            const std::wstring leaf = slash == std::wstring::npos ? renamed : renamed.substr(slash + 1);
+            // A folder of the open folder's own rows takes the new name at once,
+            // as the rename box's commit does: a rebuild before the open folder
+            // re-lists still finds its expanded node under it (no rows leave).
+            if (const int row = RowLeftByRename(state, path); row >= 0 && !state.entries[size_t(row)].treeDepth) {
+                state.entries[size_t(row)].name = leaf;
+                state.entries[size_t(row)].label.clear();
+                SetIndexedEntryPath(state, row, renamed);
             }
+            RenameInlineTreeItem(state, path, renamed, leaf, L"");
         }
+    }
+    NoteInlineItemChange(state, path);
+    NoteInlineItemChange(state, renamed);
+}
+// The watch lane's answer (TreeWatch): renames first, so a folder's listing
+// finds its rows under their new names.
+void ReceiveTreeChanges(ViewState& state) {
+    if (!state.background) return;
+    TabBackground::TreeChanges changes;
+    {
+        ExclusiveSrwLock lock(state.background->directoryLock);
+        changes = std::exchange(state.background->treeChanges, {});
+        state.background->treeChangesQueued = false;
+    }
     if (g_perf.load(std::memory_order_relaxed))
-        ModLog(L"[GPU tree] Shell change gone=%d removed=%d: %s", gone, removed, path.c_str());
-    // Each parent once: a rename in place names the same folder twice, and a
-    // second request would only cancel and reissue the first.
-    ViewState::InlineTreeNode* requested = nullptr;
-    for (const auto* item : {&path, &renamed})
-        if (!item->empty())
-            if (auto* node = FindInlineTreeNode(state, InlineTreeParent(*item)); node && node != requested) {
-                RequestInlineTreeNode(state, *node);
-                requested = node;
-            }
-    if (removed) {
-        SyncInlineTreeSpinners(state);
-        ScheduleInlineTreeBusy(state);
-        RegraftInlineTree(state);
+        ModLog(L"[GPU tree] file system changes: folders=%zu renames=%zu unwatched=%zu first=%s",
+            changes.folders.size(), changes.renames.size(), changes.unwatched.size(),
+            changes.folders.empty() ? L"" : changes.folders.front().c_str());
+    for (const auto& [from, to] : changes.renames) NoteInlineItemRename(state, from, to);
+    const auto holds = [](const std::vector<std::wstring>& paths, const std::wstring& path) {
+        return std::find(paths.begin(), paths.end(), path) != paths.end();
+    };
+    for (const auto& folder : changes.folders) ReviewEditedItem(state, folder);
+    for (auto& node : state.inlineTree) {
+        if (!node.shell && !node.unwatched && holds(changes.unwatched, node.path)) {
+            node.unwatched = true;
+            RequestInlineTreeNode(state, node); // Takes the Shell's reports, then lists.
+        } else if (holds(changes.folders, node.path)) ListChangedInlineFolder(state, node);
     }
 }
 // A committed rename of any row (an inline child or one of the open folder's
@@ -20929,6 +21209,8 @@ void ReceiveInlineTreeResults(ViewState& state) {
         changed = true;
     }
     if (ForgetMissingInlineNodes(state, unlisted)) changed = animate = true;
+    for (auto& node : state.inlineTree)
+        if (node.changedAgain && node.received == node.request && !node.orderPending) RequestInlineTreeNode(state, node);
     SyncInlineTreeSpinners(state);
     ScheduleInlineTreeBusy(state);
     // Also a rebuild held back while a rename field was open (now closed).
@@ -21023,6 +21305,12 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
             const auto found = childRows.find(identity);
             row.newIndex = found == childRows.end() ? -1 : found->second;
         }
+        // The presented rows of renamed folders take their new paths now: the
+        // selection and the caret follow their items below.
+        if (!state.inlineRowRenames.empty())
+            for (int row = 0; row < int(state.entries.size()); ++row)
+                if (state.entries[size_t(row)].treeDepth)
+                    SetIndexedEntryPath(state, row, InlineRowIdentity(state, state.entries[size_t(row)].path));
         // A rename older than this listing's request is reflected in it.
         std::erase_if(state.inlineRowRenames, [&](const auto& rename) { return rename.directoryToken < state.directoryToken; });
         grafted = true;
@@ -32818,7 +33106,8 @@ void Paint(ViewState& state) {
             SelectionRect(state, i, v.top, v.height, xName, nameRight, listEnd, v.left, v.width,&shape);
         // A Miller column's open folder, beside the real selection: its
         // highlight shrinks to a square at the row's end, as wide as it is tall,
-        // and never narrower than the chevron with its inset on both sides.
+        // and never narrower than the chevron with its inset on both sides,
+        // unless the name is in the way: it never reaches under the text.
         if (i == state.millerPathRow && MillerLayout(state) && !ModelSelected(state, i))
             if (const float collapse = MillerPathCollapse(state); collapse > 0.f) {
                 const float cell = std::max(selection.bottom - selection.top,
@@ -32828,9 +33117,17 @@ void Paint(ViewState& state) {
                 // selection is drawn edge to edge past the margin (no corner
                 // rounding): it then runs to that edge as a tab of the row,
                 // wider than tall, so it does not float short of the edge.
-                const float cellEnd = std::min(selection.right, LayoutItem(state, v).cell.right);
-                const float end = selection.right;
-                const float left = std::max(selection.left, cellEnd - cell);
+                const auto item = LayoutItem(state, v);
+                // A filename-only highlight ends with the name, not at the row's end.
+                const float end = ViewOptionEnabled(state, g_filenameOnly) ? item.cell.right : selection.right;
+                const float cellEnd = std::min(end, item.cell.right);
+                // Half of the gap that layout keeps between a full-width name and
+                // the chevron: that name is as far from the highlight as the
+                // highlight's edge is from the chevron.
+                const float textEnd = item.text.left + NameTrailingGap(state) * .5f +
+                    SelectedFilenameWidth(state, i, std::max(0.f, item.text.right - item.text.left));
+                const float chevronStart = cellEnd - MillerChevronInset(state) - MillerChevronGlyph(state);
+                const float left = std::max({selection.left, cellEnd - cell, std::min(textEnd, chevronStart)});
                 selection.left += (left - selection.left) * collapse;
                 selection.right += (end - selection.right) * collapse;
             }
@@ -37084,6 +37381,8 @@ void FinalizeDestroyedRenameEditor(ViewState& state, HWND editor) {
     r.tab = r.native = nullptr;
     // Expanded rows held back while renaming are rebuilt after the rename
     // transaction unwinds (posted: its completion still addresses rows).
+    // A change of the open folder waited for the field too.
+    if (state.watchedChangePending) QueueDirectoryChangeFlush(state);
     if (state.inlineTreeRegraftDeferred && IsWindow(state.hwnd))
         PostMessageW(state.hwnd, kMsgInlineTreeReady, WPARAM(state.lifetimeToken), 0);
     r.finishing = false;
@@ -38685,7 +38984,7 @@ void RollbackOptimisticNavigation(HWND overlay, const std::wstring& destination)
 // answer. Coalesced and posted: never inside a selection commit.
 // Also when the Miller column in use changes: the command bar then evaluates
 // its commands again (RefreshCommandBar), and the mod answers New for the
-// column in use (MillerNewFolderFor), so New follows the column, not column 0.
+// column in use (NewTargetFolder), so New follows the column, not column 0.
 // The command bar evaluates commands only on navigation, through
 // CommandBarViewAdapter::OnBrowserNavigated (measured by
 // call stacks: SelectionChanged and SetNavigationState with the same state do
@@ -38693,6 +38992,8 @@ void RollbackOptimisticNavigation(HWND overlay, const std::wstring& destination)
 // calls it again.
 using CommandBarNavigated_t = HRESULT (*)(void*);
 CommandBarNavigated_t g_commandBarNavigatedOriginal = nullptr;
+// The command bar evaluates New on this thread: never an open item menu's answer.
+thread_local bool t_commandBarEvaluates = false;
 std::vector<HWND> FrameOverlays(HWND frame);
 // A tab's part in a command bar event, for a bar that shows wrong commands:
 // its folder and view, and the window it is in now beside the one it was
@@ -38722,7 +39023,9 @@ void RefreshCommandBar(ViewState& state) {
     }
     if (DiagnosticsEnabled()) LogCommandBarTab(state, sibling ? L"refresh (adapter from a sibling tab)" : L"refresh");
     const ComPtr<IUnknown> held = state.commandBar; // Explorer code runs: the tab may close.
+    const bool evaluates = std::exchange(t_commandBarEvaluates, true);
     const HRESULT hr = g_commandBarNavigatedOriginal(state.commandBarThis);
+    t_commandBarEvaluates = evaluates;
     if (DiagnosticsEnabled()) ModLog(L"[GPU commandbar] refresh returned hr=0x%08X", static_cast<unsigned>(hr));
 }
 std::wstring CommandColumnFolder(ViewState& state) {
@@ -39080,6 +39383,12 @@ bool InstallInlineIdentities(ViewState& state) {
     if (g_perf.load(std::memory_order_relaxed)) {
         if (job->failed) ModLog(L"[GPU tree] selected item has no Shell identity: %s", job->missing.c_str());
         else ModLog(L"[GPU tree] selection identities built: %zu items in %.2f ms (identity lane)", job->items.size(), job->milliseconds);
+    }
+    // The item is gone and nothing said so (a disk without change reports):
+    // its folder is listed again.
+    if (job->failed && !job->missing.empty()) {
+        if (InlineTreeParent(job->missing) == state.folderPath) ObserveDirectoryWatch(state, GetTickCount64(), true);
+        NoteInlineItemChange(state, job->missing);
     }
     cache.items = std::move(job->items);
     cache.keys = std::move(job->keys);
@@ -48408,6 +48717,26 @@ bool HandleTouchPointer(ViewState& state, UINT message, WPARAM wParam) {
 // The item Explorer asked to rename exists: rename it as a created item
 // (its row, expanding its folder if needed; Explorer's own editor, if it
 // still appears, is adopted).
+void AcceptExpectedEdit(ViewState& s);
+// Something in `folder` changed on disk. The rename field closes if its item is
+// gone (the listing waits while the field is open); the item Explorer asked to
+// rename before it existed takes the field if it is here now.
+void ReviewEditedItem(ViewState& state, const std::wstring& folder) {
+    const auto exists = [](const std::wstring& path) {
+        if (GetFileAttributesW(LongPathForm(path).c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+        const DWORD error = GetLastError();
+        return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+    };
+    const auto inFolder = [&](const std::wstring& path) {
+        return IsTargetPath(path) && InlineTreeParent(path) == folder;
+    };
+    if (state.rename.editor && !state.rename.finishing && inFolder(state.rename.path) && !exists(state.rename.path)) {
+        if (g_perf.load(std::memory_order_relaxed))
+            ModLog(L"[GPU rename] edited item is gone: %s", state.rename.path.c_str());
+        CloseRenameEditor(state, true);
+    }
+    if (inFolder(state.expectedEditPath) && exists(state.expectedEditPath)) AcceptExpectedEdit(state);
+}
 void AcceptExpectedEdit(ViewState& s) {
     if (s.expectedEditPath.empty() || s.expectedEditToken != s.token) { s.expectedEditPath.clear(); return; }
     // Explorer's latest request supersedes an earlier item still waiting
@@ -49044,7 +49373,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 if (((event & (SHCNE_UPDATEDIR | SHCNE_UPDATEITEM)) && self) || child) {
                     if (g_perf.load(std::memory_order_relaxed))
                         ModLog(L"[GPU tree] Shell change in expanded namespace folder event=0x%08X: %s", event, node.path.c_str());
-                    RequestInlineTreeNode(*s, node);
+                    ListChangedInlineFolder(*s, node);
                 }
             }
         if (namespaceChange) {
@@ -49065,7 +49394,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 QueueShellItemUpdate(*s, NamespaceItemKey(identity.get()));
             // A namespace root's expanded filesystem folders (a drive's folder
             // under This PC, a library location) take the change as under a
-            // filesystem root: their rows leave or arrive with the report.
+            // filesystem root.
             if (structural && identity && !s->inlineTree.empty()) {
                 std::wstring changed, renamed;
                 auto storage = std::make_unique<ShellPathStorage>();
@@ -49077,9 +49406,8 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 if (DiagnosticsEnabled())
                     ModLog(L"[GPU miller ns] namespace root change event=0x%08X path=%s renamed=%s root=%s",
                         event, changed.c_str(), renamed.c_str(), s->folderPath.c_str());
-                if (!changed.empty())
-                    NoteInlineTreeChange(*s, changed, renamed,
-                        (event & (SHCNE_DELETE | SHCNE_RMDIR | SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER)) != 0);
+                if (!changed.empty() && !renamed.empty()) NoteInlineItemRename(*s, changed, renamed);
+                else if (!changed.empty()) NoteInlineItemChange(*s, changed);
             }
             return 0;
         }
@@ -49099,7 +49427,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (g_perf.load(std::memory_order_relaxed))
                 ModLog(L"[GPU tree] Shell folder refresh event=0x%08X expanded=%d: %s",
                     event, node != nullptr, created.c_str());
-            if (node) RequestInlineTreeNode(*s, *node);
+            if (node) ListChangedInlineFolder(*s, *node);
         }
         if (s && structural && !created.empty() && !s->inlineTree.empty()) {
             std::wstring renamed;
@@ -49108,8 +49436,8 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 if (ShellPathFromIDList(renamedIdentity.get(), storage->value, ARRAYSIZE(storage->value), GPFIDL_DEFAULT))
                     renamed = storage->value;
             }
-            NoteInlineTreeChange(*s, created, renamed,
-                (event & (SHCNE_DELETE | SHCNE_RMDIR | SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER)) != 0);
+            if (!renamed.empty()) NoteInlineItemRename(*s, created, renamed);
+            else NoteInlineItemChange(*s, created);
         }
         const bool folderSizes = s && FolderSizesUsed(*s);
         const bool folderPreviews = s && MakeIconKeyContext(*s).folderPreviews;
@@ -51602,6 +51930,9 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         return 0;
     case kMsgInlineSelectionNotice:
         if (s && wParam == WPARAM(s->lifetimeToken)) DeliverInlineSelectionNotice(*s);
+        return 0;
+    case kMsgTreeFoldersChanged:
+        if (s) ReceiveTreeChanges(*s);
         return 0;
     case kMsgInlineIdentities:
         if (s) ReceiveInlineIdentities(*s);
@@ -55238,7 +55569,7 @@ using NewItemInvoke_t = HRESULT (*)(void*, IShellItemArray*, IBindCtx*);
 using DefViewPopup_t = HRESULT (*)(void*, IUnknown*, UINT, POINT, int);
 NewMenuInitialize_t g_newMenuInitializeOriginal = nullptr;
 NewItemInvoke_t g_newItemInvokeOriginal = nullptr;
-SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller, bool* refuse = nullptr);
+SharedPidl NewTargetFolder(PCIDLIST_ABSOLUTE folder, const wchar_t* caller, bool* refuse = nullptr);
 DefViewPopup_t g_defViewPopupOriginal = nullptr;
 using DefViewCleanupMenu_t = void (*)(void*);
 DefViewCleanupMenu_t g_defViewCleanupMenu = nullptr; // Not hooked; called by ReleaseHeldItemMenu.
@@ -55259,9 +55590,9 @@ HRESULT STDMETHODCALLTYPE NewMenuInitializeHook(IShellExtInit* self, PCIDLIST_AB
     if (g_unloading.load(std::memory_order_relaxed)) return g_newMenuInitializeOriginal(self, folder, data, key);
     if (t_newMenuFolder) return g_newMenuInitializeOriginal(self, t_newMenuFolder, data, key);
     // Elsewhere (the command bar's New), the Miller column in use. Kept for
-    // the Shell by MillerNewFolderFor.
+    // the Shell by NewTargetFolder.
     bool refuse = false;
-    const SharedPidl working = MillerNewFolderFor(folder, L"init", &refuse);
+    const SharedPidl working = NewTargetFolder(folder, L"init", &refuse);
     if (refuse) return E_FAIL;
     return g_newMenuInitializeOriginal(self, working ? working.get() : folder, data, key);
 }
@@ -55421,6 +55752,36 @@ OwnedPidl ItemMenuFolder(void* defView, IUnknown* menu) {
         FAILED(withSelection->GetSelection(IID_PPV_ARGS(&items)))) return {};
     return SingleFolderItem(items.Get());
 }
+// A folder's item menu with New, from its popup until it closes. Windows 11's
+// menu draws its own New and asks the view's folder, not the menu's, whether
+// New is available (This PC: no) and which items it has (a drive's root:
+// Folder only). While this menu is open, both answers are its folder's
+// (NewTargetFolder). One for each tab thread; the next menu replaces it.
+struct FolderItemMenu {
+    HWND owner = nullptr;
+    unsigned long long lifetime = 0, token = 0;
+    SharedPidl folder; // Kept for the Shell (KeepForShell).
+    bool building = false; // Inside CDefView's popup call.
+};
+thread_local FolderItemMenu t_folderItemMenu;
+void ForgetNewTarget(const SharedPidl& folder);
+void EndFolderItemMenu() {
+    if (t_folderItemMenu.folder) ForgetNewTarget(t_folderItemMenu.folder);
+    t_folderItemMenu = {};
+}
+// The open item menu's folder on this thread; ends the record of a closed one.
+SharedPidl OpenFolderItemMenu() {
+    const FolderItemMenu& menu = t_folderItemMenu;
+    if (!menu.folder || t_commandBarEvaluates) return {};
+    if (menu.building) return menu.folder;
+    const auto* state = State(menu.owner);
+    if (state && state->lifetimeToken == menu.lifetime && state->token == menu.token &&
+        state->nativeContextMenuToken == state->token &&
+        (state->nativeContextMenuOpening || state->nativeContextMenuPending ||
+            (state->nativeContextMenuFocus && GetFocus() == state->nativeContextMenuFocus))) return menu.folder;
+    EndFolderItemMenu();
+    return {};
+}
 void NoteColumnMenuPopup(IUnknown* menu);
 bool ColumnMenuBuilding();
 bool ColumnClassicPending();
@@ -55464,8 +55825,17 @@ HRESULT DefViewPopupHook(void* self, IUnknown* menu, UINT flags, POINT point, in
                 SUCCEEDED(added.As(&init)) && SUCCEEDED(init->Initialize(KeepForShell(folder.get()), nullptr, nullptr))) {
                 ComPtr<FolderNewMenu> combined;
                 combined.Attach(new FolderNewMenu(explorer, added));
-                if (ViewState* live = State(owner)) live->heldItemMenu = combined->Alive();
-                return g_defViewPopupOriginal(self, static_cast<IContextMenu3*>(combined.Get()), flags, point, mode);
+                EndFolderItemMenu();
+                if (ViewState* live = State(owner)) {
+                    live->heldItemMenu = combined->Alive();
+                    t_folderItemMenu = {owner, live->lifetimeToken, live->token,
+                        SharedPidl(KeepForShell(folder.get()), [](PCIDLIST_ABSOLUTE) {}), true};
+                }
+                const HRESULT hr = g_defViewPopupOriginal(self, static_cast<IContextMenu3*>(combined.Get()), flags, point, mode);
+                // A classic menu closed inside the call; Windows 11's is open.
+                t_folderItemMenu.building = false;
+                OpenFolderItemMenu();
+                return hr;
             }
         }
     return g_defViewPopupOriginal(self, menu, flags, point, mode);
@@ -55624,10 +55994,10 @@ ViewState* ColumnMenuOwner() {
 }
 // Audit #4 (1.1.39): which path clears the column menu, to find the signal
 // that marks Windows 11's menu as closed.
-void ForgetMillerNewRecord(const SharedPidl& folder);
+void ForgetNewTarget(const SharedPidl& folder);
 void EndColumnMenu(const wchar_t* why = L"cleanup") {
     // The record the menu published for other threads ends with it.
-    if (t_columnMenu.owner && t_columnMenu.folder) ForgetMillerNewRecord(t_columnMenu.folder);
+    if (t_columnMenu.owner && t_columnMenu.folder) ForgetNewTarget(t_columnMenu.folder);
     if (t_columnMenu.owner && DiagnosticsEnabled())
         ModLog(L"[GPU menu] column menu cleared (%s) shown=%d repost=%d: %s", why, int(t_columnMenu.shown),
             int(t_columnMenu.repost), t_columnMenu.scope.c_str());
@@ -55636,10 +56006,16 @@ void EndColumnMenu(const wchar_t* why = L"cleanup") {
 // The tab closes or the mod unloads: its menu record holds Explorer's menu
 // object, and nothing else on this thread would release it. Runs on the tab's
 // thread (DisposeOverlayState).
-void EndColumnMenuOf(HWND owner) { if (owner && t_columnMenu.owner == owner) EndColumnMenu(L"its tab closed"); }
+void EndColumnMenuOf(HWND owner) {
+    if (owner && t_columnMenu.owner == owner) EndColumnMenu(L"its tab closed");
+    if (owner && t_folderItemMenu.owner == owner) EndFolderItemMenu();
+}
 // Any other menu request ends the column menu (its commands are over); the
 // column's own request is the one being built.
-void ColumnMenuRequestStarts() { if (!t_columnMenuBuild) EndColumnMenu(L"another menu request"); }
+void ColumnMenuRequestStarts() {
+    EndFolderItemMenu();
+    if (!t_columnMenuBuild) EndColumnMenu(L"another menu request");
+}
 bool ColumnMenuBuilding() { return (t_columnMenuBuild > 0 || t_columnMenu.repost) && ColumnMenuOwner(); }
 bool ColumnMenuActive() { return (t_columnMenuBuild > 0 || t_columnMenuInvoke > 0) && ColumnMenuOwner(); }
 HWND VisibleOwnedPopup(HWND frame);
@@ -55739,7 +56115,7 @@ HRESULT ColumnMenuViewFolder(IFolderView* view, REFIID riid, void** out) {
     return FAILED(hr) ? hr : E_NOINTERFACE;
 }
 
-// ---- New (command bar and Windows 11's menu) for the Miller column in use ----
+// ---- The folder of New (command bar and Windows 11's menu) ----
 // Measured by call stacks on Windows 11 26100 and confirmed by substituting a
 // fixed folder:
 // shell32 decides New from the view's folder, column 0's, passed as an
@@ -55790,34 +56166,44 @@ void MillerNewTab(MillerNewSearch& search, ViewState* state) {
 // tab can be read. The tab's thread publishes its last answer, "column 0's
 // folder -> the column in use", and another thread uses it only for that same
 // column 0 folder. Immutable IDs under a lock; tab state never crosses threads.
-std::mutex g_millerNewRecordLock;
-SharedPidl g_millerNewColumn0, g_millerNewFolder;
-void PublishMillerNewRecord(PCIDLIST_ABSOLUTE column0, const SharedPidl& folder) {
+std::mutex g_newTargetLock;
+SharedPidl g_newTargetOpen, g_newTargetFolder;
+void PublishNewTarget(PCIDLIST_ABSOLUTE column0, const SharedPidl& folder) {
     PIDLIST_ABSOLUTE copy = folder ? ILCloneFull(column0) : nullptr;
-    std::lock_guard lock(g_millerNewRecordLock);
-    g_millerNewColumn0 = copy ? SharedPidl(copy, TaskMemDeleter{}) : SharedPidl{};
-    g_millerNewFolder = copy ? folder : SharedPidl{};
+    std::lock_guard lock(g_newTargetLock);
+    g_newTargetOpen = copy ? SharedPidl(copy, TaskMemDeleter{}) : SharedPidl{};
+    g_newTargetFolder = copy ? folder : SharedPidl{};
 }
-void ForgetMillerNewRecord(const SharedPidl& folder) {
-    std::lock_guard lock(g_millerNewRecordLock);
-    if (!g_millerNewFolder || !PidlBytesEqual(g_millerNewFolder.get(), folder.get())) return; // Another menu's record.
-    g_millerNewColumn0 = {}; g_millerNewFolder = {};
+void ForgetNewTarget(const SharedPidl& folder) {
+    std::lock_guard lock(g_newTargetLock);
+    if (!g_newTargetFolder || !PidlBytesEqual(g_newTargetFolder.get(), folder.get())) return; // Another menu's record.
+    g_newTargetOpen = {}; g_newTargetFolder = {};
 }
-SharedPidl RecordedMillerNewFolder(PCIDLIST_ABSOLUTE given) {
+SharedPidl RecordedNewTarget(PCIDLIST_ABSOLUTE given) {
     SharedPidl column0, folder;
     {
-        std::lock_guard lock(g_millerNewRecordLock);
-        column0 = g_millerNewColumn0;
-        folder = g_millerNewFolder;
+        std::lock_guard lock(g_newTargetLock);
+        column0 = g_newTargetOpen;
+        folder = g_newTargetFolder;
     }
     return folder && SameShellFolder(column0.get(), given) ? folder : SharedPidl{};
 }
-// The folder of the Miller column in use when `folder` is column 0's of a
+// The folder New is for when Windows asks about `folder`, for every menu and
+// the command bar: the right-clicked folder's while its item menu is open (any
+// view), else the folder of the Miller column in use when `folder` is column 0's of a
 // Miller tab on this thread (else the record its thread published); empty when
 // column 0 is in use or no tab matches.
-SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller, bool* refuse) {
+SharedPidl NewTargetFolder(PCIDLIST_ABSOLUTE folder, const wchar_t* caller, bool* refuse) {
     if (refuse) *refuse = false;
     if (!folder || g_unloading.load(std::memory_order_relaxed)) return {};
+    // The right-clicked folder's menu is open: its New is that folder's, in
+    // every view, whatever folder the tab has open.
+    if (const SharedPidl item = OpenFolderItemMenu()) {
+        const bool own = SameShellFolder(item.get(), folder);
+        if (!own) PublishNewTarget(folder, item);
+        if (DiagnosticsEnabled()) ModLog(L"[GPU menu] New %s: source=item menu redirected=%d", caller, int(!own));
+        return own ? SharedPidl{} : item;
+    }
     MillerNewSearch search{folder};
     EnumThreadWindows(GetCurrentThreadId(), [](HWND, LPARAM context) -> BOOL {
         ++reinterpret_cast<MillerNewSearch*>(context)->windows;
@@ -55846,8 +56232,8 @@ SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller, b
         if (working) working = SharedPidl(KeepForShell(working.get()), [](PCIDLIST_ABSOLUTE) {});
         // Only an open column menu is answered on another thread (its menu's
         // details); any other answer here ends the record.
-        PublishMillerNewRecord(folder, wcscmp(source, L"menu") ? SharedPidl{} : working);
-    } else if (!search.windows && (working = RecordedMillerNewFolder(folder))) {
+        PublishNewTarget(folder, wcscmp(source, L"menu") ? SharedPidl{} : working);
+    } else if (!search.windows && (working = RecordedNewTarget(folder))) {
         source = L"record";
     }
     if (DiagnosticsEnabled()) {
@@ -55864,14 +56250,14 @@ SharedPidl MillerNewFolderFor(PCIDLIST_ABSOLUTE folder, const wchar_t* caller, b
 bool TargetReadOnlyHook(PCIDLIST_ABSOLUTE folder) {
     ApiCallbackGuard callback(ApiHook::InlineMenu);
     bool refuse = false;
-    const SharedPidl working = MillerNewFolderFor(folder, L"state", &refuse);
+    const SharedPidl working = NewTargetFolder(folder, L"state", &refuse);
     if (refuse) return true; // As a read-only folder: New is unavailable.
     return g_targetReadOnlyOriginal(working ? working.get() : folder);
 }
 HRESULT NewItemSubCommandsCreateHook(PCIDLIST_ABSOLUTE folder, REFIID riid, void** out) {
     ApiCallbackGuard callback(ApiHook::InlineMenu);
     bool refuse = false;
-    const SharedPidl working = MillerNewFolderFor(folder, L"list", &refuse);
+    const SharedPidl working = NewTargetFolder(folder, L"list", &refuse);
     if (refuse) { if (out) *out = nullptr; return E_FAIL; }
     return g_newItemSubCommandsCreateOriginal(working ? working.get() : folder, riid, out);
 }
@@ -55881,7 +56267,9 @@ HRESULT NewItemSubCommandsCreateHook(PCIDLIST_ABSOLUTE folder, REFIID riid, void
 HRESULT CommandBarNavigatedHook(void* adapter) {
     ApiCallbackGuard callback(ApiHook::InlineMenu);
     if (DiagnosticsEnabled()) ModLog(L"[GPU commandbar] Explorer navigated adapter=%p", adapter);
+    const bool evaluates = std::exchange(t_commandBarEvaluates, true);
     const HRESULT hr = g_commandBarNavigatedOriginal(adapter);
+    t_commandBarEvaluates = evaluates;
     if (DiagnosticsEnabled())
         ModLog(L"[GPU commandbar] Explorer's update returned adapter=%p hr=0x%08X", adapter, static_cast<unsigned>(hr));
     if (!adapter || g_unloading.load(std::memory_order_relaxed)) return hr;

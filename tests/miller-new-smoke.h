@@ -61,7 +61,7 @@ static void TestMillerNewTarget(const std::wstring& fixture) {
     {
         Regression::Scope scope("column 0 in use");
         ActivateMillerColumn(s, 0);
-        Check(!MillerNewFolderFor(root.get(), L"test"), "New was redirected while the first column is in use");
+        Check(!NewTargetFolder(root.get(), L"test"), "New was redirected while the first column is in use");
         const auto inRoot = NewItemFixture::Children(strip.live.root), inAlpha = NewItemFixture::Children(alpha);
         NewFolderFor(root.get());
         Check(!NewItemFixture::NewChild(inRoot, strip.live.root).empty(), "New did not create in the first column's folder");
@@ -70,16 +70,16 @@ static void TestMillerNewTarget(const std::wstring& fixture) {
     {
         Regression::Scope scope("column 1 in use");
         ActivateMillerColumn(s, 1);
-        const SharedPidl first = MillerNewFolderFor(root.get(), L"test");
+        const SharedPidl first = NewTargetFolder(root.get(), L"test");
         Check(SamePath(PathOf(first.get()), alpha), "New was not given the active column's folder");
-        const SharedPidl again = MillerNewFolderFor(root.get(), L"test");
+        const SharedPidl again = NewTargetFolder(root.get(), L"test");
         Check(again.get() == first.get(), "the mod did not keep one copy of the folder it gave");
         const auto inRoot = NewItemFixture::Children(strip.live.root), inAlpha = NewItemFixture::Children(alpha);
         NewFolderFor(root.get());
         Check(!NewItemFixture::NewChild(inAlpha, alpha).empty(), "New did not create in the active column's folder");
         Check(NewItemFixture::Children(strip.live.root) == inRoot, "New created in the first column's folder");
         const auto alphaId = ParseFolder(alpha);
-        Check(!MillerNewFolderFor(alphaId.get(), L"test"), "a folder other than the first column's was redirected");
+        Check(!NewTargetFolder(alphaId.get(), L"test"), "a folder other than the first column's was redirected");
     }
     std::cout << "PASS: New is made in the Miller column in use, and in the first column while it is in use\n";
 }
@@ -100,7 +100,7 @@ static void TestMillerNewColumnMenu(const std::wstring& fixture) {
         std::wstring answer;
         std::thread worker([&] {
             const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            answer = PathOf(MillerNewFolderFor(root.get(), L"test").get());
+            answer = PathOf(NewTargetFolder(root.get(), L"test").get());
             if (SUCCEEDED(com)) CoUninitialize();
         });
         worker.join();
@@ -125,7 +125,7 @@ static void TestMillerNewColumnMenu(const std::wstring& fixture) {
     {
         MenuFixture::Session menu(s.hwnd);
         MenuFixture::during = [&] {
-            menuAnswer = PathOf(MillerNewFolderFor(root.get(), L"test").get());
+            menuAnswer = PathOf(NewTargetFolder(root.get(), L"test").get());
             ComPtr<IFolderView> view; ComPtr<IPersistFolder2> folder; PIDLIST_ABSOLUTE current = nullptr;
             if (SUCCEEDED(s.folderView.As(&view)) &&
                 ColumnMenuViewFolder(view.Get(), IID_PPV_ARGS(&folder)) == S_OK && folder &&
@@ -148,7 +148,7 @@ static void TestMillerNewColumnMenu(const std::wstring& fixture) {
     ComPtr<IFolderView> view; ComPtr<IUnknown> unused;
     Check(SUCCEEDED(s.folderView.As(&view)) && ColumnMenuViewFolder(view.Get(), IID_PPV_ARGS(&unused)) == S_FALSE,
         "the view kept answering the column's folder after its menu closed");
-    Check(SamePath(PathOf(MillerNewFolderFor(root.get(), L"test").get()), sub), "New did not return to the active column");
+    Check(SamePath(PathOf(NewTargetFolder(root.get(), L"test").get()), sub), "New did not return to the active column");
     Check(onPool().empty(), "another thread kept the closed menu's column");
     std::cout << "PASS: an open column menu decides New on the tab's thread and the menu's thread-pool thread, until it closes\n";
 }

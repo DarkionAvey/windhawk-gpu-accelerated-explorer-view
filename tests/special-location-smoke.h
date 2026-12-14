@@ -212,5 +212,18 @@ static void TestThisPcExpandedChanges(const std::wstring& fixture) {
         Check(SUCCEEDED(op->DeleteItem(Item(JoinPath(alpha,L"a2.txt")).Get(),nullptr)),"PRECONDITION: queue the delete");
     });
     compare("after a delete under This PC the folder lists differently from the Shell");
+    // By another program: no report is sent.
+    const auto made=JoinPath(alpha,L"made.txt"), named=JoinPath(alpha,L"named.txt");
+    InlineDirs::MakeFile(made); live.Changed();
+    compare("a file another program made under This PC did not show");
+    Check(MoveFileW(made.c_str(),named.c_str()),"PRECONDITION: rename the file"); live.Changed();
+    compare("a file another program renamed under This PC did not change");
+    Check(DeleteFileW(named.c_str()),"PRECONDITION: delete the file"); live.Changed();
+    compare("a file another program deleted under This PC stayed");
+    // The watch holds no folder between the drive and alpha: each can be renamed.
+    const auto renamedRoot=JoinPath(fixture,L"special-this-pc-renamed");
+    Check(MoveFileW(root.c_str(),renamedRoot.c_str()),"a folder above an expanded one could not be renamed");
+    Check(MoveFileW(renamedRoot.c_str(),root.c_str()),"a folder above an expanded one could not be renamed back");
+    live.Changed();
     std::cout<<"PASS: folders expanded down from This PC follow the Shell's reports and stay expanded\n";
 }
