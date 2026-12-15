@@ -2120,6 +2120,10 @@ static void TestPreviewInput() {
 #include "folder-new-menu-smoke.h"
 #include "column-divider-smoke.h"
 #include "group-layout-smoke.h"
+#include "deletion-place-smoke.h"
+#include "viewport-layout-smoke.h"
+#include "target-stress-smoke.h"
+#include "view-paint-done-smoke.h"
 #include "regression-manifest.h"
 #include <set>
 

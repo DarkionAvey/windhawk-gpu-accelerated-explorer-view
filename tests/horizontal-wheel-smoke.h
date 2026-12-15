@@ -36,6 +36,8 @@ struct Details {
         OptionEffects::MakeFiles(folder,names);
         canvas=std::make_unique<OptionEffects::Canvas>(folder,int(names.size()),dpi,rtl);
         OptionEffects::PrepareProbe(*canvas,settings);
+        // Its Name column stays as wide as set: an auto-fit would narrow it.
+        canvas->Apply(settings,L"Columns.autoRefitColumns",L"false");
         canvas->Layout(FVM_DETAILS,16);
         pitch=LayoutRowVisual(State(),1,1.f).top-LayoutRowVisual(State(),0,1.f).top;
         Check(pitch>0.f,"PRECONDITION: two rows");
@@ -47,7 +49,10 @@ struct Details {
     // Both axes at their start, with room for every distance tried here.
     void Start() {
         auto& s=State();
+        canvas->Settle();
         s.columns[0].width=float(Scale96(6000,ViewDpi(s))); UpdateColumns(s);
+        // The columns have settled, as once Explorer has read them and a frame showed them.
+        s.nativeColumnsDirty=false; s.columnPresentationPending=false;
         SetHorizontalScroll(s,0.f); SetScrollImmediate(s,0.f);
         Check(HorizontalScrollLimit(s)>float(Scale96(4000,ViewDpi(s))),"PRECONDITION: the columns do not overflow the view");
     }

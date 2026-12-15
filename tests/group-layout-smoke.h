@@ -28,11 +28,13 @@ struct DrawnList {
         std::set<std::wstring> groups;
         bool repeated=false,moved=drawn.total!=s.total;
         for(const auto& section:s.sections) repeated|=!groups.insert(section.key).second;
-        std::set<int> lines;
+        // A line of a grid holds several items, each at its own left edge.
+        std::set<std::pair<int,int>> lines;
         bool covered=false;
         for(int i=0;i<s.total && !moved;++i) {
             moved|=fabsf(DocumentRowTop(s,i)-DocumentRowTop(drawn,i))>.5f;
-            covered|=!lines.insert(int(lroundf(DocumentRowTop(drawn,i)))).second;
+            covered|=!lines.insert({int(lroundf(DocumentRowTop(drawn,i))),int(lroundf(DocumentRowLeft(drawn,i)))}).second;
+            moved|=fabsf(DocumentRowLeft(s,i)-DocumentRowLeft(drawn,i))>.5f;
         }
         if(repeated || moved || covered) for(int i=0;i<std::min(s.total,drawn.total);++i)
             std::cout<<"ROW "<<i<<" depth="<<s.entries[size_t(i)].treeDepth<<" "<<Ascii(s.entries[size_t(i)].name)

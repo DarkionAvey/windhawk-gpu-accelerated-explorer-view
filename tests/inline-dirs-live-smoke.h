@@ -37,6 +37,7 @@ struct Live {
     ViewState& state=host.state;
     std::wstring root;
     InlineDirs::OptionScope option{true};
+    bool keepMotion=false; // Settle ends the rows' motion, unless the test follows it.
     Live(const std::wstring& folder,int rows) : root(folder) {
         if(!g_writeFactory)
             Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
@@ -114,7 +115,7 @@ struct Live {
                         <<L"/"<<node.request<<L" orderPending="<<node.orderPending<<std::endl;
         }
         Check(idle,what);
-        StopRowTransition(state);
+        if(!keepMotion) StopRowTransition(state);
     }
     // After real changes on disk: waits until the mod has answered them all.
     // The system completes a folder watch before the change itself returns, so

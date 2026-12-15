@@ -11,9 +11,20 @@
 - **IMPROVED** The README now shows Miller columns, expandable folders and right-button drag.
 - **IMPROVED** The README now tells what Sort by and Group by in a Miller column save, and where.
 
+- **FIXED** A window opened by another program (Show in folder from a browser, a script) showed a command bar with only bare icons and a Filter menu until you clicked in the folder.
 - **FIXED** In a grouped list with expanded folders, rows could be drawn on top of each other or leave blank lines after you saved or renamed a file. They could still be clicked where they should have been.
 - **FIXED** Grouping by file extension no longer shows the same group several times, or mixes up rows, when a folder has both `.TXT` and `.txt` files.
-- **FIXED** After a sort, a grouping change or a change on disk, items now slide from where they were. Before, some appeared from nowhere, vanished or jumped.
+- **FIXED** After you delete an item inside an expanded folder or a Miller column, Up and Down now continue from where it was, also after Undo. Before, they started again from the folder. In grouped lists they no longer jump to the first heading.
+- **FIXED** After a sort, a grouping change or a change on disk, items now slide from where they were. Before, some appeared from nowhere, vanished or jumped. This holds at every window size and zoom, also when the list scrolls to another place by itself, and while you scroll with the mouse wheel. Rows that start and end out of view no longer slide through it, and expanding a large folder no longer slides a stack of its items out of view.
+- **FIXED** In icon, tile and content views, a sort or grouping change after folders were expanded in Details could leave the view with no items to draw.
+- **FIXED** In Miller columns, deleting an item near the end of a scrolled column no longer makes its rows jump while they move.
+- **FIXED** In Miller columns, a column's own Sort by and Group by now move its rows also while the column changes width. Before, the rows jumped to their new places.
+- **FIXED** When another program renames a file while the list is being updated, its row no longer jumps.
+- **FIXED** When only a file's details change (size, date) while rows are still moving, those rows no longer snap to their places.
+- **FIXED** With Miller columns, sorting the first column while another program changed files could leave the view waiting forever for its folders.
+- **FIXED** "Show in folder" while another program changed the folder could select the item but not scroll to it.
+- **FIXED** "Show in folder" while another program changed the folder could be lost: the earlier item stayed selected.
+- **FIXED** When the folder changed during a smooth scroll, the scroll stopped before it got to its place.
 - **FIXED** Expanded folders and Miller columns now follow every change on disk: new, renamed, moved and deleted items, also ones sent to the Recycle Bin or changed by another program. Before, a deleted item could stay in the list and give "cannot find the file" errors, or a new one could be missing.
 - **FIXED** A selected item inside an expanded folder keeps its selection when another program renames a folder above it.
 - **FIXED** The rename box now closes when its item is deleted, and the rename box of a new item opens, whichever program made the change.

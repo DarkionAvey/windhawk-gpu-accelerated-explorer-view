@@ -1731,6 +1731,8 @@ constexpr UINT kMsgReleaseShellNotify = WM_APP + 92;
 constexpr UINT kMsgInlineIdentities = WM_APP + 93;
 // The watch lane saw changes in expanded folders (ReceiveTreeChanges).
 constexpr UINT kMsgTreeFoldersChanged = WM_APP + 94;
+// The list has presented a native view's folder: tell the view's listeners (wParam: lifetime).
+constexpr UINT kMsgViewPaintDone = WM_APP + 95;
 constexpr UINT kMsgThemeSettings = WM_APP + 85;
 // A multiple rename that could not be performed: shown from its own dispatch
 // after the rename transaction has unwound (lParam: the view token).
@@ -5768,6 +5770,8 @@ struct ViewState : FolderModel {
     // the interface its OnBrowserNavigated was called on.
     ComPtr<IUnknown> commandBar;
     void* commandBarThis = nullptr;
+    // The native view window whose first paint the list announced (kMsgViewPaintDone).
+    HWND viewPaintDoneNative = nullptr;
     // The CDefView object behind this tab's native view, learned in the mod's
     // own menu request (InlineMenuOwner), and the folder it was learned in.
     void* inlineMenuView = nullptr;
@@ -6847,7 +6851,7 @@ struct ViewState : FolderModel {
     X(entries) X(total) X(rootTotal) X(entryPathIndex) X(entryPathUpdates) X(millerRevealPath) X(millerBarRoomFrom) X(millerBarRoomTo) X(millerBarRoomStarted) \
     X(zoomAnchorRow) X(zoomFromScroll) X(pinchRevealRow) X(pinchAnchorRow) X(pinchAnchorFraction) X(pinchAnchorPath) X(pinchAnchorToken) \
     X(displayedOrderHash) X(displayedMetadataHash) X(selectedFlags) X(loaded) X(namesPreview) \
-    X(selected) X(anchor) X(hovered) X(keyboardCaretVisible) X(vacantKeyboardRow) \
+    X(selected) X(anchor) X(hovered) X(keyboardCaretVisible) X(vacantKeyboardRow) X(restoredKeyboardRow) X(postDeletionFocusPath) \
     X(keyboardSectionKey) X(hotSection) X(groupAnimating) X(sectionBadges) \
     X(scrollNow) X(scrollTarget) X(animationActive) X(smoothStart) X(smoothDelta) X(smoothStartedQpc) \
     X(selectionFadeRows) X(selectionFadeStartedQpc) X(selectionFadeActive) \
@@ -6899,7 +6903,7 @@ struct ListPane {
     // ViewState's own defaults for the fields whose zero is meaningful.
     ListPane() {
         sort = displayedSort = DefaultSort();
-        selected = anchor = hovered = vacantKeyboardRow = hotSection = -1;
+        selected = anchor = hovered = vacantKeyboardRow = restoredKeyboardRow = hotSection = -1;
         keyboardSelectionTo = hoverLabelRow = -1;
         marqueeBeforeDragSelected = marqueeBeforeDragAnchor = -1;
         hoverFromHeight = hoverToHeight = 1.f;
@@ -8246,6 +8250,9 @@ float CurrentRowProgress(const ViewState& state) {
 // out of sight, and a longer way only makes it race through the view (a row
 // from far away would show on the last frame alone, as a jump). The end on
 // screen is kept. `oldTop` is the place in the window when the motion started.
+// Both ends are judged in the view as it was then, and the way found scrolls
+// with the document: a scroll during the motion moves the row, but never
+// changes which end is kept (that change would make the row jump).
 void LimitRowTravel(const ViewState& state, float oldTop, float& from, float& to) {
     if (state.zoomLayoutTransition) return; // The viewport itself moves there.
     RECT client{};
@@ -8253,10 +8260,22 @@ void LimitRowTravel(const ViewState& state, float oldTop, float& from, float& to
     const float bottom = static_cast<float>(client.bottom);
     const float limit = std::max(0.f, bottom - state.headerPx) + state.rowPx;
     const float travel = to - from;
-    if (fabsf(travel) <= limit) return;
+    const float scrolled = from - oldTop;
+    const float end = to - scrolled;
     const bool startShown = oldTop + state.rowPx > state.headerPx && oldTop < bottom;
-    if (startShown) to = from + std::copysign(limit, travel);
-    else from = to - std::copysign(limit, travel);
+    const bool endShown = end + state.rowPx > state.headerPx && end < bottom;
+    // Out of view at both ends: it does not move through the view.
+    if (!startShown && !endShown) {
+        from = to;
+        return;
+    }
+    if (fabsf(travel) <= limit) return;
+    // The nearer end stays out of the view as it is now (a scroll during the
+    // motion can bring one view's length back into it): past the edge it
+    // leaves by, or the row would stop in view and then jump to its place.
+    const float before = state.headerPx - state.rowPx;
+    if (startShown) to = travel > 0.f ? std::max(from + limit, bottom) : std::min(from - limit, before);
+    else from = travel > 0.f ? std::min(to - limit, before) : std::max(to + limit, bottom);
 }
 RowVisual LayoutGroupHeader(const ViewState& state, size_t section, float progress,
                             bool sticky = true) {
@@ -10880,8 +10899,9 @@ bool LoadSettings() {
     }
     // For developers. 0 (default): off. 1: every diagnostic. The others are
     // special cases of this version, not a stable interface. 2: all but the
-    // pipeline trace ([GPU pipe], most of a log, also its UI transitions).
-    // 3: as 2, without the [GPU audit] timings. Any later value is 1.
+    // pipeline trace ([GPU pipe], most of a log, also its UI transitions), the
+    // [GPU audit] timings and the icon demand lines, which repeat while idle.
+    // 3: as 2. Any later value is 1.
     const int verbosity = std::max(0, intSetting(L"logVerbosity"));
     g_logVerbosity.store(verbosity);
     const bool logging = verbosity != 0;
@@ -10890,7 +10910,7 @@ bool LoadSettings() {
     g_frameTimeLogging.store(logging);
     const bool lean = verbosity == 2 || verbosity == 3;
     g_pipelineTracing.store(logging && !lean);
-    g_auditLogging.store(logging && verbosity != 3);
+    g_auditLogging.store(logging && !lean);
     g_uiTransitionLogging.store(logging && !lean);
     g_gpuMemoryLogging.store(logging);
     g_hoverTracing.store(logging && lean);
@@ -18619,6 +18639,7 @@ std::wstring ImmediateChildOnReturn(const std::wstring& previous,
 int ViewHeight(ViewState& state);
 float MaxScrollPx(ViewState& state);
 void SetScrollImmediate(ViewState& state, float target);
+void StartScrollAnimation(ViewState& state);
 void CancelRename(ViewState& state);
 void ApplyImportedNativeSelection(ViewState& state,
                                   bool revealUnchanged = true);
@@ -18730,6 +18751,43 @@ int VacatedRowAfterRefresh(int oldFocusedIndex, int newTotal,
     return std::clamp(gap, 0, newTotal);
 }
 
+// The gap (before row `gap`) in a rebuilt list: before the first surviving row
+// below it, otherwise after the last one above it. `newRow` gives an old row's
+// place in the new list, -1 when it left.
+template <class NewRow>
+int GapAfterRebuild(int gap, int oldTotal, NewRow&& newRow) {
+    for (int i = std::max(0, gap); i < oldTotal; ++i)
+        if (const int row = newRow(i); row >= 0) return row;
+    for (int i = std::min(gap, oldTotal) - 1; i >= 0; --i)
+        if (const int row = newRow(i); row >= 0) return row + 1;
+    return 0;
+}
+// The keyboard's place through a rebuild of expanded rows or a Miller column,
+// as the open folder's commit keeps it. `lostPath`/`lostRow`: the current item
+// that this rebuild removed, if any. An item that is back (Undo) is the place
+// again, else its gap moves with the rows around it.
+template <class NewRow, class RowOfPath>
+void CarryKeyboardPlace(ViewState& state, std::wstring lostPath, int lostRow, int oldTotal,
+                        NewRow&& newRow, RowOfPath&& rowOfPath) {
+    const int vacant = std::exchange(state.vacantKeyboardRow, -1);
+    const int restored = std::exchange(state.restoredKeyboardRow, -1);
+    if (state.selected >= 0) {
+        state.postDeletionFocusPath.clear();
+        return;
+    }
+    if (lostRow >= 0) {
+        state.postDeletionFocusPath = std::move(lostPath);
+        state.vacantKeyboardRow = GapAfterRebuild(lostRow, oldTotal, newRow);
+        return;
+    }
+    if (state.postDeletionFocusPath.empty()) return;
+    int row = restored >= 0 ? newRow(restored) : -1;
+    if (row < 0) row = rowOfPath(state.postDeletionFocusPath);
+    if (row >= 0) state.restoredKeyboardRow = row;
+    else if (const int gap = restored >= 0 ? restored : vacant; gap >= 0)
+        state.vacantKeyboardRow = GapAfterRebuild(gap, oldTotal, newRow);
+}
+
 // A deleted caret is a gap; after Undo it becomes the original item's
 // restored index. Neither state invents a selected row until the next key.
 int ArrowSelectionTarget(int selected, int vacant, int restored,
@@ -18743,6 +18801,7 @@ int ArrowSelectionTarget(int selected, int vacant, int restored,
 
 void DeactivateOutsideScope(ViewState& state);
 void EnsureVisible(ViewState& state, int index);
+float RevealScrollTarget(ViewState& state, int index, float desired);
 
 float RestoredViewportAnchorTarget(const ViewState& state, int index,
                                    float offset, float capturedScroll) {
@@ -19497,8 +19556,9 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
         for (size_t i = 0; i < state.entries.size(); ++i)
             if (state.entries[i].treeDepth) oldChildRows.emplace(oldKeys[i], static_cast<int>(i));
     std::vector<std::pair<unsigned long long, std::wstring>> selectedChildren;
-    std::wstring focusedChild;
+    std::wstring focusedChild, focusedPath;
     unsigned long long focusedKey = 0;
+    const int oldTotal = static_cast<int>(state.entries.size()), oldFocusedRow = state.selected;
     for (size_t i = 0; i < state.entries.size() && i < state.selectedFlags.size(); ++i)
         if (state.entries[i].treeDepth && state.selectedFlags[i])
             selectedChildren.emplace_back(oldKeys[i], InlineRowIdentity(state, state.entries[i].path));
@@ -19512,7 +19572,8 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     }
     if (state.selected >= 0 && static_cast<size_t>(state.selected) < state.entries.size() &&
         state.entries[size_t(state.selected)].treeDepth) {
-        focusedChild = InlineRowIdentity(state, state.entries[size_t(state.selected)].path);
+        focusedPath = state.entries[size_t(state.selected)].path;
+        focusedChild = InlineRowIdentity(state, focusedPath);
         focusedKey = oldKeys[size_t(state.selected)];
     }
     // The range anchor (Shift+click/arrows) inside a folder, by identity.
@@ -19644,14 +19705,29 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     const int anchorChildRow = childRow(anchorChild);
     state.anchor = anchorRoot >= 0 ? rootMap[size_t(anchorRoot)] : anchorChildRow >= 0 ? anchorChildRow : state.selected;
     // A collapsed folder takes over the focus of an item that went inside it:
-    // the nearest expanded row it sat in that is still shown.
+    // the nearest expanded row it sat in that is still shown. While that folder
+    // is still expanded, its listing lost the item (deleted, moved away): the
+    // keyboard then stays at the item's place.
     int collapsedOwner = -1;
+    bool deleted = false;
     if (!focusedChild.empty() && state.selected < 0) {
         for (const auto key : focusedOwners)
             if ((collapsedOwner = childRow(key)) >= 0) break;
         if (collapsedOwner < 0) collapsedOwner = moved(focusedRoot);
+        if (collapsedOwner >= 0) {
+            const auto* owner = FindInlineTreeScope(state, InlineRowScope(state, collapsedOwner));
+            deleted = owner && owner->loaded && owner->error == ERROR_SUCCESS;
+            if (deleted) collapsedOwner = -1;
+        }
     }
-    state.vacantKeyboardRow = state.restoredKeyboardRow = -1;
+    CarryKeyboardPlace(state, std::move(focusedPath), deleted ? oldFocusedRow : -1, oldTotal,
+        [&](int row) {
+            return oldToRoot[size_t(row)] >= 0 ? moved(row) : childRow(oldKeys[size_t(row)]);
+        },
+        [&](const std::wstring& path) {
+            const int row = childRowByPath(path);
+            return row >= 0 || !indexed ? row : IndexedPathRow(state.entries, state.entryPathIndex, path);
+        });
     StopHoverAnimation(state);
     ItemTipHoverMoved(state, -1);
     state.hovered = -1;
@@ -19738,6 +19814,12 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
                 capture.oldTop = oldTopOf(old);
                 capture.oldHeight = oldRowPx;
             } else {
+                // A new row that ends out of view is never on screen: no
+                // motion, or the many of a large folder would slide out of
+                // view together, one over the other.
+                const float endTop = state.headerPx + DocumentRowTop(state, row) - state.scrollNow;
+                if (endTop >= state.headerPx + ViewHeight(state) || endTop + DisplayRowHeight(state, row) <= state.headerPx)
+                    continue;
                 capture.oldTop = lastBottom; // Grows out of the boundary above it.
                 capture.oldHeight = capture.oldOpacity = 0.f;
             }
@@ -20306,15 +20388,19 @@ void FillMillerPane(ViewState& state, ListPane& pane, ViewState::InlineTreeNode&
     // A re-listing of the folder this column already shows (its sort or
     // grouping changed, its contents changed) moves the presented rows and
     // headings as the open folder's own listing commit does; a column's
-    // first listing arrives inside its shared-axis entrance instead.
+    // first listing arrives inside its shared-axis entrance instead. Only the
+    // entrance (a sliding, fading column) carries the rows: a column that
+    // only changes width (fitted to its names) still moves them.
+    const bool entering = column < state.miller.columns.size() && state.miller.columns[column].motion.Slides() &&
+        MillerColumnProgress(state, column) < 1.f;
     const bool relist = pane.folder == node.path && pane.listingLoaded && state.total > 0 &&
-        state.visible && !state.startupAnimationsSuppressed && g_smooth.load(std::memory_order_relaxed) &&
-        MillerColumnProgress(state, column) >= 1.f;
+        state.visible && !state.startupAnimationsSuppressed && g_smooth.load(std::memory_order_relaxed) && !entering;
     std::vector<CapturedRow> oldViewport;
     std::vector<CapturedGroupHeader> oldHeaders;
     const float oldRowPx = state.rowPx;
     const bool wasGrouped = state.grouping.enabled;
-    const int oldTotal = state.total;
+    const int oldTotal = state.total, caretRow = state.selected;
+    const bool sameFolder = pane.folder == node.path && pane.listingLoaded;
     if (relist) {
         const float progress = CurrentRowProgress(state);
         if (state.grouping.enabled || node.grouping.enabled) oldHeaders = CaptureVisibleGroupHeaders(state);
@@ -20407,6 +20493,11 @@ void FillMillerPane(ViewState& state, ListPane& pane, ViewState::InlineTreeNode&
         if (const int row = restore(path); row >= 0) state.selectedFlags[size_t(row)] = 1;
     state.selected = restore(caret);
     state.anchor = restore(anchor);
+    // Another folder or a failed listing has no place of a deleted item.
+    if (!sameFolder || !node.loaded || node.error != ERROR_SUCCESS) ClearPostDeletionCaret(state);
+    else CarryKeyboardPlace(state, caret, state.selected < 0 && !caret.empty() ? caretRow : -1, oldTotal,
+        [&](int row) { return MillerListRow(state, before.entries[size_t(row)].path, true); },
+        [&](const std::wstring& path) { return MillerListRow(state, path); });
     state.hovered = -1;
     state.presentationRows.clear();
     RebuildGroupSections(state);
@@ -20867,7 +20958,9 @@ void RevealAfterSort(ViewState& state, int firstSelected) {
         SetScrollImmediate(state, DocumentRowTop(state, folder));
     else SetScrollImmediate(state, 0.f);
     ClampScroll(state);
-    state.inlineTreeSortRevealPending = InlineTreeActive(state) &&
+    // Miller columns place each list by itself (RebuildMillerPanes, which
+    // never takes this reveal): a reveal held for them is never cleared.
+    state.inlineTreeSortRevealPending = InlineTreeActive(state) && !MillerLayout(state) &&
         std::any_of(state.inlineTree.begin(), state.inlineTree.end(), [](const ViewState::InlineTreeNode& node) {
             return node.received != node.request || node.orderPending;
         });
@@ -21572,12 +21665,17 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     // scrolled, or an expanded folder changed the rows: what is on screen now
     // is what moves.
     if (!oldViewport.empty() && incomingIndex.size() == incoming.size()) {
-        std::unordered_set<std::wstring> sampled;
-        for (auto& old : oldViewport) {
-            sampled.insert(old.entry.path);
+        // A sampled row no longer shown (renamed or removed by another program
+        // since the request) is not on screen now. Its place from the request
+        // would start a second, stale motion for its item (a rename maps both
+        // to the same new row); the row it became is sampled below, where it is.
+        std::erase_if(oldViewport, [&](CapturedRow& old) {
             if (old.oldIndex < 0 || old.oldIndex >= state.total || state.entries[size_t(old.oldIndex)].path != old.entry.path)
-                if (const int at = GpuRowForNativePath(state, old.entry.path); at >= 0) old.oldIndex = at;
-        }
+                old.oldIndex = GpuRowForNativePath(state, old.entry.path);
+            return old.oldIndex < 0;
+        });
+        std::unordered_set<std::wstring> sampled;
+        for (const auto& old : oldViewport) sampled.insert(old.entry.path);
         for (int row : PresentedRows(state)) {
             if (row < 0 || static_cast<size_t>(row) >= state.entries.size() || sampled.contains(state.entries[size_t(row)].path)) continue;
             CapturedRow capture;
@@ -21620,7 +21718,15 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     // sort/group change must still invalidate a click on the old row order.
     const bool stablePreviewAppend = state.namesPreview &&
         (!complete || (!state.sort.explicitOrder && !state.grouping.enabled));
+    // Explorer's selection still being read (Show in folder, a selection
+    // another program made) is read again once these rows are in: the reset
+    // below cancels it, and nothing else would bring it back.
+    const bool importReading = state.pendingNativeSelection && state.pendingNativeSelectionImport;
     if (!stablePreviewAppend) ResetMouseGestureForNavigation(state);
+    if (importReading && !state.pendingNativeSelection) {
+        state.nativeSelectionDirty = true;
+        state.nativeSelectionSignalView = state.nativeHwnd;
+    }
     state.typeSearchCandidates.Reset();
     RowsBefore before(state);
     state.entries.swap(incoming);
@@ -21696,6 +21802,9 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
             state.restoredKeyboardRow = -1;
         } else if (!state.postDeletionFocusPath.empty() &&
                    state.selected < 0) {
+            // An item inside an expanded folder is not in the worker's names.
+            if (keyboardRestoreIndex < 0 && state.entryPathIndex.size() == state.entries.size())
+                keyboardRestoreIndex = IndexedPathRow(state.entries, state.entryPathIndex, state.postDeletionFocusPath);
             if (keyboardRestoreIndex >= 0) {
                 // Reappeared (Undo): Up/Down start on either side of the
                 // restored file, not at row zero and not on the file itself.
@@ -21706,7 +21815,12 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
                     state.vacantKeyboardRow = VacatedRowAfterRefresh(
                         oldRestoredRow, state.total, oldViewport);
                 else if (oldVacantRow >= 0)
-                    state.vacantKeyboardRow = std::clamp(oldVacantRow, 0, state.total);
+                    // The gap is above its row: that row counts as below it.
+                    state.vacantKeyboardRow = oldVacantRow > 0 && SameSort(oldDisplayedSort, state.sort) &&
+                            std::any_of(oldViewport.begin(), oldViewport.end(), [&](const CapturedRow& row) {
+                                return row.newIndex >= 0 && row.oldIndex >= oldVacantRow; }) ?
+                        VacatedRowAfterRefresh(oldVacantRow - 1, state.total, oldViewport) :
+                        std::clamp(oldVacantRow, 0, state.total);
                 state.restoredKeyboardRow = -1;
             }
         } else if (state.selected >= 0) {
@@ -21726,17 +21840,36 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
         // anchor is valid across a sort.
         RevealAfterSort(state, firstSelectedAfterSort);
     } else if (complete && restoreViewport && sortRevealIndex < 0 && state.lastFolderToReveal.empty()) {
+        // The rows in view stay where they are. A scroll that has not moved
+        // the view yet (a smooth wheel scroll, the reveal of a selection
+        // Explorer made, both just asked for) goes on to its own target,
+        // shifted with them: stopping it would cancel that scroll.
+        const auto anchorAt = [&](float place) {
+            const bool moving = state.animationActive;
+            const float shift = place - state.scrollNow;
+            const float goal = std::clamp(state.scrollTarget + shift, 0.f, MaxScrollPx(state));
+            const float start = state.smoothStart + shift;
+            const LARGE_INTEGER started = state.smoothStartedQpc;
+            SetScrollImmediate(state, place);
+            if (!moving || fabsf(goal - state.scrollNow) < .5f) return;
+            // The same scroll, on its own clock and curve, shifted with the rows.
+            state.scrollTarget = goal;
+            StartScrollAnimation(state);
+            state.smoothStartedQpc = started;
+            state.smoothStart = start;
+            state.smoothDelta = goal - start;
+        };
         if (fabsf(state.scrollNow - viewportCapturedScrollPx) >= .5f) {
-            // The user scrolled since the request started. Never snap back to
-            // an obsolete anchor when a slow worker eventually finishes.
-            SetScrollImmediate(state, state.scrollNow);
+            // The view moved since the request started. Never snap back to
+            // an obsolete anchor when a slow worker eventually finishes; a
+            // view still moving goes on to where it was going.
+            if (!state.animationActive) SetScrollImmediate(state, state.scrollNow);
         } else if (viewportAnchorIndex >= 0 && viewportAnchorIndex < state.total) {
-            SetScrollImmediate(state, RestoredViewportAnchorTarget(state,
+            anchorAt(RestoredViewportAnchorTarget(state,
                 viewportAnchorIndex, viewportAnchorOffsetPx, viewportCapturedScrollPx));
         } else {
             // Removed anchor: preserve the previous normalized position.
-            SetScrollImmediate(state, std::clamp(viewportScrollFraction, 0.f, 1.f) *
-                MaxScrollPx(state));
+            anchorAt(std::clamp(viewportScrollFraction, 0.f, 1.f) * MaxScrollPx(state));
         }
     }
     if (complete && !state.lastFolderToReveal.empty()) {
@@ -21759,6 +21892,17 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
         state.nativeSelectionMessageQueued = PostMessageW(state.hwnd,
             kMsgNativeSelectionChanged,
             reinterpret_cast<WPARAM>(state.nativeHwnd), 0) != FALSE;
+    // Only a real changed-key move requests this reveal. Ordinary enrichment
+    // and index shifts around insertions/deletions retain viewport ownership.
+    // New user scrolling since submission takes precedence over a slow result.
+    const bool revealMoved = complete && sortRevealIndex >= 0 && viewportUnmoved && allowSortReveal;
+    if (revealMoved && !instantInteraction && DisplayedRow(state, sortRevealIndex)) {
+        // Farther than one view, a scroll would only race past the rows while
+        // they move: the view is at its new place at once, and the rows' own
+        // motion (below) leads there.
+        const float target = RevealScrollTarget(state, sortRevealIndex, state.scrollTarget);
+        if (fabsf(target - state.scrollNow) > float(ViewHeight(state))) SetScrollImmediate(state, target);
+    }
     if (!instantInteraction && complete && error == ERROR_SUCCESS && state.loaded &&
         SameSort(state.displayedSort, state.sort)) {
         // Rows that go far, or a view that went elsewhere with them (a sort
@@ -21782,10 +21926,7 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     RetireCachedEntries(state, before.entries);
     RetireCachedEntries(state, before.updates);
     RetargetZebraExtent(state, previousZebraExtent);
-    // Only a real changed-key move requests this reveal. Ordinary enrichment
-    // and index shifts around insertions/deletions retain viewport ownership.
-    // New user scrolling since submission takes precedence over a slow result.
-    if (complete && sortRevealIndex >= 0 && viewportUnmoved && allowSortReveal)
+    if (revealMoved)
         EnsureVisible(state,sortRevealIndex);
     if (complete && state.visibilitySelectionSyncPending &&
         !state.optimisticStartedAt && state.folderView) {
@@ -21810,7 +21951,15 @@ bool RefreshThisPcRows(ViewState& state, bool requestData = true);
 // and tree structure (detail cells come with the rows near it), so the
 // published copy leaves the cells out.
 void PublishTreeNames(ViewState& state) {
-    if (state.rootTotal == state.total || state.namesPreview) return;
+    if (state.namesPreview) return;
+    // Without expanded rows the open folder's own model is drawn while it
+    // still describes these rows. When the tree's nodes stay but their rows
+    // are not shown (a grid), a re-sort or regrouping orders the rows here;
+    // the names are then published from them, or the lane has none to draw.
+    if (state.rootTotal == state.total && state.presentationEntries &&
+        state.presentationEntries->size() == static_cast<size_t>(state.total) &&
+        state.presentationModelFolder == state.folderPath && state.presentationOrderHash == state.displayedOrderHash &&
+        SameShellGroup(state.presentationModelGrouping, state.displayedGrouping)) return;
     auto names = std::make_shared<std::vector<Entry>>();
     names->reserve(state.entries.size());
     for (const Entry& entry : state.entries) {
@@ -22949,7 +23098,50 @@ void ClampScroll(ViewState& state) {
         PipelineEvent(*state.background,{.operation=L"scroll.clamp[pos,target,limit]",.a=PipelineFlags(state),
             .v={state.scrollNow,state.scrollTarget,limit}});
     state.scrollTarget = std::clamp(state.scrollTarget, 0.f, limit);
+    const float before = state.scrollNow;
     state.scrollNow = std::clamp(state.scrollNow, 0.f, limit);
+    // The list became shorter during a row motion (an item left the end):
+    // the view moves by itself. The motion starts again from where every row,
+    // ghost and heading is drawn now, so nothing on screen moves with the
+    // view. (Shifting the motion's old scroll is exact only for a row that
+    // moves straight to its place; a long move cut at the view's edge would
+    // then change which of its ends is kept, and jump.)
+    if (state.rowTransitionActive && !state.zoomLayoutTransition && state.scrollNow != before) {
+        const float clamped = state.scrollNow;
+        state.scrollNow = before; // As drawn.
+        const float progress = CurrentRowProgress(state);
+        if (progress < 1.f) {
+            std::vector<CapturedRow> captures;
+            auto headers = CaptureVisibleGroupHeaders(state, progress);
+            for (int i : PresentedRows(state)) {
+                if (i < 0 || i >= state.total) continue;
+                CapturedRow capture;
+                capture.oldIndex = capture.newIndex = i;
+                const RowVisual visual = LayoutRowVisual(state, i, progress);
+                capture.oldTop = visual.top;
+                capture.oldLeft = visual.left;
+                capture.oldWidth = visual.width;
+                capture.oldHeight = visual.height;
+                capture.oldOpacity = visual.opacity;
+                CaptureItemMorph(state, visual, capture);
+                capture.entry = state.entries[size_t(i)];
+                CaptureRowContext(state, i, capture);
+                capture.selected = ModelSelected(state, i);
+                captures.push_back(std::move(capture));
+            }
+            // Ghosts of left rows go on fading from where they are drawn.
+            for (auto ghost : state.disappearingRows) {
+                ghost.oldTop -= RowTransitionScrollDelta(state);
+                ghost.oldHeight *= 1.f - progress;
+                ghost.oldOpacity *= 1.f - progress;
+                ghost.oldIndex = ghost.newIndex = -1;
+                if (ghost.oldHeight > .1f && ghost.oldOpacity > .001f) captures.push_back(std::move(ghost));
+            }
+            state.scrollNow = clamped;
+            StartGroupingTransition(state, std::move(captures), std::move(headers), state.rowPx, false, true);
+        }
+        state.scrollNow = clamped;
+    }
 }
 // Frame pacing is selected per overlay from the monitor's current refresh.
 // DWM timing is preferable because it describes the compositor rather than
@@ -23040,11 +23232,14 @@ void StartRowTransition(ViewState& state, std::vector<CapturedRow>&& captures,
     for (const auto& c : captures)
         if (c.newIndex < 0) ++removed;
     // Metadata updates do not move rows. A pure replacement can keep the same
-    // count, so do not rely on total-count differences alone.
+    // count, so do not rely on total-count differences alone. A row still in
+    // an earlier motion (its captured place, size or fade differs from its
+    // place at rest) moves on from there: the earlier motion has ended.
     if (oldTotal == state.total && removed == 0) {
         bool shifted = false;
         for (const auto& c : captures)
-            if (c.newIndex != c.oldIndex) { shifted = true; break; }
+            if (c.newIndex != c.oldIndex || fabsf(c.oldTop - (state.headerPx + c.newIndex * state.rowPx - state.scrollNow)) > .5f ||
+                fabsf(c.oldHeight - state.rowPx) > .1f || c.oldOpacity < .999f) { shifted = true; break; }
         if (!shifted) return;
     }
     state.rowMotionFirst = first;
@@ -28037,7 +28232,7 @@ void RequestVisibleIcons(ViewState& state) {
             ColumnBinding bound(state, column);
             const size_t before = wanted.size();
             if (bound.Active()) RequestVisibleIcons(state);
-            if (DiagnosticsEnabled())
+            if (g_auditLogging.load(std::memory_order_relaxed)) // Repeats while idle: verbosity 1 only.
                 ModLog(L"[GPU miller] icons demand column=%zu bound=%d total=%d wants+=%zu first=%d offscreen=%d keptLower=%u",
                     column, int(bound.Active()), state.total, wanted.size() - before, state.lastIconFirst, int(offscreen),
                     t_iconPriorityKeptLower - keptBefore);
@@ -36475,8 +36670,9 @@ void NavigateKeyboardSelection(ViewState& state, UINT key,
             return;
         }
         if(key==VK_END && state.sections.back().collapsed) {focusHeader(int(state.sections.size())-1); return;}
-        if(focused<0 && (key==VK_UP || key==VK_DOWN)) {
-            const int row=state.selected;
+        // At a deleted item's place the item beside it is next, not a heading.
+        const int row=state.selected>=0 ? state.selected : state.restoredKeyboardRow;
+        if(focused<0 && (key==VK_UP || key==VK_DOWN) && (row>=0 || state.vacantKeyboardRow<0)) {
             const int group=row>=0 && size_t(row)<state.rowGroup.size() ? state.rowGroup[size_t(row)] : -1;
             if(group<0) {focusHeader(0); return;}
             const auto& section=state.sections[size_t(group)];
@@ -39194,6 +39390,62 @@ void QueueInlineSelectionNotice(ViewState& state) {
     state.inlineSelectionNoticeQueued = PostMessageW(state.hwnd, kMsgInlineSelectionNotice,
         WPARAM(state.lifetimeToken), 0) != FALSE;
 }
+// Deliver one documented view event (DShellFolderViewEvents) to the native
+// view's other listeners (the command bar, the details pane, add-ons), as the
+// view itself does (CDefView::_FireEvent). False when the tab closed while a
+// listener ran.
+bool DeliverViewEvent(ViewState& state, DISPID id, bool childrenSelected = false) {
+    auto connection = state.selectionEventConnection;
+    if (!connection && state.folderView) {
+        // Not connected yet (the browser's document still loads): the view's
+        // own automation object raises the same events (DShellFolderViewEvents).
+        // The view hands out only IDispatch for its automation object.
+        ComPtr<IShellView> view;
+        ComPtr<IDispatch> automation;
+        ComPtr<IConnectionPointContainer> source;
+        const HWND owner = state.hwnd;
+        const auto lifetime = state.lifetimeToken;
+        if (SUCCEEDED(state.folderView.As(&view)) &&
+            SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&automation))) &&
+            SUCCEEDED(automation.As(&source)))
+            source->FindConnectionPoint(DIID_DShellFolderViewEvents, connection.GetAddressOf());
+        if (auto* live = State(owner); live != &state || live->lifetimeToken != lifetime) return false;
+    }
+    if (!connection) {
+        if (g_perf.load(std::memory_order_relaxed)) ModLog(L"[GPU selection] no view event source to notify (event %ld)", long(id));
+        return true;
+    }
+    ComPtr<IUnknown> own;
+    if (state.selectionEventSink) state.selectionEventSink.As(&own);
+    ComPtr<IEnumConnections> connections;
+    if (FAILED(connection->EnumConnections(&connections)) || !connections) return true;
+    std::vector<ComPtr<IDispatch>> listeners;
+    CONNECTDATA data{};
+    while (connections->Next(1, &data, nullptr) == S_OK) {
+        ComPtr<IUnknown> sink; sink.Attach(data.pUnk);
+        ComPtr<IUnknown> identity; ComPtr<IDispatch> dispatch;
+        if (sink && SUCCEEDED(sink.As(&identity)) && identity != own && SUCCEEDED(sink.As(&dispatch)))
+            listeners.push_back(std::move(dispatch));
+    }
+    // A listener runs Explorer code: the tab may close while it does.
+    const HWND owner = state.hwnd;
+    const auto lifetime = state.lifetimeToken;
+    for (const auto& listener : listeners) {
+        if (auto* live = State(owner); live != &state || live->lifetimeToken != lifetime) return false;
+        if (g_perf.load(std::memory_order_relaxed)) {
+            HMODULE module = nullptr; wchar_t name[MAX_PATH]{};
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                static_cast<LPCWSTR>((*reinterpret_cast<void***>(listener.Get()))[6]), &module);
+            if (module) GetModuleFileNameW(module, name, ARRAYSIZE(name));
+            ModLog(L"[GPU selection] view event %ld delivered to a listener in %s (children selected=%d)",
+                long(id), module ? PathFindFileNameW(name) : L"?", int(childrenSelected));
+        }
+        DISPPARAMS none{};
+        listener->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &none, nullptr, nullptr, nullptr);
+    }
+    auto* live = State(owner);
+    return live == &state && live->lifetimeToken == lifetime;
+}
 void DeliverInlineSelectionNotice(ViewState& state) {
     state.inlineSelectionNoticeQueued = false;
     bool detached;
@@ -39219,40 +39471,7 @@ void DeliverInlineSelectionNotice(ViewState& state) {
         if (auto* live = State(owner); live != &state || live->lifetimeToken != lifetime) return;
     }
     if (!selectionNotice) return;
-    const auto connection = state.selectionEventConnection;
-    if (!connection) {
-        if (g_perf.load(std::memory_order_relaxed)) ModLog(L"[GPU selection] no selection event source to notify");
-        return;
-    }
-    ComPtr<IUnknown> own;
-    if (state.selectionEventSink) state.selectionEventSink.As(&own);
-    ComPtr<IEnumConnections> connections;
-    if (FAILED(connection->EnumConnections(&connections)) || !connections) return;
-    std::vector<ComPtr<IDispatch>> listeners;
-    CONNECTDATA data{};
-    while (connections->Next(1, &data, nullptr) == S_OK) {
-        ComPtr<IUnknown> sink; sink.Attach(data.pUnk);
-        ComPtr<IUnknown> identity; ComPtr<IDispatch> dispatch;
-        if (sink && SUCCEEDED(sink.As(&identity)) && identity != own && SUCCEEDED(sink.As(&dispatch)))
-            listeners.push_back(std::move(dispatch));
-    }
-    // A listener runs Explorer code: the tab may close while it does.
-    const HWND owner = state.hwnd;
-    const auto lifetime = state.lifetimeToken;
-    for (const auto& listener : listeners) {
-        if (auto* live = State(owner); live != &state || live->lifetimeToken != lifetime) return;
-        if (g_perf.load(std::memory_order_relaxed)) {
-            HMODULE module = nullptr; wchar_t name[MAX_PATH]{};
-            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                static_cast<LPCWSTR>((*reinterpret_cast<void***>(listener.Get()))[6]), &module);
-            if (module) GetModuleFileNameW(module, name, ARRAYSIZE(name));
-            ModLog(L"[GPU selection] SelectionChanged delivered to a listener in %s (children selected=%d)",
-                module ? PathFindFileNameW(name) : L"?", int(detached));
-        }
-        DISPPARAMS none{};
-        listener->Invoke(DISPID_SELECTIONCHANGED, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &none,
-            nullptr, nullptr, nullptr);
-    }
+    DeliverViewEvent(state, DISPID_SELECTIONCHANGED, detached);
 }
 // Nonzero while the mod invokes its own inline-selection menu, so the
 // selection-menu hook never reroutes it (SelectionMenuInvokeHook).
@@ -48995,6 +49214,9 @@ void EnterMillerColumn(ViewState& state, int to) {
         const auto mark = MillerSelectionMark(state);
         int row = state.millerPathRow;
         if (row < 0 && state.selected >= 0 && state.selected < state.total) row = state.selected;
+        if (row < 0) row = state.restoredKeyboardRow; // A deleted item that is back, else the item at its place.
+        if (row < 0 && state.vacantKeyboardRow >= 0 && state.total > 0)
+            row = NextDisplayedRow(state, std::min(state.vacantKeyboardRow, state.total - 1), true);
         for (int i = 0; row < 0 && i < state.total; ++i)
             if (DisplayedRow(state, i)) row = i;
         if (row >= 0) Select(state, row, true);
@@ -50888,6 +51110,11 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     s->total, s->loaded, s->nativeHwnd, s->folderPath.c_str());
             s->tabActivationPendingAt = 0;
         }
+        // The first frame of a native view's folder: announce the view's paint
+        // (kMsgViewPaintDone) after this paint, outside it.
+        if (s && s->visible && IsWindowVisible(hwnd) && s->loaded && IsWindow(s->nativeHwnd) &&
+            s->viewPaintDoneNative != s->nativeHwnd)
+            PostMessageW(hwnd, kMsgViewPaintDone, WPARAM(s->lifetimeToken), 0);
         if (s && s->visible && s->pendingNavigationPaint &&
             s->total > 0) {
             if (g_perf.load(std::memory_order_relaxed)) {
@@ -52079,6 +52306,19 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (s && wParam == WPARAM(s->lifetimeToken) && lParam == LPARAM(s->token)) {
             ColumnBinding focus(*s, MillerFocusColumn(*s)); // Miller: the focused column.
             if (InlineSelectionDetached(*s)) BeginInlineSelectionRename(*s);
+        }
+        return 0;
+    case kMsgViewPaintDone:
+        // Explorer's view announces its first paint of a folder to its
+        // listeners (DISPID_VIEWPAINTDONE, from CDefView::_FireEvent). The
+        // command bar leaves its start-up set (Home's Filter menu) only on
+        // that event; the hidden view never paints, so a window opened by
+        // another program kept that set until Explorer's view was shown.
+        // The list announces it in the view's place, once per view window.
+        if (s && wParam == WPARAM(s->lifetimeToken) && s->visible && IsWindow(s->nativeHwnd) &&
+            s->viewPaintDoneNative != s->nativeHwnd) {
+            s->viewPaintDoneNative = s->nativeHwnd;
+            DeliverViewEvent(*s, DISPID_VIEWPAINTDONE);
         }
         return 0;
     case kMsgInlineSelectionNotice:
@@ -56432,6 +56672,110 @@ HRESULT CommandBarNavigatedHook(void* adapter) {
     return hr;
 }
 
+// Explorer's bars (the command bar with Cut, Rename, ...; the navigation bar
+// with Back and Forward), logged only. Each event names the tab in use on
+// this thread and the state of Explorer's own view, which the mod hides: the
+// bars read their commands from that view.
+void LogExplorerBarEvent(const wchar_t* event, const void* adapter, long value, HRESULT hr) {
+    ModLog(L"[GPU bars] %s adapter=%p value=0x%lX hr=0x%08X focus=%p", event, adapter,
+        static_cast<unsigned long>(value), static_cast<unsigned>(hr), GetFocus());
+    for (HWND hwnd : ThreadOverlays()) {
+        const ViewState* state = State(hwnd);
+        if (!state) continue;
+        ModLog(L"[GPU bars]   tab=%p active=%d visible=%d native=%p nativeVisible=%d nativeEnabled=%d "
+            L"nativeSelected=%d gpuSelected=%d unsafe=%d miller=%d folder=%s",
+            state->hwnd, int(TabOwnsActiveView(*state)), int(state->visible), state->nativeHwnd,
+            int(state->nativeHwnd && IsWindowVisible(state->nativeHwnd)),
+            int(state->nativeHwnd && IsWindowEnabled(state->nativeHwnd)), state->nativeSelectionObservedCount,
+            static_cast<int>(state->selectedFlags.Count(0, state->selectedFlags.size())),
+            int(state->nativeSelectionUnsafe), int(MillerLayout(*state)), state->folderPath.c_str());
+    }
+}
+using BarVoid_t = HRESULT (*)(void*);
+using BarValue_t = HRESULT (*)(void*, unsigned long);
+using BarConnect_t = HRESULT (*)(void*, bool);
+BarVoid_t g_barShellViewChangedOriginal = nullptr;
+BarVoid_t g_barCommandStateInvalidatedOriginal = nullptr;
+BarVoid_t g_barUpdateCommandsOriginal = nullptr;
+BarValue_t g_barInvalidateCommandsOriginal = nullptr;
+BarValue_t g_barNavigationStateOriginal = nullptr;
+BarValue_t g_navBarNavigationStateOriginal = nullptr;
+BarConnect_t g_barConnectToViewOriginal = nullptr;
+template<BarVoid_t* original> HRESULT BarVoidHook(void* adapter, const wchar_t* event) {
+    ApiCallbackGuard callback(ApiHook::InlineMenu);
+    const HRESULT hr = (*original)(adapter);
+    if (DiagnosticsEnabled()) LogExplorerBarEvent(event, adapter, 0, hr);
+    return hr;
+}
+HRESULT BarShellViewChangedHook(void* adapter) {
+    return BarVoidHook<&g_barShellViewChangedOriginal>(adapter, L"command bar: Explorer's view changed");
+}
+HRESULT BarCommandStateInvalidatedHook(void* adapter) {
+    return BarVoidHook<&g_barCommandStateInvalidatedOriginal>(adapter, L"command bar: command state invalidated");
+}
+HRESULT BarUpdateCommandsHook(void* adapter) {
+    return BarVoidHook<&g_barUpdateCommandsOriginal>(adapter, L"command bar: commands updated");
+}
+HRESULT BarInvalidateCommandsHook(void* adapter, unsigned long set) {
+    ApiCallbackGuard callback(ApiHook::InlineMenu);
+    const HRESULT hr = g_barInvalidateCommandsOriginal(adapter, set);
+    if (DiagnosticsEnabled()) LogExplorerBarEvent(L"command bar: commands invalidated (set)", adapter, long(set), hr);
+    return hr;
+}
+HRESULT BarNavigationStateHook(void* adapter, unsigned long navigation) {
+    ApiCallbackGuard callback(ApiHook::InlineMenu);
+    const HRESULT hr = g_barNavigationStateOriginal(adapter, navigation);
+    if (DiagnosticsEnabled()) LogExplorerBarEvent(L"command bar: navigation state", adapter, long(navigation), hr);
+    return hr;
+}
+HRESULT NavBarNavigationStateHook(void* adapter, unsigned long navigation) {
+    ApiCallbackGuard callback(ApiHook::InlineMenu);
+    const HRESULT hr = g_navBarNavigationStateOriginal(adapter, navigation);
+    if (DiagnosticsEnabled()) LogExplorerBarEvent(L"navigation bar: Back/Forward state", adapter, long(navigation), hr);
+    return hr;
+}
+HRESULT BarConnectToViewHook(void* adapter, bool connect) {
+    ApiCallbackGuard callback(ApiHook::InlineMenu);
+    const HRESULT hr = g_barConnectToViewOriginal(adapter, connect);
+    if (DiagnosticsEnabled()) LogExplorerBarEvent(L"command bar: connected to Explorer's view", adapter, long(connect), hr);
+    return hr;
+}
+// The button model's start: Initialize when a button is made, and
+// UpdateProperties when it reads its command again. Both are coroutines that
+// return an empty fire_and_forget through the caller's return slot.
+using BarItemStart_t = void* (*)(void*, void*);
+BarItemStart_t g_barItemInitializeOriginal = nullptr;
+BarItemStart_t g_barItemUpdatePropertiesOriginal = nullptr;
+void* BarItemInitializeHook(void* item, void* result) {
+    ApiCallbackGuard callback(ApiHook::InlineMenu);
+    if (DiagnosticsEnabled()) ModLog(L"[GPU bars] button model made item=%p thread=%lu", item, GetCurrentThreadId());
+    return g_barItemInitializeOriginal(item, result);
+}
+void* BarItemUpdatePropertiesHook(void* item, void* result) {
+    ApiCallbackGuard callback(ApiHook::InlineMenu);
+    if (DiagnosticsEnabled()) ModLog(L"[GPU bars] button model reads its command item=%p thread=%lu", item, GetCurrentThreadId());
+    return g_barItemUpdatePropertiesOriginal(item, result);
+}
+// A command bar button (FileExplorerExtensions' CommandBarItemVM) turns on or
+// off. Only changes are logged, with the button's command id.
+using BarItemSetEnabled_t = void (*)(void*, bool);
+using BarItemEnabled_t = bool (*)(const void*);
+using BarItemId_t = HSTRING* (*)(const void*, HSTRING*);
+BarItemSetEnabled_t g_barItemSetEnabledOriginal = nullptr;
+BarItemEnabled_t g_barItemEnabled = nullptr;
+BarItemId_t g_barItemId = nullptr;
+void BarItemSetEnabledHook(void* item, bool enabled) {
+    ApiCallbackGuard callback(ApiHook::InlineMenu);
+    const bool log = DiagnosticsEnabled() && item && g_barItemEnabled;
+    const bool before = log && g_barItemEnabled(item);
+    g_barItemSetEnabledOriginal(item, enabled);
+    if (!log || before == enabled) return;
+    HSTRING id = nullptr;
+    if (g_barItemId) g_barItemId(item, &id);
+    ModLog(L"[GPU bars] button %s %s", id ? WindowsGetStringRawBuffer(id, nullptr) : L"?", enabled ? L"enabled" : L"disabled");
+    if (id) WindowsDeleteString(id);
+}
+
 void NoteColumnMenuPopup(IUnknown* menu) {
     t_columnMenu.popup.Reset();
     if (menu) menu->QueryInterface(IID_PPV_ARGS(&t_columnMenu.popup));
@@ -56780,7 +57124,44 @@ void InstallSymbolHooks(void* newMenuInitialize) {
         };
         WindhawkUtils::HookSymbols(bar, commandBarHooks, ARRAYSIZE(commandBarHooks));
         if (!g_commandBarNavigatedOriginal) NoteMissingSymbol(bar, L"CommandBarViewAdapter::OnBrowserNavigated");
+        // Diagnostics of Explorer's bars, logged only (LogExplorerBarEvent).
+        // Windows.UI.FileExplorer.dll
+        const WindhawkUtils::SYMBOL_HOOK barLogHooks[]{
+            {{L"public: virtual long __cdecl CommandBarViewAdapter::OnShellViewChanged(void)"},
+                &g_barShellViewChangedOriginal, BarShellViewChangedHook, true},
+            {{L"public: virtual long __cdecl CommandBarViewAdapter::OnCommandStateInvalidated(void)"},
+                &g_barCommandStateInvalidatedOriginal, BarCommandStateInvalidatedHook, true},
+            {{L"private: long __cdecl CommandBarViewAdapter::UpdateCommands(void)"},
+                &g_barUpdateCommandsOriginal, BarUpdateCommandsHook, true},
+            {{L"public: virtual long __cdecl CommandBarViewAdapter::InvalidateCommands(enum COMMAND_SET)"},
+                &g_barInvalidateCommandsOriginal, BarInvalidateCommandsHook, true},
+            {{L"public: virtual long __cdecl CommandBarViewAdapter::SetNavigationState(unsigned long)"},
+                &g_barNavigationStateOriginal, BarNavigationStateHook, true},
+            {{L"public: virtual long __cdecl NavBarViewAdapter::SetNavigationState(unsigned long)"},
+                &g_navBarNavigationStateOriginal, NavBarNavigationStateHook, true},
+            {{L"private: long __cdecl CommandBarViewAdapter::ConnectToView(bool)"},
+                &g_barConnectToViewOriginal, BarConnectToViewHook, true},
+        };
+        WindhawkUtils::HookSymbols(bar, barLogHooks, ARRAYSIZE(barLogHooks));
     }
+    // The command bar's buttons (FileExplorerExtensions.dll, in the File
+    // Explorer app package): logged only, when Explorer has loaded it.
+    if (HMODULE items = GetModuleHandleW(L"FileExplorerExtensions.dll")) {
+        // FileExplorerExtensions.dll
+        const WindhawkUtils::SYMBOL_HOOK itemHooks[]{
+            {{L"public: void __cdecl winrt::FileExplorerExtensions::implementation::CommandBarItemVM::IsEnabled(bool)"},
+                &g_barItemSetEnabledOriginal, BarItemSetEnabledHook, true},
+            {{L"public: bool __cdecl winrt::FileExplorerExtensions::implementation::CommandBarItemVM::IsEnabled(void)const "},
+                &g_barItemEnabled, nullptr, true},
+            {{L"public: struct winrt::hstring __cdecl winrt::FileExplorerExtensions::implementation::CommandBarItemVM::Id(void)const "},
+                &g_barItemId, nullptr, true},
+            {{L"private: struct winrt::fire_and_forget __cdecl winrt::FileExplorerExtensions::implementation::CommandBarItemVM::Initialize(void)"},
+                &g_barItemInitializeOriginal, BarItemInitializeHook, true},
+            {{L"public: struct winrt::fire_and_forget __cdecl winrt::FileExplorerExtensions::implementation::CommandBarItemVM::UpdateProperties(void)"},
+                &g_barItemUpdatePropertiesOriginal, BarItemUpdatePropertiesHook, true},
+        };
+        WindhawkUtils::HookSymbols(items, itemHooks, ARRAYSIZE(itemHooks));
+    } else if (DiagnosticsEnabled()) ModLog(L"[GPU bars] FileExplorerExtensions.dll not loaded yet: button changes are not logged");
     if (!shell32) return;
     const bool sort = g_viewSettingsGetSortOriginals[0] || g_viewSettingsGetSortOriginals[1];
     const bool group = g_viewSettingsGetGroupByOriginals[0] || g_viewSettingsGetGroupByOriginals[1];

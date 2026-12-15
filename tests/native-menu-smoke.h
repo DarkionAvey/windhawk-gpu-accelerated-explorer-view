@@ -325,7 +325,9 @@ void ExerciseCommands(ProviderSelectionFixture::Browser& host) {
                 const auto from=LayoutRowVisual(state,motion.newIndex,0.f);
                 const auto middle=LayoutRowVisual(state,motion.newIndex,.5f);
                 const auto to=LayoutRowVisual(state,motion.newIndex,1.f);
-                Check(fabsf(from.top-found->oldTop)<.1f && fabsf(from.left-found->oldLeft)<.1f &&
+                // A row out of view can start nearer (a long way is shortened), but out of view too.
+                const auto inView=[&](float top) {return top+state.rowPx>state.headerPx+.1f && top<state.headerPx+float(ViewHeight(state))-.1f;};
+                Check((fabsf(from.top-found->oldTop)<.1f || (!inView(found->oldTop) && !inView(from.top))) && fabsf(from.left-found->oldLeft)<.1f &&
                     fabsf(middle.top-(from.top+to.top)*.5f)<.1f &&
                     fabsf(middle.left-(from.left+to.left)*.5f)<.1f,
                     "grouping item motion lost its old position or intermediate geometry");

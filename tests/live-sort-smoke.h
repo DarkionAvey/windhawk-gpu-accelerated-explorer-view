@@ -136,7 +136,12 @@ static void TestLiveSorting(HWND frame, const std::wstring& fixture) {
         // The worker's result may be applied after any amount of real time, so
         // the 180 ms curve can legitimately have finished. Require that this
         // edit started an eased scroll (not a jump) toward the reveal target.
-        Check(state.smoothStartedQpc.QuadPart>=followStarted.QuadPart && state.scrollTarget<oldScroll &&
+        // Farther than one view, the view is there at once and the row moves
+        // to it from its old place (checked above): a scroll would race past.
+        const bool distant=oldScroll-RevealScrollTarget(state,after,state.scrollTarget)>float(ViewHeight(state));
+        if(distant) Check(!state.animationActive && state.scrollNow==state.scrollTarget && state.scrollTarget<oldScroll,
+            "a modified item far away did not bring the view to it at once");
+        else Check(state.smoothStartedQpc.QuadPart>=followStarted.QuadPart && state.scrollTarget<oldScroll &&
             state.smoothStart>state.scrollTarget && fabsf(state.smoothStart+state.smoothDelta-state.scrollTarget)<.1f &&
             fabsf(RevealScrollTarget(state,after,state.scrollTarget)-state.scrollTarget)<.1f,
             "modified item was not followed with the shared animated scroll");
@@ -180,10 +185,13 @@ static void TestLiveSorting(HWND frame, const std::wstring& fixture) {
     LARGE_INTEGER followStarted{}; QueryPerformanceCounter(&followStarted);
     ObserveDirectoryWatch(state,GetTickCount64(),true);
     UpdateWatchedDirectory(state,GetTickCount64()); settle();
-    // As above: an eased scroll toward the new rank started, whatever its progress.
-    Check(GpuRowForNativePath(state,unselected)==state.total-1 &&
+    // As above: an eased scroll toward the new rank started, whatever its
+    // progress; farther than one view, the view is there at once.
+    const bool distantEdit=RevealScrollTarget(state,state.total-1,state.scrollTarget)>float(ViewHeight(state));
+    Check(GpuRowForNativePath(state,unselected)==state.total-1 && state.selected==-1 && (distantEdit ?
+        !state.animationActive && state.scrollNow==state.scrollTarget && state.scrollTarget>0.f :
         state.smoothStartedQpc.QuadPart>=followStarted.QuadPart && state.scrollTarget>state.smoothStart &&
-        fabsf(state.smoothStart+state.smoothDelta-state.scrollTarget)<.1f && state.selected==-1,
+        fabsf(state.smoothStart+state.smoothDelta-state.scrollTarget)<.1f),
         "watch-only unselected edit did not animate scrolling to its new rank");
     StopRowTransition(state); SetScrollImmediate(state,state.scrollTarget);
     choose(PKEY_FileName);
@@ -248,8 +256,9 @@ static void TestLiveSorting(HWND frame, const std::wstring& fixture) {
     state.sortRevealPath=naturalPath; state.sortRevealOldIndex=naturalBefore;
     state.selected=naturalBefore; state.selectedFlags.assign(state.total,0); state.selectedFlags[naturalBefore]=1;
     QueueDirectoryRefresh(state,true,true); settle();
-    Check(GpuRowForNativePath(state,naturalPath)==0 && state.selected==0 &&
-        state.rowTransitionActive && state.animationActive && state.scrollTarget<state.scrollNow,
+    // Many views away: the view is at the top at once, and the row moves there.
+    Check(GpuRowForNativePath(state,naturalPath)==0 && state.selected==0 && state.rowTransitionActive &&
+        !state.animationActive && state.scrollNow==RevealScrollTarget(state,0,state.scrollTarget),
         "implicit natural-order rename did not animate its new location and scroll to it");
     StopRowTransition(state); SetScrollImmediate(state,state.scrollTarget);
     // Fresh values at an unchanged rank still advance the namespace baseline.
