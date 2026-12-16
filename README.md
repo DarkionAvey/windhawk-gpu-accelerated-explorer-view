@@ -38,7 +38,7 @@ A Windhawk mod for Windows 11 Explorer with GPU rendering for smooth animations 
 
 ## Good to know
 - **New in folder menus** — In tabs that show the mod's view, the context menu of a folder also has **New**. It creates the item inside that folder. Other tabs and the desktop keep Windows' own menu.
-- **Sort by and Group by in a Miller column** — A column is Explorer's view of that folder, shown beside its parent. When you choose **Sort by** or **Group by** in a column's menu, the choice is saved for that folder, as Explorer does for the same command. 
+- **Sort by and Group by in a Miller column** — Miller columns are List view, side by side: each column is Explorer's view of its folder. As in List view, when you choose **Sort by** or **Group by** in a column's menu, Explorer saves the choice for that folder. It stays after you disable or remove the mod, so the folder keeps that sort and grouping in Explorer's own view, as it would if you had chosen it there.
 
 ## Report bugs
 Report bugs in the mod's main repository [Here](https://github.com/DarkionAvey/windhawk-gpu-accelerated-explorer-view/issues). Describe what you did and what you saw; a screenshot or a short video helps.

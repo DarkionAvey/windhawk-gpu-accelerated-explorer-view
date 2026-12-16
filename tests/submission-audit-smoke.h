@@ -17,8 +17,21 @@ inline void PutOnClipboard(const std::wstring& path) {
     OwnedPidl id(raw);
     ComPtr<IShellFolder> parent; PCUITEMID_CHILD leaf=nullptr; ComPtr<IDataObject> data;
     Check(SUCCEEDED(SHBindToParent(id.get(),IID_PPV_ARGS(&parent),&leaf)) &&
-        SUCCEEDED(parent->GetUIObjectOf(nullptr,1,&leaf,IID_IDataObject,nullptr,reinterpret_cast<void**>(data.GetAddressOf()))) &&
-        SUCCEEDED(OleSetClipboard(data.Get())) && SUCCEEDED(OleFlushClipboard()),"PRECONDITION: the earlier item on the clipboard");
+        SUCCEEDED(parent->GetUIObjectOf(nullptr,1,&leaf,IID_IDataObject,nullptr,reinterpret_cast<void**>(data.GetAddressOf()))),
+        "PRECONDITION: the earlier item's data object");
+    // The real clipboard is shared with other programs: one that has it open
+    // (clipboard history just after sign-in) makes OpenClipboard fail with
+    // CLIPBRD_E_CANT_OPEN. Windows gives no notice when it is free again, so
+    // the test asks again until it gets it, for at most 60 s of its 120 s.
+    // Only taking the clipboard is repeated; no assertion is.
+    HRESULT placed=E_FAIL;
+    for(const ULONGLONG until=GetTickCount64()+60000;;Sleep(50)) {
+        placed=OleSetClipboard(data.Get());
+        if(SUCCEEDED(placed)) placed=OleFlushClipboard();
+        if(placed!=CLIPBRD_E_CANT_OPEN || GetTickCount64()>=until) break;
+    }
+    if(placed==CLIPBRD_E_CANT_OPEN) std::cout<<"CLIPBOARD another program kept the clipboard open for 60 s"<<std::endl;
+    Check(SUCCEEDED(placed),"PRECONDITION: the earlier item on the clipboard");
     FollowClipboardSequence();
 }
 struct Ole {

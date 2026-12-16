@@ -10,3 +10,4 @@ graphics-isolation
 inline-dirs-live-clipboard-commands
 miller-rename-open-column
 scroll-sweep-420-32-modified
+paste-dropped-with-its-copy

@@ -44,6 +44,11 @@ static void TestInlineDirsLivePasteWaitsForCopy(const std::wstring& fixture) {
     const auto realClose=reinterpret_cast<BOOL(WINAPI*)()>(GetProcAddress(user32,"CloseClipboard"));
     Check(realOpen && realClose && SUCCEEDED(OleSetClipboard(nullptr)) && realOpen(nullptr) && EmptyClipboard() && realClose(),
         "PRECONDITION: empty the clipboard");
+    // Failure diagnostics only: the real clipboard sequence number and what
+    // the clipboard holds tell a Copy that never reached it (another program
+    // held it) from a Paste that ran before it.
+    const auto realSequence=reinterpret_cast<DWORD(WINAPI*)()>(GetProcAddress(user32,"GetClipboardSequenceNumber"));
+    const DWORD before=realSequence ? realSequence() : 0;
     {
         LateDrag::Hold hold(s.hwnd);
         SelectList(live,{L"alpha\\a.txt"});
@@ -53,6 +58,21 @@ static void TestInlineDirsLivePasteWaitsForCopy(const std::wstring& fixture) {
         AwaitSelectionIdentities(s);
     }
     live.Settle("after the waiting commands");
+    if(!std::filesystem::exists(live.Path(L"a.txt"))) {
+        const DWORD after=realSequence ? realSequence() : 0;
+        std::wstring held=L"(none)";
+        ComPtr<IDataObject> data;
+        if(SUCCEEDED(OleGetClipboard(&data))) {
+            FORMATETC format{CF_HDROP,nullptr,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};
+            STGMEDIUM medium{};
+            if(SUCCEEDED(data->GetData(&format,&medium))) {
+                wchar_t path[MAX_PATH]{};
+                if(DragQueryFileW(static_cast<HDROP>(medium.hGlobal),0,path,MAX_PATH)) held=path;
+                ReleaseStgMedium(&medium);
+            }
+        }
+        std::wcout<<L"CLIPBOARD sequence="<<before<<L"->"<<after<<L" holds="<<held<<L" owner="<<GetClipboardOwner()<<std::endl;
+    }
     Check(std::filesystem::exists(live.Path(L"a.txt")),
         "Paste ran before the Copy it followed (it pasted the clipboard's previous contents)");
     std::cout<<"PASS: a Paste pressed while a Copy waits for its items pastes that Copy\n";

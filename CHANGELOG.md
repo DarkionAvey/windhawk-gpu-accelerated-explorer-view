@@ -1,5 +1,13 @@
  # Changelog
 
+## 1.2.3
+- **IMPROVED** Explorer starts a little faster with the mod on: functions that only write log lines are now looked up only when Log verbosity is on.
+- **IMPROVED** The README now says that Sort by and Group by chosen in a Miller column stay saved for that folder after the mod is disabled, as in List view.
+
+- **FIXED** When the list changed again during its animation while you scrolled, a row could race across the whole view in a few frames. It now stays within the same limit as other moving rows.
+- **FIXED** On a Windows build that the mod does not know yet, opening an item's menu or closing a tab could crash Explorer. The mod now finds its own tabs without assumptions about Explorer's internals.
+- **FIXED** When the mod is turned off while a menu is open, it no longer closes menus of other parts of Windows, such as the taskbar.
+
 ## 1.2.2
 - **ADDED** Turning the mouse wheel over the horizontal scroll bar now scrolls sideways.
 - **ADDED** Themes can set how far one wheel notch scrolls sideways with `view-wheel-lines-horizontal`, in steps or in pixels.
