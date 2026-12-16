@@ -4,8 +4,8 @@ Requires Windows 11 x64 and a Windhawk installation with its bundled Compiler
 and matching x64/ARM64 Engine import libraries. No Python, fixed drive letter or
 user-specific folder is needed.
 
-- [Test catalog](../docs/1.1.25-test-catalog.md): what each test and focused suite checks.
-- [Flaky tests](../docs/1.1.25-flaky-tests.md): known machine-state failures and the restart check.
+- [Test catalog](../docs/testing/test-catalog.md): what each test and focused suite checks.
+- [Flaky tests](../docs/testing/flaky-tests.md): known machine-state failures and the restart check.
 
 ## Release
 
@@ -23,7 +23,7 @@ root sources to `previous-versions/`, publish an identical `latest.cpp` and
 Windhawk export, and keep the 15 newest versions. A failure, conflicting archive
 or downgrade publishes nothing and keeps the working source and binaries.
 
-If a build fails only on [known-flaky tests](../docs/1.1.25-flaky-tests.md), it
+If a build fails only on [known-flaky tests](../docs/testing/flaky-tests.md), it
 reruns them on the published version and prints `RESTART NEEDED` or
 `DRAFT REGRESSION`.
 
@@ -70,7 +70,7 @@ falling back to another installation.
    `REGRESSION("something", PARALLEL, TestSomething(fixture)),`
    (the repository check fails on unreachable `Test*` functions).
 3. Run it alone, then with the full suite at the default parallelism.
-4. Describe it in the [test catalog](../docs/1.1.25-test-catalog.md).
+4. Describe it in the [test catalog](../docs/testing/test-catalog.md).
 
 **120 seconds is a fixed ceiling.** It is never raised and there are no
 per-test timeouts. A test near the limit is split along its natural dimensions

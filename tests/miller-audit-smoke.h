@@ -248,7 +248,7 @@ static void TestMillerGroupedColumnModel(const std::wstring& fixture) {
     check("grouped");
     // A real new item in the column's folder lists it again; its own report
     // is delivered (SHCNF_FLUSH). A refresh report would leave Explorer's view
-    // a directory handle (docs/1.1.26-new-item-handle.md).
+    // a directory handle (docs/probes/shell/new-item-directory-handle.md).
     {
         const unsigned hints=pair.nested.host.shellHints;
         ComPtr<IShellItem> folder; ComPtr<IFileOperation> operation;

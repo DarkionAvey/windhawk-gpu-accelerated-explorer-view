@@ -12,7 +12,7 @@
 
 // ==WindhawkModReadme==
 /*
-Findings and usage: docs/1.1.29-column-menu-probe.md in the mod's repository.
+Findings and usage: docs/probes/explorer/empty-space-menu-sort-group-status-count.md in the mod's repository.
 
 Diagnostic, alongside any other mod. Enable debug logging, reproduce, save
 the [CallTracer] lines and disable this mod.

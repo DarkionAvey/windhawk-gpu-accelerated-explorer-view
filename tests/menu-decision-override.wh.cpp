@@ -13,7 +13,7 @@
 // ==WindhawkModReadme==
 /*
 Temporary diagnostic, stage 2 of tests/menu-decision-probe.cpp (findings in
-docs/1.1.21-native-menu-decision.md). Acts only during the probe's "forced-*"
+docs/probes/explorer/context-menu-item-or-folder-decision.md). Acts only during the probe's "forced-*"
 steps, in the probe's own folder; everything else passes through unchanged.
 
 During those steps, a menu request with nothing selected (Explorer's folder

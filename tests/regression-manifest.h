@@ -470,7 +470,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("library-location-rename-shortcut", PARALLEL, TestLibraryLocationRenameShortcut(fixture)),
     REGRESSION("inline-drag-waits-for-identities", PARALLEL, TestInlineDragWaitsForIdentities(fixture)),
     REGRESSION("inline-dirs-live-parity-file-keys", PARALLEL, TestInlineDirsLiveParityFileKeys(fixture)),
-    // Focused until Undo's invocation from the test host is understood (docs/1.1.21-inline-parity-gaps.md).
+    // Focused until Undo's invocation from the test host is understood (docs/testing/expanded-folder-parity.md).
     FOCUSED("network-share-opens", PARALLEL, TestNetworkShareOpens(fixture)),
     REGRESSION("unlisted-native-selection", PARALLEL, TestUnlistedNativeSelection(fixture)),
     REGRESSION("unlisted-selection-target", PARALLEL, TestUnlistedSelectionTarget(fixture)),

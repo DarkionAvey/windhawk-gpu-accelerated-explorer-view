@@ -12,7 +12,7 @@
 
 // ==WindhawkModReadme==
 /*
-Usage and findings: docs/1.1.39-new-button-probe.md in the mod's repository.
+Usage and findings: docs/probes/explorer/command-bar-new-button.md in the mod's repository.
 
 Diagnostic, alongside any other mod. Enable debug logging, reproduce, save
 the [NewTracer] lines and disable this mod.

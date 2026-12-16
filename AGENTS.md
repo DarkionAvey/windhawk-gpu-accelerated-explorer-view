@@ -164,4 +164,7 @@ The Windhawk mod checker rejects or flags these; keep the source clear of them.
   root `README.md`. Avoid C++ comment terminators in README content.
 - Distinguish offscreen component tests and CPU submission measurements from
   live Explorer behavior and actual displayed frame rates.
-- For `docs/`, name the document as "(drafted mod version)-(description of contents).md"
+- For `docs/`, follow `docs/README.md`: name documents by their content, not
+  the mod version. Measured findings go in `docs/probes/`, open work in
+  `docs/todo/TODO.md` (remove items when done), designs in `docs/design/`,
+  test documentation in `docs/testing/`.

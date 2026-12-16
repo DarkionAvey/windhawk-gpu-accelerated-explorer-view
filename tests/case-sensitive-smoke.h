@@ -211,7 +211,7 @@ static void TestCaseInlineRenameBack(const std::wstring& fixture) {
         expect(L"report","the rename back was not shown at once (the row, or its sibling)",false);
         // The renames' own reports, delivered (SHCNF_FLUSH) and received here.
         // No refresh of the folder: Explorer's view would keep a directory
-        // handle on it after closing (docs/1.1.26-new-item-handle.md).
+        // handle on it after closing (docs/probes/shell/new-item-directory-handle.md).
         SHChangeNotify(0,SHCNF_FLUSH,nullptr,nullptr);
         Check(Eventually([&] {live.Pump(); return live.host.shellHints>hints;},30000),"the Shell's rename report never arrived");
         live.Settle("the folder did not settle after the renames");

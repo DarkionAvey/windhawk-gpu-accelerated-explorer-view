@@ -1,5 +1,5 @@
-// Findings of the windhawk-mods submission review of 1.2.1
-// (docs/pending/repo-audit-1.2.1.md). Private fixture folders; a Paste uses
+// Findings of the windhawk-mods submission review of 1.2.1 (queued Paste,
+// shell32 folder IDs, symbol hooks, saved views, New, column menu). Private fixture folders; a Paste uses
 // the real clipboard (Serial).
 namespace SubmissionAudit {
 using namespace InlineLive;

@@ -1,5 +1,5 @@
-// Regressions for the 1.0.12 (high) and 1.0.13 (medium) review fixes; see
-// docs/1.0.10-code-review-vs-1.0.4.md. Private fixtures and real Windows APIs
+// Regressions for the 1.0.12 (high) and 1.0.13 (medium) review fixes (code
+// review of 1.0.10 against 1.0.4). Private fixtures and real Windows APIs
 // only: Shell schema, known folders, COM apartments, SRW locks, USER queues.
 
 // H1: Content's aside labels are the property system's own display names,

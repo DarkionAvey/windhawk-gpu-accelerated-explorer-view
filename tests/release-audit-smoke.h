@@ -122,7 +122,7 @@ static void TestInlineRenamedArchiveRelists(const std::wstring& fixture) {
     const auto renamed=JoinPath(root,L"packed.zip");
     Check(GetFileAttributesW(renamed.c_str())!=INVALID_FILE_ATTRIBUTES,"PRECONDITION: the archive was not renamed");
     // The rename's own report (SHCNF_FLUSH), not a refresh of the open folder,
-    // which leaves Explorer's view a directory handle (docs/1.1.26-new-item-handle.md).
+    // which leaves Explorer's view a directory handle (docs/probes/shell/new-item-directory-handle.md).
     SHChangeNotify(0,SHCNF_FLUSH,nullptr,nullptr);
     Check(Eventually([&] {live.Pump(); return live.host.shellHints>hints;},30000),"the Shell's rename report never arrived");
     live.Settle("the renamed archive did not list");
@@ -240,7 +240,7 @@ static void TestRenamedRowOpensNewName(const std::wstring& fixture) {
             "Enter would not open the renamed file (Explorer's view still focuses the old name)");
         // The rename's own report, delivered (SHCNF_FLUSH) and received here.
         // No refresh of the folder: Explorer's view would keep a directory
-        // handle on it after closing (docs/1.1.26-new-item-handle.md).
+        // handle on it after closing (docs/probes/shell/new-item-directory-handle.md).
         SHChangeNotify(0,SHCNF_FLUSH,nullptr,nullptr);
         Check(Eventually([&] {live.Pump(); return live.host.shellHints>hints;},30000),"the Shell's rename report never arrived");
         live.Settle("the folder did not settle after the rename");
