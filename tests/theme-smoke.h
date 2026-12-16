@@ -643,6 +643,15 @@ static void TestThemeVariables() {
         !sideways.viewWheelPxHorizontal,"the sideways wheel variable was not read on its own");
     const auto sidewaysPx=variables(LR"(<variables view-wheel-lines-horizontal="9000px" />)");
     Check(sidewaysPx.viewWheelPxHorizontal==2000. && !sidewaysPx.viewWheelLinesHorizontal,"sideways wheel px were not limited to 1 to 2000");
+    // view-single-click-hover-select: true/false in any case, or 1/0.
+    Check(variables(LR"(<variables view-single-click-hover-select="FaLsE" />)").viewSingleClickHoverSelect==false &&
+        variables(LR"(<variables view-single-click-hover-select="0" />)").viewSingleClickHoverSelect==false &&
+        variables(LR"(<variables view-single-click-hover-select=" True " />)").viewSingleClickHoverSelect==true &&
+        variables(LR"(<variables view-single-click-hover-select="1" />)").viewSingleClickHoverSelect==true,
+        "the single-click hover select variable did not accept true/false or 1/0");
+    Check(!variables(LR"(<variables view-single-click-hover-select="no" />)").viewSingleClickHoverSelect &&
+        !variables(LR"(<variables view-single-click-hover-select="2" />)").viewSingleClickHoverSelect,
+        "an invalid single-click hover select value was accepted");
     const auto recovered=variables(LR"(<theme><variables view-edge-margin-start="12px" broken=unquoted view-edge-margin-end="6px" />)");
     Check(recovered.viewEdgeMarginStart96==12 && recovered.viewEdgeMarginEnd96==6,"recovery lost intact variables");
 
@@ -1743,4 +1752,47 @@ static void TestThemedTypeSelect() {
     timing.typeSearchPopAt=GetTickCount64()-1000;
     Check(TypeSearchPop(timing)==0.f,"the marker's pop does not settle");
     std::cout<<"PASS: the typed prefix is marked with an outlined accent box and readable letters, themeable by DrawTypeSelect, with a settling pop\n";
+}
+
+// view-single-click-hover-select="false": in single-click mode a resting
+// mouse no longer selects (the default does, as Explorer), while a theme that
+// leaves the variable out keeps Explorer's behaviour.
+static void TestSingleClickHoverSelectVariable() {
+    using namespace TouchInputTest;
+    WorkerComApartment apartment;
+    StyleFixture::Session style;
+    TouchFixture::Session touch;
+    ModifierFixture::Session modifiers;
+    Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(g_writeFactory.ReleaseAndGetAddressOf()))), "filename fonts");
+    OptionEffects::Settings settings;
+    PresentationFixture::Tab tab(L"single-click hover variable", 2);
+    auto& state = tab.state;
+    FocusFixture::Session focus(tab.frame, state.hwnd);
+    Install(state);
+    const POINT rowPoint{LONG((ListStartX(state) + ListEndX(state)) * .5f),
+        LONG(state.headerPx + DocumentRowTop(state, 1) + DisplayRowHeight(state, 1) * .5f)};
+    Check(RowFromPoint(state, rowPoint.y, rowPoint.x) == 1, "hover point must hit the second item");
+    StyleFixture::singleClick = true;
+    const auto rest = [&](const wchar_t* theme) {
+        ThemeRegression::Load(settings, theme);
+        state.clickPolicy = ReadShellClickPolicy();
+        state.clickPolicy.itemTips = false;
+        Check(state.clickPolicy.singleClick, "single-click precondition");
+        Select(state, 0);
+        ClearPointerHover(state, false);
+        UpdatePointerHover(state, rowPoint);
+        Check(state.hovered == 1, "pointer did not hover the second item");
+        HandlePointerHover(state, rowPoint, 0);
+        return state.selected == 1 && state.selectedFlags[1] && !state.selectedFlags[0];
+    };
+    Check(rest(L"<theme><variables view-single-click-hover-select=\"FALSE\" /></theme>") == false,
+        "a rest selected the item with view-single-click-hover-select off");
+    Check(state.selected == 0 && state.selectedFlags[0], "the selection was lost with hover select off");
+    Check(rest(L"<theme><variables view-single-click-hover-select=\"0\" /></theme>") == false,
+        "a rest selected the item with view-single-click-hover-select=0");
+    Check(rest(L"<theme><variables view-single-click-hover-select=\"true\" /></theme>"),
+        "a rest did not select the item with view-single-click-hover-select on");
+    Check(rest(L"<theme></theme>"), "a theme without the variable did not keep Explorer's hover select");
+    std::cout << "PASS: view-single-click-hover-select turns single-click hover selection off and on; absent keeps it\n";
 }

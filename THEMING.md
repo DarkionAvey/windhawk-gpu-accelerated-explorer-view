@@ -736,6 +736,7 @@ A `<variables>` tag changes some of the mod's internal values. Variables are not
 | `view-wheel-lines-grid` | Rows of items one mouse wheel notch scrolls in icon and tile views. Fractions are allowed (0.1 to 100). With `px` it is a distance instead, as for lists. | `1` |
 | `view-wheel-lines-horizontal` | Steps one mouse wheel notch scrolls sideways in Details view and Miller columns (Shift+wheel, a tilting wheel, or the wheel over the horizontal scroll bar). One step is as wide as a row is high, so equal numbers move the same distance sideways and down. Fractions are allowed (0.1 to 100). With `px` it is a distance instead, as for lists. | Windows' "characters to scroll at a time" for horizontal scrolling |
 | `global-animation-duration-scale` | Multiplies the length of every animation, like the animation scale in Android's developer options (0 to 10, fractions allowed). `10` makes animations 10 times slower, `2` twice as slow, `0.5` twice as fast. `0` turns animations off: each change shows at once. | `1` |
+| `view-single-click-hover-select` | With Explorer's "Single-click to open an item" on, resting the mouse on an item selects it, as in Explorer. `false` (or `0`) turns this off: items are selected only by clicking. `true`/`false` in any case, or `1`/`0`. Has no effect with double-click. | `true` |
 
 An explicit wheel distance takes precedence even when Windows is set to scroll zero lines. Pixel values are measured at 96 DPI, so `10px` scrolls 15 physical pixels at 150% scaling. Partial wheel turns move a proportional distance.
 

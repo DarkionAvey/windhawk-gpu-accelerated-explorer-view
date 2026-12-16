@@ -1,5 +1,8 @@
  # Changelog
 
+## 1.2.4
+- **ADDED** With "Single-click to open an item", themes can stop a resting mouse from selecting items with `view-single-click-hover-select="false"`. See THEMING.md.
+
 ## 1.2.3
 - **IMPROVED** Explorer starts a little faster with the mod on: functions that only write log lines are now looked up only when Log verbosity is on.
 - **IMPROVED** The README now says that Sort by and Group by chosen in a Miller column stay saved for that folder after the mod is disabled, as in List view.

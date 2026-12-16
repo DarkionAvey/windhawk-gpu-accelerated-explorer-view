@@ -27,6 +27,7 @@ apart from themable elements: they are attributes of one top-level
 | `view-item-gap` | The built-in 4 px between item backgrounds (`RowInset`, half on each side; 0 to 400, drawn no further than the item's content: `ItemGapLimit`) |
 | `view-item-gap-compact` | The built-in 0 px between list rows in Explorer's Compact view (the same limits); eases with the Compact transition |
 | `global-animation-duration-scale` | The former compile-time `kAnimationDurationScale` |
+| `view-single-click-hover-select` | Opt-out of the native single-click mode rest-to-select (default `true`) |
 
 The margins are in reading order, so RTL needs no separate rule.
 `kUiTransitionDurationMs`, `kScrollSmoothingDurationMs` and

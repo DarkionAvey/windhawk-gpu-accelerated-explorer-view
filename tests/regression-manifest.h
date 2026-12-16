@@ -100,6 +100,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("theme-parser-settings", PARALLEL, TestThemeParserSettings()),
     REGRESSION("theme-parser-recovery", PARALLEL, TestThemeParserRecovery()),
     REGRESSION("theme-variables", PARALLEL, TestThemeVariables()),
+    REGRESSION("theme-variable-single-click-hover-select", PARALLEL, TestSingleClickHoverSelectVariable()),
     REGRESSION("view-step-edge-band-target", PARALLEL, RegressionManifest::WithFrame(L"private edge band frame",640,480,
         [](HWND frame) { TestViewStepEdgeBandTarget(frame); })),
     REGRESSION("view-step-edge-pulse-target", PARALLEL, RegressionManifest::WithFrame(L"private edge pulse frame",640,480,
