@@ -263,6 +263,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("miller-touch-pan-strip", PARALLEL, TestMillerTouchPanMovesStrip(fixture)),
     REGRESSION("miller-touch-divider-edge-band", PARALLEL, TestMillerTouchDividerEdgeBand(fixture)),
     REGRESSION("miller-touch-divider-contact", PARALLEL, TestMillerTouchDividerContact(fixture)),
+    REGRESSION("miller-touch-divider-two-fingers", PARALLEL, TestMillerTouchDividerTwoFingers(fixture)),
     REGRESSION("miller-unreadable-column", PARALLEL, TestMillerUnreadableColumn(fixture)),
     REGRESSION("miller-new-column-folder", PARALLEL, TestMillerNewColumnFolder(fixture)),
     REGRESSION("miller-rename-open-column", PARALLEL, TestMillerRenameOpenColumn(fixture)),

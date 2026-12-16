@@ -264,15 +264,15 @@ static void TestUserOptions() {
         values[option.key]=schema.at(option.key);
     }
     // Log verbosity: 0 turns every diagnostic off, 1 (and any later unknown
-    // level) every one on, 2 all but the pipeline trace (and its UI
-    // transitions), 3 also without the audit timings.
+    // level) every one on, 2 and 3 all but the pipeline trace (and its UI
+    // transitions) and the audit timings.
     for(int level:{1,2,3,4,0,-3,2}) {
         set(L"logVerbosity",std::to_wstring(level));
         const bool on=level>0;
         Check(g_perf==on,"log verbosity did not set the general log");
         for(auto* setting:diagnostics)
-            Check(setting->load()==(setting==&g_pipelineTracing || setting==&g_uiTransitionLogging ?
-                on && level!=2 && level!=3 : setting==&g_auditLogging ? on && level!=3 : on),
+            Check(setting->load()==(setting==&g_pipelineTracing || setting==&g_uiTransitionLogging || setting==&g_auditLogging ?
+                on && level!=2 && level!=3 : on),
                 "log verbosity set a diagnostic other than its level names");
         Check(DiagnosticsEnabled()==on,"log verbosity left the file-naming diagnostics in another state");
     }

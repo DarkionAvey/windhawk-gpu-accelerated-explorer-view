@@ -421,3 +421,55 @@ static void TestMillerTouchDividerContact(const std::wstring& fixture) {
     Check(std::fabs(s.miller.columns[0].width-dragged)>1.f,"a double tap on a Miller divider did not fit its column");
     std::cout<<"PASS: a touch contact over a Miller divider grabs it, and a double tap fits the column\n";
 }
+
+// Two fingers pan the strip: a divider never resizes its column for them,
+// whether the first finger landed on the divider or in its edge band. A drag
+// the first finger started is undone when the second lands.
+static void TestMillerTouchDividerTwoFingers(const std::wstring& fixture) {
+    using namespace MillerTouchDivider;
+    StyleFixture::Session style;
+    OptionScope option(true);
+    MillerOn miller;
+    TouchFixture::Session touch;
+    const auto root=Tree(fixture,L"miller-touch-two-fingers");
+    Tab tab(root,96,false);
+    auto& s=tab.state;
+    Present(tab);
+    OpenPath(tab,1);
+    AnimationClockFixture::Freeze clock;
+    AnimationClockFixture::instant.QuadPart+=Ms(10000);
+    FitMillerColumns(s);
+    TouchInputTest::Device input;
+    TouchInputTest::Install(s);
+    Check(s.miller.columns.size()==2,"PRECONDITION: d1 did not open as column 1");
+    const float userWidth=s.miller.columns[0].userWidth,width=s.miller.columns[0].width;
+    RECT client{}; GetClientRect(s.hwnd,&client);
+    const LONG inward=s.rtlLayout ? -1 : 1, sideways=Scale96(60,ViewDpi(s))*inward, apart=Scale96(80,ViewDpi(s));
+    const float edge=MillerDividerX(s,0);
+    const POINT onDivider{LONG(lroundf(edge)),client.bottom/2};
+    const POINT inBand=ThumbPoint(s);
+    Check(MillerDividerAt(s,float(onDivider.x))==0,"PRECONDITION: the first finger is not on the divider");
+    Check(MillerDividerAt(s,float(inBand.x))<0,"PRECONDITION: the band point is on the divider itself");
+    for(const bool band : {false,true}) {
+        Regression::Scope scope(band ? "first finger in the edge band" : "first finger on the divider");
+        TouchInputTest::Reset(s,input);
+        const POINT first=band ? inBand : onDivider;
+        Finger one{input,s,input.primary};
+        Finger two{input,s,input.primary+1};
+        one.Down(first);
+        // On the divider, the first finger alone moves it before the second lands.
+        POINT at=band ? first : one.Move(first,POINT{first.x+sideways/3,first.y});
+        const POINT second{at.x,at.y+apart};
+        two.Down(second);
+        Check(s.miller.dividerColumn<0 && !s.miller.dividerBand,"a second finger left the divider holding the contact");
+        Check(std::fabs(s.miller.columns[0].width-width)<=.5f && s.miller.columns[0].userWidth==userWidth,
+            "a divider drag was not undone when a second finger landed");
+        at=one.Move(at,POINT{at.x+sideways,at.y});
+        const POINT moved=two.Move(second,POINT{second.x+sideways,second.y});
+        Check(s.miller.dividerColumn<0 && std::fabs(s.miller.columns[0].width-width)<=.5f,
+            "a two-finger swipe resized the Miller column");
+        one.Up(at); two.Up(moved);
+        Check(std::fabs(s.miller.columns[0].width-width)<=.5f,"the column changed width after a two-finger swipe");
+    }
+    std::cout<<"PASS: two fingers on a Miller divider or its edge band pan the strip and never resize the column\n";
+}

@@ -74,6 +74,19 @@ inline DWORD DragTo(Live& live,POINT from,POINT to) {
     AwaitSelectionIdentities(s);
     OverlayProc(s.hwnd,WM_LBUTTONUP,0,At(moved));
     TouchFixture::duringDrag={};
+    if(TouchFixture::drags!=before+1) {
+        // Temporary (an intermittent failure under load): the state the drag
+        // waited on, printed only when it did not start.
+        const auto& c=s.inlineSelectionCache;
+        std::cout<<"DRAG STATE failed="<<c.failed<<" items="<<c.items.size()<<" pending="<<c.pending
+            <<" dragWaits="<<!c.dragItem.empty()<<" selected="<<s.selected<<" total="<<s.total
+            <<" columns="<<s.miller.columns.size()<<" list="<<ListColumn(s)<<" active="<<TabOwnsActiveView(s)
+            <<" visible="<<IsWindowVisible(s.hwnd)<<" capture="<<(GetCapture()==s.hwnd)
+            <<" down="<<((GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0)<<" bridged="<<InlineSelectionDetached(s)
+            <<" token="<<s.token<<" cacheDirectory="<<c.directory<<std::endl;
+        for(const auto& path:SelectedRowPaths(s)) std::wcout<<L"DRAG STATE selected path="<<path<<std::endl;
+        if(!c.dragItem.empty()) std::wcout<<L"DRAG STATE waiting item="<<c.dragItem<<std::endl;
+    }
     Check(TouchFixture::drags==before+1,"pressing and moving an item did not start a drag");
     return dropped;
 }

@@ -11,6 +11,7 @@
 - **IMPROVED** The README now shows Miller columns, expandable folders and right-button drag.
 - **IMPROVED** The README now tells what Sort by and Group by in a Miller column save, and where.
 
+- **FIXED** In Miller view, a two-finger swipe on a touch screen that started on or near a column divider resized the column. Two fingers now only scroll.
 - **FIXED** A window opened by another program (Show in folder from a browser, a script) showed a command bar with only bare icons and a Filter menu until you clicked in the folder.
 - **FIXED** In a grouped list with expanded folders, rows could be drawn on top of each other or leave blank lines after you saved or renamed a file. They could still be clicked where they should have been.
 - **FIXED** Grouping by file extension no longer shows the same group several times, or mixes up rows, when a folder has both `.TXT` and `.txt` files.

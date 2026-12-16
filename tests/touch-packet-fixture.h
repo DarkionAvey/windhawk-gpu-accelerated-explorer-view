@@ -147,6 +147,22 @@ inline BOOL WINAPI PointerHistory(UINT32 id,UINT32* entries,UINT32* count,POINTE
     }
     return ::GetPointerFrameInfoHistory(id,entries,count,info);
 }
+// Windows reports a contact's frame: every touch contact of its digitizer
+// down at that moment (here: the test contacts in contact).
+inline BOOL WINAPI PointerFrameTouchInfo(UINT32 id,UINT32* count,POINTER_TOUCH_INFO* info) {
+    if(Known(id)) {
+        UINT32 n=0;
+        for(const auto& [other,c] : contacts) if(c.info.pointerFlags&POINTER_FLAG_INCONTACT) ++n;
+        if(info) {
+            if(*count<n) {SetLastError(ERROR_INSUFFICIENT_BUFFER); return FALSE;}
+            UINT32 i=0;
+            for(const auto& [other,c] : contacts) if(c.info.pointerFlags&POINTER_FLAG_INCONTACT) PointerTouchInfo(other,&info[i++]);
+        }
+        *count=n;
+        return TRUE;
+    }
+    return ::GetPointerFrameTouchInfo(id,count,info);
+}
 struct Session {
     bool previous=enabled;
     Session() {
@@ -161,6 +177,7 @@ struct Session {
 #define GetPointerType TouchFixture::PointerType
 #define GetPointerInfo TouchFixture::PointerInfo
 #define GetPointerTouchInfo TouchFixture::PointerTouchInfo
+#define GetPointerFrameTouchInfo TouchFixture::PointerFrameTouchInfo
 #define GetPointerFrameInfoHistory TouchFixture::PointerHistory
 #define RegisterOutputCallbackInteractionContext2 TouchFixture::Register
 #define DestroyInteractionContext TouchFixture::Destroy

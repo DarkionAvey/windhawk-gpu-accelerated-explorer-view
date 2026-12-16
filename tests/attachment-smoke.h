@@ -120,14 +120,16 @@ static void TestColdAttachWake() {
         Check(PeekMessageW(&msg, frame, g_bootstrapAttachMessage, g_bootstrapAttachMessage, PM_NOREMOVE) &&
             msg.message == g_bootstrapAttachMessage && GetPropW(frame, kBootstrapQueuedProperty),
             "non-removing peek consumed the startup transaction");
+        // The wake taken now: a later retry may set the latch again, with its own number.
+        const HANDLE held = GetPropW(frame, kBootstrapQueuedProperty);
         const BOOL removed = PeekMessageW(&msg, frame, g_bootstrapAttachMessage,
             g_bootstrapAttachMessage, PM_REMOVE);
-        if (!removed || msg.message != WM_NULL || GetPropW(frame, kBootstrapQueuedProperty))
+        if (!removed || msg.message != WM_NULL || GetPropW(frame, kBootstrapQueuedProperty) == held)
             std::cout << "COLD WAKE removal=" << removed << " message=" << msg.message
                 << " expected=" << g_bootstrapAttachMessage << " queued="
-                << bool(GetPropW(frame, kBootstrapQueuedProperty)) << " frame=" << frame
+                << (GetPropW(frame, kBootstrapQueuedProperty) == held) << " frame=" << frame
                 << " thread=" << GetCurrentThreadId() << std::endl;
-        Check(removed && msg.message == WM_NULL && !GetPropW(frame, kBootstrapQueuedProperty),
+        Check(removed && msg.message == WM_NULL && GetPropW(frame, kBootstrapQueuedProperty) != held,
             "startup wake depended on DispatchMessage/mouse input; queue latch remained stuck");
         if (!minimized) {
             const auto began=GetTickCount64();
@@ -169,8 +171,11 @@ static void TestColdAttachWake() {
         while(PeekMessageW(&wake,frame,g_bootstrapAttachMessage,g_bootstrapAttachMessage,PM_NOREMOVE)) {
             const HWND tab=reinterpret_cast<HWND>(wake.wParam);
             Check(tab==incoming[0] || tab==incoming[1],"new-tab wake lost its target identity");
-            Check(PeekMessageW(&wake,frame,g_bootstrapAttachMessage,g_bootstrapAttachMessage,PM_REMOVE) &&
-                wake.message==WM_NULL && !GetPropW(tab,kBootstrapQueuedProperty),"new-tab wake depended on DispatchMessage/input");
+            // The wake taken now: a later retry may set the latch again, with its own number.
+            const HANDLE held=GetPropW(tab,kBootstrapQueuedProperty);
+            Check(held && PeekMessageW(&wake,frame,g_bootstrapAttachMessage,g_bootstrapAttachMessage,PM_REMOVE) &&
+                wake.message==WM_NULL && GetPropW(tab,kBootstrapQueuedProperty)!=held,
+                "new-tab wake depended on DispatchMessage/input");
             seen[tab==incoming[1]]=true;
         }
         return seen[0] && seen[1];

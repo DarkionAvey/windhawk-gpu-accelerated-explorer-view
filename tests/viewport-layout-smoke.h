@@ -65,6 +65,22 @@ struct Frames {
             if(gone || jumped || popped)
                 std::cout<<"ROW "<<Ascii(PathFindFileNameW(path.c_str()))<<" was="<<old.left<<","<<old.top<<" now="<<at.left<<","<<at.top<<" still="<<still
                     <<" scroll="<<lastScroll<<"->"<<s.scrollNow<<" range="<<lastMax<<"->"<<MaxScrollPx(s)<<" view="<<lastView<<"->"<<ViewHeight(s)<<" target="<<s.scrollTarget<<" progress="<<CurrentRowProgress(s)<<std::endl;
+            if(jumped || popped) {
+                // Temporary (fails only under full-suite load): the row's motion record.
+                int index=-1;
+                for(int i=0;i<s.total;++i) if(s.entries[size_t(i)].path==path) index=i;
+                const RowMotion* motion=nullptr;
+                for(size_t i=0;i<s.rowMotion.size();++i)
+                    if((s.groupingLayoutTransition ? s.rowMotion[i].newIndex : s.rowMotionFirst+int(i))==index) motion=&s.rowMotion[i];
+                RECT client{}; ViewClientRect(s,&client);
+                std::cout<<"MOTION index="<<index<<" active="<<s.rowTransitionActive<<" grouping="<<s.groupingLayoutTransition
+                    <<" first="<<s.rowMotionFirst<<" count="<<s.rowMotion.size()<<" oldScroll="<<s.rowTransitionOldScroll
+                    <<" header="<<s.headerPx<<" row="<<s.rowPx<<" bottom="<<client.bottom<<" zoom="<<s.zoomLayoutTransition
+                    <<" docTop="<<(index>=0 ? DocumentRowTop(s,index) : -1.f);
+                if(motion) std::cout<<" oldTop="<<motion->oldTop<<" oldHeight="<<motion->oldHeight<<" entering="<<motion->entering;
+                std::cout<<" from0="<<(index>=0 ? LayoutRowVisual(s,index,0.f).top : 0.f)
+                    <<" to1="<<(index>=0 ? LayoutRowVisual(s,index,1.f).top : 0.f)<<std::endl;
+            }
             Check(!gone,"a row on screen vanished");
             Check(!jumped,still ? "a row on screen jumped when a listing arrived" : "a row raced through the view in one frame");
             Check(!popped,"a row appeared in the middle of the view");
