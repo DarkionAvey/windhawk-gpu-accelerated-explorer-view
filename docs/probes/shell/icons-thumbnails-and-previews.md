@@ -42,3 +42,21 @@ Read-only probes of the Shell image sources (0.9.257, 1.1.36, 1.1.41).
 ## Folder content previews
 
 Design and implementation: [design/folder-content-previews.md](../../design/folder-content-previews.md).
+
+## Padded folder previews above the cached size
+
+Measured on 2026-12-17 (168 DPI) with `IShellItemImageFactory::GetImage` on a
+folder that holds a single .zip (no content preview):
+
+- Default flags (`SIIGBF_BIGGERSIZEOK`, the folder-preview request): 64 px gives
+  a 96 px bitmap, 128-256 px give a 256 px bitmap (224 px of art), and
+  288-768 px give a **768 px canvas with the same 224 px art centred**
+  (ink 272..495), and 800-1024 px a 1280 px canvas with it. Fitted to the slot, the art draws at about 30% of its
+  neighbours' size.
+- `SIIGBF_ICONONLY` returns the requested size with the art filling it
+  (288 px: 253 px of ink) at every size.
+- A sibling folder (`Programs`) returns its 256 px bitmap, unpadded, for
+  every request above 256 px.
+
+The mod treats art inside the central half of its canvas as padding and
+uses the icon-only art instead (a canvas equal to the request is padded too).

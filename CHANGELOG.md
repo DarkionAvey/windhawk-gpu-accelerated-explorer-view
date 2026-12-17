@@ -3,6 +3,12 @@
 ## 1.2.4
 - **ADDED** With "Single-click to open an item", themes can stop a resting mouse from selecting items with `view-single-click-hover-select="false"`. See THEMING.md.
 
+- **IMPROVED** Log verbosity 2 no longer writes two Miller lines on every frame.
+
+- **FIXED** At large zoom levels, some folder icons stayed small while the others grew. Windows sometimes sends such a folder's picture with a wide empty border, and the mod now uses the folder's own icon instead.
+- **FIXED** Pinching with two fingers on a touch screen below or beside a few items, such as the drives in This PC, made the items jump off screen instead of growing smoothly.
+- **FIXED** In Miller view, after zooming (pinch or Ctrl+wheel), taps and clicks in columns with groups, such as This PC, now land on the items you see. Before, they followed the item sizes before the zoom, and a selection rectangle could flicker at the old end of the list. Changing the theme, the group heading size or the selection checkboxes had the same problem.
+
 ## 1.2.3
 - **IMPROVED** Explorer starts a little faster with the mod on: functions that only write log lines are now looked up only when Log verbosity is on.
 - **IMPROVED** The README now says that Sort by and Group by chosen in a Miller column stay saved for that folder after the mod is disabled, as in List view.

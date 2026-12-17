@@ -1253,3 +1253,13 @@ own pending state, pumped as Explorer's loop does).
 - `horizontal-wheel-over-bar`: the wheel over the horizontal bar scrolls
   sideways, over the rows vertically, and with Ctrl it zooms (LTR and RTL).
 - `horizontal-wheel-miller`: the same inputs move the Miller strip with easing.
+
+## 1.2.4 Touch zoom and folder previews
+
+- `touch-zoom-short-grid`: a direct-touch pinch in empty space below three
+  grid items (grouped and ungrouped) repacks the grid; the scroll stays at 0
+  and every item's presented pose stays inside the viewport.
+- `padded-folder-preview-replaced`: the Shell's 256 px art for a private
+  folder, centred on a 768 px canvas as the Shell serves it above its cached
+  size, is replaced by the folder's icon-only art at 768 px; art filling its
+  canvas and a smaller unpadded bitmap fetch nothing.

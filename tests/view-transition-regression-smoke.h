@@ -402,6 +402,44 @@ static void TestDeepGridPinchMorph() {
     g_writeFactory.Reset();
 }
 
+// A touch pinch below a few items (This PC's drives) anchors past the end of
+// a list shorter than the view. As the grid repacks under the fingers, every
+// item must stay on screen: the view has nothing to scroll, so the scroll
+// stays at 0 and each item's presented pose lies inside the viewport.
+static void TestShortGridPinchStaysOnScreen() {
+    using namespace ViewTransitionRegression;
+    StyleFixture::Session style; StyleFixture::dpi=96; Fonts();
+    for(bool grouped : {false,true}) {
+        Regression::Scope scope(grouped ? "grouped short pinch" : "short pinch");
+        constexpr int width=1000,height=700;
+        PresentationFixture::Tab tab(L"short pinch",3,false,true,grouped,width,height);
+        auto& state=tab.state;
+        FocusFixture::Session focus(tab.frame,state.hwnd);
+        AnimationClockFixture::Freeze clock;
+        ApplyRowHeight(state,96.);
+        AdvanceRowHeight(state,true);
+        const POINT contact{width/2,height-80}; // Empty space under the items.
+        Check(RowFromPoint(state,contact.y,contact.x)<0,"PRECONDITION: the pinch starts in empty space");
+        ApplyManipulationPinch(state,0.f,&contact);
+        bool repacked=false;
+        for(double target=110.;target<=300.;target+=10.) {
+            const int columns=state.itemsPerRow;
+            ApplyManipulationPinch(state,float(std::log(target/state.touchpadPinchHeight96)),&contact);
+            repacked|=state.itemsPerRow!=columns && state.rowTransitionActive;
+            Check(DocumentHeight(state)<=float(ViewHeight(state)),"PRECONDITION: the items fit the view");
+            Check(state.scrollNow==0.f && state.scrollTarget==0.f,"a pinch below short content scrolled the view");
+            for(int row=0;row<state.total;++row) for(float progress : {0.f,CurrentRowProgress(state)}) {
+                const auto visual=LayoutRowVisual(state,row,progress);
+                Check(visual.top>=-.5f && visual.top+visual.height<=float(height)+.5f,
+                    "a pinch below short content moved an item off screen");
+            }
+        }
+        Check(repacked,"PRECONDITION: the pinch repacked the grid");
+    }
+    g_writeFactory.Reset();
+    std::cout<<"PASS: a touch pinch below short grid content keeps every item on screen while it repacks\n";
+}
+
 static void TestFractionalTouchZoom(UINT dpi) {
     using namespace ViewTransitionRegression;
     StyleFixture::Session style; StyleFixture::dpi=dpi; Fonts();

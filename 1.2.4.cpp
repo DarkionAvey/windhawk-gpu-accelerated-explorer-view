@@ -11250,6 +11250,30 @@ IconPixels ReplaceOpaqueFolderPreview(IconPixels&& pixels, UINT requested,
     return restored ? std::move(pixels) : std::move(icon);
 }
 
+// Above its cached size, the Shell can serve a folder preview as that art
+// centred on a larger transparent canvas (measured: 224 px art on a 768 px
+// canvas for 288-768 px requests and on a 1280 px canvas for 800-1024 px,
+// for a folder whose cache stops at 256). Fitted to the slot, the art draws
+// at a fraction of its neighbours' size. Folder art and previews fill most
+// of their canvas; art inside the canvas's central half is that padding.
+// The folder's icon-only art (fetched only then, drawn at the requested size)
+// replaces it when it fills more of the slot.
+IconPixels ReplacePaddedFolderPreview(IconPixels&& pixels, UINT canvas, UINT requested,
+                                      const std::function<IconPixels()>& iconArt, const std::wstring& path) {
+    const auto inkSide = [](const IconPixels& image) {
+        const auto ink = IconAlphaBounds(image);
+        return std::max(0L, std::max(ink.right - ink.left, ink.bottom - ink.top));
+    };
+    const UINT decoded = std::max(pixels.width, pixels.height);
+    if (!pixels.Ready() || !decoded || 2 * UINT(inkSide(pixels)) > decoded) return std::move(pixels);
+    auto icon = iconArt();
+    if (!icon.Ready() || inkSide(icon) <= inkSide(pixels)) return std::move(pixels);
+    if (g_perf.load(std::memory_order_relaxed))
+        ModLog(L"[GPU icons] padded folder preview at %u px (canvas %u px) replaced by icon art path=%s",
+            requested, canvas, path.c_str());
+    return icon;
+}
+
 IconPixels DecorateThumbnail(IconPixels&& source, const ThumbnailStyle& style,
                             UINT textureLimit = kPlatformImageDimension, size_t byteLimit = SIZE_MAX) {
     if (!source.Ready()) return {};
@@ -11434,10 +11458,15 @@ IconPixels LoadShellItemIcon(IWICImagingFactory* factory, const IconJob& job,
                 HRESULT artStatus = E_FAIL;
                 return DecodeIconPixels(factory, artSource.Get(), &artStatus, job.pixelSize, 4ULL*job.pixelSize*job.pixelSize);
             };
-            pixels = ReplaceOpaqueFolderPreview(std::move(pixels), job.pixelSize, [&] {
+            const auto iconArt = [&] {
                 const LONG side = LONG(job.pixelSize);
                 return art(SIZE{side, side}, SIIGBF(SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY));
-            }, job.path);
+            };
+            UINT canvasWidth = 0, canvasHeight = 0;
+            source->GetSize(&canvasWidth, &canvasHeight);
+            pixels = ReplaceOpaqueFolderPreview(std::move(pixels), job.pixelSize, iconArt, job.path);
+            pixels = ReplacePaddedFolderPreview(std::move(pixels), std::max(canvasWidth, canvasHeight),
+                job.pixelSize, iconArt, job.path);
         }
     }
     pixels.inkBottom = InkBottomFraction(pixels); // After any black plate is restored.
@@ -22606,6 +22635,20 @@ ItemMetrics TargetItemMetrics(const ViewState& state,int height96,double precise
             icon + 2.f * ItemTextLinePitch(font) + 3.f * GridCaptionInset(dpi);
     return {row,font,icon};
 }
+// Row, heading and checkbox metrics are the tab's, but each Miller column
+// owns its sections: lay every column out (bound in turn) so hit testing,
+// marquee and scroll limits follow the new metrics, not only the bound list.
+void LayoutListSections(ViewState& state,std::optional<GridPacking> packing=std::nullopt,bool clamp=false) {
+    LayoutGroupSections(state,packing);
+    if (clamp) ClampScroll(state);
+    if (state.presentationOnly || !MillerLayout(state)) return;
+    for (size_t column = 0; column < state.miller.columns.size(); ++column) {
+        ColumnBinding bound(state, column, true);
+        if (!bound.Active()) continue;
+        LayoutGroupSections(state);
+        if (clamp) ClampScroll(state);
+    }
+}
 void ApplyItemMetrics(ViewState& state,ItemMetrics metrics,float zoomProgress,std::optional<GridPacking> packing={}) {
     const auto [row,font,icon]=metrics;
     state.zebraExtentAnimating=false;
@@ -22621,7 +22664,7 @@ void ApplyItemMetrics(ViewState& state,ItemMetrics metrics,float zoomProgress,st
     if (!state.gridView) state.listIconPx = state.iconPx;
     const float compact = state.compactRows && !state.gridView ? 1.f : 0.f;
     UpdateColumnHeaderHeight(state,state.zoomAnimating ? std::lerp(state.zoomFromCompact,compact,zoomProgress) : compact);
-    LayoutGroupSections(state,packing);
+    LayoutListSections(state,packing);
     // An ordinary metrics refresh (DPI, settings, resize, activation) settles
     // the pending zoom instead of leaving an old anchor/timestamp alive.
     if (state.zoomAnimating && zoomProgress >= 1.f) {
@@ -34218,7 +34261,8 @@ void Paint(ViewState& state) {
     }
     };
     if (millerPass) {
-        if (DiagnosticsEnabled() && state.miller.columns.size() > 1)
+        // Every frame, so the pipeline trace's (verbosity 1): it repeats while idle.
+        if (g_pipelineTracing.load(std::memory_order_relaxed) && state.miller.columns.size() > 1)
             ModLog(L"[GPU miller] paint lane=%d strip=%.1f target=%.1f animating=%d width=%.1f columns=%zu origin1=%.1f",
                 int(state.presentationOnly), state.horizontalScroll, state.horizontalTarget, int(state.horizontalAnimating),
                 state.miller.stripWidth, state.miller.columns.size(), MillerColumnOriginX(state, size_t(1)));
@@ -42244,13 +42288,16 @@ void AnchorMillerColumnsAfterZoom(ViewState& state, const POINT* contact) {
         ColumnBinding bound(state, c, true);
         if (!bound.Active()) continue;
         const int index = state.pinchAnchorRow;
+        float anchored = 0.f;
         if (contact && state.pinchAnchorToken == state.token && DisplayedRow(state, index) &&
             size_t(index) < state.entries.size() && state.entries[size_t(index)].path == state.pinchAnchorPath)
-            state.scrollNow = state.scrollTarget = DocumentRowTop(state, index) +
+            anchored = DocumentRowTop(state, index) +
                 state.pinchAnchorFraction * DisplayRowHeight(state, index) - (contact->y - state.headerPx);
-        else state.scrollNow = state.scrollTarget = contact ?
+        else anchored = contact ?
             state.zoomAnchorRow * state.rowPx - ViewHeight(state) * .5f : ZoomScrollTarget(state);
-        ClampScroll(state);
+        // Bounded before it is adopted, as for a single list's pinch: an
+        // out-of-range anchor is not a list that shrank under a row motion.
+        state.scrollNow = state.scrollTarget = std::clamp(anchored, 0.f, MaxScrollPx(state));
         if (contact) KeepSelectionRevealed(state, state.pinchRevealRow);
     }
 }
@@ -42592,8 +42639,12 @@ double ApplyRowHeight(ViewState& state, double requested96, const POINT* contact
         } else {
             const float anchored = index >= 0 ? DocumentRowTop(state, index) +
                 fraction * DisplayRowHeight(state, index) : fraction * state.rowPx;
-            state.scrollNow = state.scrollTarget = anchored - (contact->y - state.headerPx);
-            ClampScroll(state);
+            // Bounded before it is adopted: a pinch below or beside short
+            // content anchors past the end. ClampScroll would read that
+            // never-drawn scroll as the list shrinking under a grid reflow
+            // and restart the motion from rows placed off screen.
+            state.scrollNow = state.scrollTarget =
+                std::clamp(anchored - (contact->y - state.headerPx), 0.f, MaxScrollPx(state));
             KeepSelectionRevealed(state, state.pinchRevealRow);
         }
         if (state.rowTransitionActive && state.reflowLayoutTransition) {
@@ -46947,7 +46998,8 @@ std::shared_ptr<const PresentationModel> CapturePresentationModel(ViewState& sta
         pane->observerId=model->observerId; pane->observerQpc=model->observerQpc; pane->observerCommitQpc=model->observerCommitQpc;
         pane->clipboard=model->clipboard;
         CaptureListModel(state,*pane,false); // The strip is the model's, captured once.
-        if(DiagnosticsEnabled())
+        // Every captured frame and column: the pipeline trace's (verbosity 1).
+        if(g_pipelineTracing.load(std::memory_order_relaxed))
             ModLog(L"[GPU miller] icons capture column=%zu rows=%zu images=%zu",column,
                 pane->items ? pane->items->rows.size() : size_t(0),pane->images.size());
         model->panes.push_back(std::move(pane));
@@ -48012,7 +48064,7 @@ void ConsumePresentation(ViewState& state) {
     }
     if(state.presentationGroupIntents==receipt->groupIntents && receipt->groupFrame.QuadPart)
         geometry |= AdvanceGroupAnimation(state,receipt->groupFrame);
-    if(geometry) {LayoutGroupSections(state); ClampScroll(state); RepositionRenameEdit(state); CompleteGroupReveal(state);}
+    if(geometry) {LayoutListSections(state); ClampScroll(state); RepositionRenameEdit(state); CompleteGroupReveal(state);}
     if(state.zebraExtentAnimating && state.zebraExtentFrom==receipt->zebraFrom && state.zebraExtentTo==receipt->zebraTo) {
         state.zebraExtentStartedQpc=receipt->zebraOrigin; state.zebraExtentPresented=receipt->zebraExtent;
         state.zebraExtentAnimating=receipt->zebra;
@@ -50021,8 +50073,8 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 RefreshNativePalette(*s,true);
                 UpdateColumnHeaderHeight(*s,CompactReveal(*s));
                 const bool groupResized = groupHeight != GroupHeadingHeight(*s);
-                if (groupResized) LayoutGroupSections(*s);
-                ClampScroll(*s);
+                if (groupResized) LayoutListSections(*s,std::nullopt,true);
+                else ClampScroll(*s);
                 if (groupResized) RepositionRenameEdit(*s);
                 if (s->dragPreview) PublishDragPreview(*s);
             }
@@ -50058,7 +50110,7 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     // Only this option change slides; navigation adopts it at rest.
                     s->checkboxRevealFrom=reveal; s->checkboxRevealStarted=now;
                     s->checkboxRevealHeaderState=headerState;
-                    LayoutGroupSections(*s); ClampScroll(*s); RepositionRenameEdit(*s);
+                    LayoutListSections(*s,std::nullopt,true); RepositionRenameEdit(*s);
                 }
                 TRACKMOUSEEVENT cancel{sizeof(cancel),TME_CANCEL|TME_HOVER,hwnd,0};
                 TrackMouseEvent(&cancel);
@@ -52301,8 +52353,8 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 s->themeSnapshot = snapshot;
                 QueueContrastPalette(*s);
                 UpdateColumnHeaderHeight(*s,CompactReveal(*s));
-                if (groupHeight != GroupHeadingHeight(*s)) LayoutGroupSections(*s);
-                ClampScroll(*s);
+                if (groupHeight != GroupHeadingHeight(*s)) LayoutListSections(*s,std::nullopt,true);
+                else ClampScroll(*s);
                 RepositionRenameEdit(*s);
                 s->clipboardStaticBuffers = 0; s->clipboardWiggleOnly = false;
                 s->itemTip.paletteDirty = true;

@@ -207,3 +207,46 @@ static void TestOpaqueFolderPreviewReplaced(const std::wstring& fixture) {
     Check(fetched==0 && out.data[3]==0,"transparent art asked for other art");
     std::cout<<"PASS: a black-plated folder preview is restored to the folder's transparent art\n";
 }
+
+// Above its cached size the Shell can serve a folder preview as its 256 px
+// art centred on a larger transparent canvas (measured: 224 px of art on a
+// 768 px canvas for 288-768 px requests). The padded copy here is the Shell's
+// own art for a private folder, placed as the Shell places it. It is replaced
+// by the folder's icon-only art at the request; art filling its canvas, and
+// a smaller unpadded bitmap, stay and fetch nothing.
+static void TestPaddedFolderPreviewReplaced(const std::wstring& fixture) {
+    ComPtr<IWICImagingFactory> wic;
+    Check(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wic))),"WIC");
+    const auto folder=std::filesystem::path(fixture)/L"padded-folder-preview";
+    Check(std::filesystem::create_directories(folder),"PRECONDITION: private folder");
+    ViewState state;
+    const auto load=[&](UINT side,bool preview) {
+        IconJob job; job.path=folder.wstring(); job.folderPreview=preview; job.pixelSize=side;
+        job.token=state.background->iconGeneration.load();
+        HRESULT status=E_FAIL;
+        auto pixels=LoadShellItemIcon(wic.Get(),job,state.background->iconProviders[0],&status);
+        Check(SUCCEEDED(status) && pixels.Ready(),"PRECONDITION: the Shell's art for a private folder");
+        return pixels;
+    };
+    constexpr UINT cached=256,requested=768;
+    const auto art=load(cached,true);
+    const auto large=load(requested,false); // Icon-only art at the request.
+    Check(art.width==cached && large.width==requested,"PRECONDITION: art at the requested sizes");
+    IconPixels padded; padded.width=padded.height=requested; padded.stride=requested*4;
+    padded.data.assign(size_t(padded.stride)*requested,0);
+    const UINT offset=(requested-cached)/2;
+    for(UINT y=0;y<cached;++y)
+        std::copy_n(art.data.begin()+ptrdiff_t(size_t(y)*art.stride),size_t(cached)*4,
+            padded.data.begin()+ptrdiff_t(size_t(y+offset)*padded.stride+size_t(offset)*4));
+    int fetched=0;
+    const auto iconArt=[&] { ++fetched; return large; };
+    auto out=ReplacePaddedFolderPreview(IconPixels(padded),requested,requested,iconArt,folder.wstring());
+    Check(fetched==1 && out.width==large.width && out.height==large.height &&
+          std::equal(large.data.begin(),large.data.end(),out.data.begin()),"a padded folder preview kept its small art");
+    fetched=0;
+    out=ReplacePaddedFolderPreview(IconPixels(large),requested,requested,iconArt,folder.wstring());
+    Check(fetched==0 && out.width==requested,"art filling its canvas asked for other art");
+    out=ReplacePaddedFolderPreview(IconPixels(art),cached,requested,iconArt,folder.wstring());
+    Check(fetched==0 && out.width==cached,"an unpadded smaller preview asked for other art");
+    std::cout<<"PASS: a folder preview padded on a larger canvas is replaced by the folder's icon art\n";
+}
