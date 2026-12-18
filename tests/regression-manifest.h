@@ -105,6 +105,7 @@ static const Regression::Test kRegressions[] = {
         [](HWND frame) { TestViewStepEdgeBandTarget(frame); })),
     REGRESSION("view-step-edge-pulse-target", PARALLEL, RegressionManifest::WithFrame(L"private edge pulse frame",640,480,
         [](HWND frame) { TestViewStepEdgePulseTarget(frame); })),
+    REGRESSION("theme-view-background", PARALLEL, TestViewBackground()),
     REGRESSION("theme-column-header", PARALLEL, TestThemedColumnHeader()),
     REGRESSION("theme-group-heading", PARALLEL, TestThemedGroupHeading()),
     REGRESSION("theme-thumbnail", PARALLEL, TestThemedThumbnail()),

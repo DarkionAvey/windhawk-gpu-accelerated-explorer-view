@@ -398,7 +398,7 @@ struct Document {
     std::array<std::optional<SurfaceStyle>, 2> thumbnails;
     std::array<std::array<SurfaceStyle,6>,2> checkboxes;
     std::array<bool,2> checkboxEnabled{};
-    std::array<std::array<SurfaceStyle,1>,2> groupBadges, swipeIndicators;
+    std::array<std::array<SurfaceStyle,1>,2> groupBadges, swipeIndicators, viewBackgrounds;
     std::array<std::array<DriveStyle, 2>, 2> driveBars; // Appearance, fill/track.
     // Appearance, part (thumb/track), interaction (normal/hover/pressed).
     std::array<std::array<std::array<SurfaceStyle, 3>, 2>, 2> scrollbars;
@@ -1088,6 +1088,9 @@ void CompileStyles(Document& document) {
         document.groupBadges[mode][0].borderRadius=std::numeric_limits<float>::max();
         apply(document.groupBadges[mode][0],L"PaintGroupBadge");
         apply(document.swipeIndicators[mode][0],L"DrawSwipeIndicator",false);
+        auto& view=document.viewBackgrounds[mode][0];
+        apply(view,L"ViewBackground",false);
+        view.borderWidth=0.f; // Only the fill applies to the viewport.
         constexpr std::wstring_view parts[] = {L"DrawScrollbar:thumb", L"DrawScrollbar:track"};
         for (size_t part = 0; part < std::size(parts); ++part) {
             auto& bar = document.scrollbars[mode][part];
@@ -4291,6 +4294,7 @@ struct ContrastPalette {
         return found!=foregrounds.end() ? found->second : fallback;
     }
     COLORREF background=CLR_INVALID, foreground=CLR_INVALID;
+    COLORREF viewInk=CLR_INVALID;
     COLORREF tipBackground=CLR_INVALID, selection=RGB(0,120,215);
     unsigned long long revision=0, surfaceRevision=0, accent=0;
     std::array<float,3> opacity{};
@@ -6748,7 +6752,7 @@ struct ViewState : FolderModel {
     } marqueeResources;
     ThemeBorderStrokes themeBorderStrokes;
     ThemeContrastResources<6> checkboxResources;
-    ThemeContrastResources<1> groupBadgeResources, swipeResources;
+    ThemeContrastResources<1> groupBadgeResources, swipeResources, viewBackgroundResources;
     struct DriveBarResources {
         std::shared_ptr<const Theme::Document> snapshot;
         Theme::Mode mode=Theme::Mode::Light;
@@ -10470,6 +10474,11 @@ std::array<float,3> HighlightOpacities(const Theme::Document* theme,Theme::Mode 
 const ContrastPalette* HighlightPalette(const ViewState& state) {
     return state.themeHighContrast ? nullptr : state.contrastPalette.get();
 }
+unsigned ViewTextRgb(const ViewState& state, COLORREF native) {
+    const auto* palette=HighlightPalette(state);
+    if (palette && palette->viewInk!=CLR_INVALID) return ThemeRgb(palette->viewInk);
+    return ThemeRgb(native!=CLR_INVALID ? native : GetSysColor(COLOR_WINDOWTEXT));
+}
 const Theme::Document* PaintedHighlightTheme(const ViewState& state) {
     const auto* palette=HighlightPalette(state);
     return palette ? palette->theme.get() : nullptr;
@@ -10539,6 +10548,18 @@ std::shared_ptr<const ContrastPalette> ResolveContrastPalette(const PaletteReque
     palette->mode=job.mode;
     palette->background=job.background;
     palette->foreground=job.foreground;
+    // Use the same first-stop approximation as selection and tooltip gradients.
+    if (job.theme && !job.highContrast) {
+        const auto& paint=job.theme->viewBackgrounds[mode][0].background;
+        if (paint.kind!=Theme::Paint::Kind::Default) {
+            palette->background=composite(paint,job.background,1.f,job.background);
+            if (palette->background!=job.background &&
+                (!ValidRgb(job.foreground) || ColorContrast(job.foreground,palette->background)<4.5)) {
+                palette->viewInk=ReadableForeground(palette->background,{});
+                palette->foreground=palette->viewInk;
+            }
+        }
+    }
     palette->accent=accentPalette;
     palette->selection=job.dynamicAccent ? accent : job.selection;
     palette->opacity=job.opacity;
@@ -10581,13 +10602,13 @@ std::shared_ptr<const ContrastPalette> ResolveContrastPalette(const PaletteReque
         if(state.owner->textColor || !(state.defaultAuto || state.owner->autoTextColor) ||
             palette->foregrounds.contains(state.background)) continue;
         addTextSurface(state.background,state.background ?
-            composite(state.background->background,selectionColor,state.opacity,job.background) : job.background);
+            composite(state.background->background,selectionColor,state.opacity,palette->background) : palette->background);
     }
     if(job.theme) {
         const auto addMark=[&](const Theme::SurfaceStyle& style,bool unchecked=false) {
             const bool plain=unchecked && style.background.kind==Theme::Paint::Kind::Default;
-            auto ink=ContrastInk(composite(style.background,plain ? job.foreground : accent,
-                plain ? .08f : 1.f,job.background),3.,100);
+            auto ink=ContrastInk(composite(style.background,plain ? palette->foreground : accent,
+                plain ? .08f : 1.f,palette->background),3.,100);
             ink.alpha=std::min(.95f,ink.alpha);
             palette->foregrounds.emplace(&style,ink);
         };
@@ -22542,8 +22563,7 @@ float ColumnHeaderDividerWidth(const Theme::SurfaceStyle* style, int dpi) {
 // one between Details columns, or the header's bottom.
 // The theme's column-header border style overrides each.
 std::tuple<float,unsigned,float> ColumnDividerRule(const ViewState& state, bool vertical) {
-    const unsigned headerColor = ThemeRgb(state.nativeHeaderTextColor != CLR_INVALID
-        ? state.nativeHeaderTextColor : GetSysColor(COLOR_WINDOWTEXT));
+    const unsigned headerColor = ViewTextRgb(state,state.nativeHeaderTextColor);
     const auto* headerStyle = ColumnHeaderTheme(state);
     const auto* style = headerStyle ? (vertical ? &headerStyle->vertical : &headerStyle->horizontal) : nullptr;
     const float defaultOpacity = vertical ? 1.f/15.f : .12f;
@@ -26650,6 +26670,7 @@ __attribute__((noinline)) void DropTarget(ViewState& state) { // noinline: RELEA
     state.driveBarResources.reset();
     state.checkboxResources = {};
     state.groupBadgeResources = {}; state.swipeResources = {};
+    state.viewBackgroundResources = {};
     state.brush.Reset();
     state.defaultFolderIcon.bitmap.Reset();
     state.defaultFolderIcon.bitmapPixels={};
@@ -27005,7 +27026,7 @@ void DrawMillerColumnDivider(ViewState& state, float edgeX, float top, float bot
     if (!state.brush || bottom <= top) return;
     const auto* theme = state.themeHighContrast ? nullptr : state.themeSnapshot.get();
     const size_t mode = static_cast<size_t>(PaintedHighlightMode(state));
-    const unsigned text = ThemeRgb(state.nativeTextColor != CLR_INVALID ? state.nativeTextColor : GetSysColor(COLOR_WINDOWTEXT));
+    const unsigned text = ViewTextRgb(state,state.nativeTextColor);
     D2D1_COLOR_F color = state.themeHighContrast ? Packed(text, 1.f) :
         Packed(mode == size_t(Theme::Mode::Dark) ? kNavigationEdgeDark : kNavigationEdgeLight, 1.f);
     float width = std::max(1.f, roundf(ViewDpi(state) / 96.f));
@@ -30716,6 +30737,34 @@ template<size_t N> void PrepareContrastSurfaces(ViewState& state,ThemeContrastRe
     }
 }
 
+// Clear the base plane only. During a partial repaint the damage clip limits
+// the writes, while gradient coordinates stay anchored to the whole view.
+void PaintViewBackground(ViewState& state) {
+    const auto* theme=PaintedHighlightTheme(state);
+    auto& cache=state.viewBackgroundResources;
+    if (theme) {
+        const auto& styles=theme->viewBackgrounds[size_t(PaintedHighlightMode(state))];
+        const auto& paint=styles[0].background;
+        if (paint.kind==Theme::Paint::Kind::Linear) {
+            PrepareContrastSurfaces(state,cache,styles);
+            RECT client{};
+            FullClientRect(state,&client);
+            const auto bounds=D2D1::RectF(0,0,float(client.right),float(client.bottom));
+            state.target->Clear(D2D1::ColorF(0,0.f));
+            DrawThemeSurface(state,bounds,bounds,0.f,1.f,styles[0],cache.gradients[0],
+                cache.ramps[0],1.f,0,-1.f,0,nullptr,true);
+            return;
+        }
+        if (paint.kind==Theme::Paint::Kind::Solid) {
+            ReleaseContrastSurfaces(cache);
+            state.target->Clear(HighlightColor(paint.color));
+            return;
+        }
+    }
+    ReleaseContrastSurfaces(cache);
+    state.target->Clear(D2D1::ColorF(0,0.f));
+}
+
 // One filled check path in a 20-unit box, shared by item checkboxes and the
 // collapsed-section badge. Created once per tab D2D factory.
 bool EnsureSelectionCheckGlyph(ViewState& state) {
@@ -31301,7 +31350,7 @@ void DrawSelectionCheckbox(ViewState& state, D2D1_RECT_F rect, bool checked, flo
     const auto shape = D2D1::RoundedRect(D2D1::RectF(rect.left+border*.5f,rect.top+border*.5f,
         rect.right-border*.5f,rect.bottom-border*.5f),3.f*unit,3.f*unit);
     const auto palette = DrawingAccent();
-    const unsigned foreground = ThemeRgb(state.nativeTextColor == CLR_INVALID ? RGB(128,128,128) : state.nativeTextColor);
+    const unsigned foreground = ViewTextRgb(state,state.nativeTextColor==CLR_INVALID ? RGB(128,128,128) : state.nativeTextColor);
     if (!themed) {
     state.brush->SetColor(Packed(checked ? ThemeRgb(COLORREF(palette&0xFFFFFF)) : foreground,
         opacity*(checked ? 1.f : .08f)));
@@ -33126,7 +33175,7 @@ void Paint(ViewState& state) {
         state.target->Clear(D2D1::ColorF(0.f,0.f,0.f,0.f));
         state.target->SetTarget(frameTarget);
     }
-    state.target->Clear(D2D1::ColorF(0.f, 0.f, 0.f, 0.f));
+    PaintViewBackground(state);
     // Miller columns: every column is a list, painted by this same pass with
     // its list bound (ColumnBinding), translated to its place and clipped to
     // it. Column 0 paints last, so the pass leaves its values in the state.
@@ -33175,10 +33224,8 @@ void Paint(ViewState& state) {
     }
     const float lastTextEnd = listEnd;
     const float detailsAlpha = g_secondaryOpacity.load(std::memory_order_relaxed) / 100.f;
-    const unsigned nameColor = ThemeRgb(state.nativeTextColor != CLR_INVALID
-        ? state.nativeTextColor : GetSysColor(COLOR_WINDOWTEXT));
-    const unsigned headerColor = ThemeRgb(state.nativeHeaderTextColor != CLR_INVALID
-        ? state.nativeHeaderTextColor : GetSysColor(COLOR_WINDOWTEXT));
+    const unsigned nameColor = ViewTextRgb(state,state.nativeTextColor);
+    const unsigned headerColor = ViewTextRgb(state,state.nativeHeaderTextColor);
     const auto* paintedTheme=PaintedHighlightTheme(state);
     const auto* captionStyle=paintedTheme ? &paintedTheme->columnHeaders[size_t(PaintedHighlightMode(state))].header : nullptr;
     const auto captionInk=TextForeground(state,captionStyle,nullptr,headerColor);
@@ -33186,11 +33233,8 @@ void Paint(ViewState& state) {
     const auto captionOpacity=captionInk.alpha;
     const auto [dividerWidth,dividerColor,dividerAlpha]=ColumnDividerRule(state,true);
     const auto [bottomWidth,bottomColor,bottomAlpha]=ColumnDividerRule(state,false);
-    // Secondary columns are simply the same native text color with the
-    // configured opacity: never invent a second dark/light RGB value.
-
-    // Keep the native Explorer/modded background visible. Header embellishments
-    // use the actual theme foreground, not a guessed light/dark fill.
+    // Secondary columns use the same ink with their configured opacity.
+    // The header shares the view background.
     const float listStart = ListStartX(state);
     const auto paintColumnHeaders = [&] {
         // Headers now paint after the body. Keep their small preparation
@@ -34342,8 +34386,7 @@ void Paint(ViewState& state) {
             state.target->SetTransform(D2D1::Matrix3x2F::Identity());
         }
         // The strip's own sideways bar, once, over every column.
-        const unsigned stripInk = ThemeRgb(state.nativeTextColor != CLR_INVALID ?
-            state.nativeTextColor : GetSysColor(COLOR_WINDOWTEXT));
+        const unsigned stripInk = ViewTextRgb(state,state.nativeTextColor);
         DrawScrollbar(state, MillerStripBar(state), stripInk,
             state.horizontalScrollbarHot || state.draggingHorizontal, state.draggingHorizontal);
         // Entering the strip: the view's vertical bar becomes the first

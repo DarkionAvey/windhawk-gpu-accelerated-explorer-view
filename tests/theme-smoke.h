@@ -158,6 +158,55 @@ struct Tooltip {
 };
 }
 
+static void TestViewBackground() {
+    using namespace ThemeRegression;
+    OptionEffects::Settings settings;
+    StyleFixture::Session style;
+    Fonts();
+    Surface surface;
+    auto& view=surface.state;
+    view.nativeTextColor=RGB(255,255,255);
+    view.nativeEditBackground=RGB(25,25,25);
+    view.themeMode=Theme::Mode::Dark;
+    const auto render=[&] { return surface.Render(PaintViewBackground); };
+
+    Load(settings,LR"(<theme><element name="ViewBackground" background="#ffffff">
+        <dark background-color="#164351" /></element></theme>)");
+    const auto solid=surface.Render([](ViewState& state) {
+        PaintViewBackground(state);
+        DrawZebraBand(state,32.f,32.f,0xffffff,.02f);
+    });
+    Check(At(solid,0,0)==0xff164351u && At(solid,479,239)==0xff164351u,"dark fill missed empty space");
+    Check(Channel(At(solid,240,48),16)>0x16 && At(solid,240,80)==0xff164351u,"zebra layer or row gap lost");
+    view.themeMode=Theme::Mode::Light;
+    Check(At(render(),0,0)==0xffffffffu,"shared fill lost on appearance change");
+    Check(ViewTextRgb(view,view.nativeTextColor)==0,"white text on white view");
+    view.themeHighContrast=true;
+    Check(At(render(),0,0)==0 && ViewTextRgb(view,view.nativeTextColor)==0xffffff,"high contrast override");
+    view.themeHighContrast=false;
+
+    Load(settings,Element(L"ViewBackground",LR"(background="#ff000080")"));
+    Check(At(render(),10,10)==0x80800000u,"view alpha must be premultiplied once");
+    Load(settings,Element(L"ViewBackground",LR"xml(background="linear-gradient(to right, #f00, #00f)")xml"));
+    const auto gradient=render();
+    Check(Channel(At(gradient,1,80),16)>245 && Channel(At(gradient,478,80),0)>245,"gradient direction");
+    // A window can shrink without reallocation of its larger backing buffer.
+    view.presentationClient.right=240;
+    Check(Channel(At(render(),238,80),0)>245,"gradient used buffer size instead of current client");
+    view.presentationClient.right=Surface::width;
+    const auto partial=surface.Render([](ViewState& state) {
+        state.target->Clear(D2D1::ColorF(0x00ff00));
+        state.target->PushAxisAlignedClip(D2D1::RectF(100,0,300,240),D2D1_ANTIALIAS_MODE_ALIASED);
+        PaintViewBackground(state);
+        state.target->PopAxisAlignedClip();
+    });
+    Check(At(partial,150,80)==At(gradient,150,80) && At(partial,50,80)==0xff00ff00u,"damage clip moved the gradient");
+    for (auto xml : {L"<theme/>",L"<theme><element name=\"ViewBackground\" background=\"transparent\"/></theme>"}) {
+        Load(settings,xml);
+        Check(At(render(),20,40)==0 && !view.viewBackgroundResources.snapshot,"stale view background");
+    }
+}
+
 static void TestThemedColumnHeader() {
     using namespace ThemeRegression;
     StyleFixture::Session style;

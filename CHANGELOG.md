@@ -1,6 +1,7 @@
  # Changelog
 
 ## 1.2.4
+- **ADDED** Set a solid color, a translucent tint or a gradient behind files with `ViewBackground` in Theme XML.
 - **ADDED** With "Single-click to open an item", themes can stop a resting mouse from selecting items with `view-single-click-hover-select="false"`. See THEMING.md.
 
 - **IMPROVED** Log verbosity 2 no longer writes two Miller lines on every frame.

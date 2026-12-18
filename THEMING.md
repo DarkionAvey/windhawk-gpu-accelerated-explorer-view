@@ -48,6 +48,32 @@ together in one `<element>` entry. Include each appearance block once per
 element. The order of elements, properties, and appearance blocks does not
 matter.
 
+## File view background
+
+Use `ViewBackground` to fill the area behind files in lists and icon grids,
+including empty space. The navigation pane, tabs, toolbar and status bar
+keep their own backgrounds. Zebra stripes and selection highlights draw
+over the fill.
+
+```xml
+<theme>
+  <element name="ViewBackground">
+    <light background="#f5f5f5" />
+    <dark background="#16435180" />
+  </element>
+</theme>
+```
+
+Set `background` to a color or a [linear gradient](#gradients).
+`background-color` accepts a solid color. In `#RRGGBBAA`, the last two digits
+control opacity. `80` lets about half of the existing background show through.
+The fill adds no blur. Use `transparent` or omit the element to keep the
+existing background. High contrast mode skips the fill.
+
+If the usual file text has too little contrast against the new background,
+the view uses black or white. For gradients, the first stop determines
+contrast, so choose colors of similar brightness.
+
 ## Selection and hover backgrounds
 
 | Element name | Applies to |
