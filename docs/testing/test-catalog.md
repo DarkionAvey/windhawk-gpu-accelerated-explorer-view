@@ -69,6 +69,11 @@ instead of retrying against the user's input state or skipping rejection.
 
 ## Focused suites
 
+`--test theme-view-background` checks the file view fill on a private Direct2D
+surface. It covers light and dark overrides, empty space, zebra stripes, text
+contrast, alpha, gradient alignment under a damage clip, high contrast and
+removing the fill.
+
 `--test rename-vertical-alignment` checks native EDIT character positions
 against the client and row centers in Details/List/Small icons at 96/144/192
 DPI and LTR/RTL, including wrapping, edits, undo and font/row-size changes.
