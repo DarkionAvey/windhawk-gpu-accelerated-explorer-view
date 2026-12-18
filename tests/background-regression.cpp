@@ -2122,6 +2122,7 @@ static void TestPreviewInput() {
 #include "group-layout-smoke.h"
 #include "deletion-place-smoke.h"
 #include "viewport-layout-smoke.h"
+#include "miller-stripes-smoke.h"
 #include "target-stress-smoke.h"
 #include "view-paint-done-smoke.h"
 #include "regression-manifest.h"

@@ -22649,8 +22649,29 @@ void LayoutListSections(ViewState& state,std::optional<GridPacking> packing=std:
         if (clamp) ClampScroll(state);
     }
 }
+// A row motion (an item came or went, a sort or grouping changed) holds its
+// rows' old places and the stripes' old backdrop at the row height it began
+// with. When the height changes meanwhile (a pinch, Ctrl+wheel, a DPI
+// change), those places are at the wrong scale: rows overlap and the old
+// stripes stay beside the new ones. Such a motion ends where it is going, in
+// every list. A zoom's own motion and a grid's reflow carry the change
+// themselves and keep moving.
+void StopMotionAtOldRowHeight(ViewState& state) {
+    if (state.presentationOnly) return;
+    const auto stop = [&] {
+        if (state.rowTransitionActive && !state.zoomLayoutTransition && !state.reflowLayoutTransition)
+            StopRowTransition(state);
+    };
+    stop();
+    if (!MillerLayout(state)) return;
+    for (size_t column = 0; column < state.miller.columns.size(); ++column) {
+        ColumnBinding bound(state, column, true);
+        if (bound.Active()) stop();
+    }
+}
 void ApplyItemMetrics(ViewState& state,ItemMetrics metrics,float zoomProgress,std::optional<GridPacking> packing={}) {
     const auto [row,font,icon]=metrics;
+    const float previousRow=state.rowPx;
     state.zebraExtentAnimating=false;
     state.zoomToIconPx = static_cast<float>(icon);
     state.zoomToFontPx = static_cast<float>(font);
@@ -22664,6 +22685,7 @@ void ApplyItemMetrics(ViewState& state,ItemMetrics metrics,float zoomProgress,st
     if (!state.gridView) state.listIconPx = state.iconPx;
     const float compact = state.compactRows && !state.gridView ? 1.f : 0.f;
     UpdateColumnHeaderHeight(state,state.zoomAnimating ? std::lerp(state.zoomFromCompact,compact,zoomProgress) : compact);
+    if (state.rowPx != previousRow) StopMotionAtOldRowHeight(state);
     LayoutListSections(state,packing);
     // An ordinary metrics refresh (DPI, settings, resize, activation) settles
     // the pending zoom instead of leaving an old anchor/timestamp alive.
