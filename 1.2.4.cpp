@@ -2518,6 +2518,7 @@ struct Entry : EntrySortKey {
     SharedPidl shellChild; // Exact enumerated relative PIDL, including compound children.
     ULONGLONG driveUsed = 0, driveTotal = 0;
     int driveUsedPercent = -1; // Shell may report percentage without total bytes.
+    bool mappedNetworkDrive = false; // This PC, before the capacity worker returns.
     // Empty when Shell grouping is off. Resolved off the Explorer STA.
     std::wstring groupKey, groupTitle;
     bool detailsReady = false;
@@ -14290,6 +14291,13 @@ DirectoryResult PrepareDirectoryResult(TabBackground& work, DirectoryJob& direct
     }, std::move(prepared));
 }
 
+bool ShellNetworkDrive(IShellFolder* parent, PCUITEMID_CHILD child) {
+    SHDESCRIPTIONID description{};
+    return parent && child && SUCCEEDED(SHGetDataFromIDListW(parent, child,
+        SHGDFIL_DESCRIPTIONID, &description, sizeof(description))) &&
+        description.dwDescriptionId == SHDID_COMPUTER_NETDRIVE;
+}
+
 DriveCapacity ProbeThisPcCapacity(const std::wstring& path) {
     DriveCapacity drive;
     drive.root = path;
@@ -14340,11 +14348,8 @@ DriveCapacity ProbeThisPcCapacity(const std::wstring& path) {
             if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &raw, 0, nullptr)) && raw) {
                 ComPtr<IShellFolder> parent;
                 PCUITEMID_CHILD child = nullptr;
-                SHDESCRIPTIONID description{};
-                if (SUCCEEDED(SHBindToParent(raw, IID_PPV_ARGS(&parent), &child)) &&
-                    SUCCEEDED(SHGetDataFromIDListW(parent.Get(), child, SHGDFIL_DESCRIPTIONID,
-                        &description, sizeof(description))))
-                    drive.mappedNetworkDrive = description.dwDescriptionId == SHDID_COMPUTER_NETDRIVE;
+                if (SUCCEEDED(SHBindToParent(raw, IID_PPV_ARGS(&parent), &child)))
+                    drive.mappedNetworkDrive = ShellNetworkDrive(parent.Get(), child);
                 CoTaskMemFree(raw);
             }
         }
@@ -14489,6 +14494,15 @@ HRESULT ResolveNativeRowIdentity(const NativeRowIdentity& identity, Entry& entry
             entry.label = entry.name.substr(separator + 1, last - separator);
     }
     return !entry.name.empty() && !entry.path.empty() ? S_OK : E_PENDING;
+}
+
+// On the This PC worker, classify the root before even the first preview.
+// A disconnected mapping can still be identified by its enumerated child.
+void SeedThisPcDriveGroup(Entry& entry, IShellFolder* folder) {
+    if (!IsDriveRoot(entry.path)) return;
+    const UINT type = GetDriveTypeW(entry.path.c_str());
+    entry.mappedNetworkDrive = type == DRIVE_REMOTE ||
+        (type == DRIVE_NO_ROOT_DIR && ShellNetworkDrive(folder, entry.shellChild.get()));
 }
 
 void PublishNativeRows(TabBackground& work, const NativeRowsJob& job,
@@ -14657,8 +14671,10 @@ void EnumerateNativeRowsJob(TabBackground& work, NativeRowsJob& job,
     ComPtr<IEnumIDList> enumeration;
     if (SUCCEEDED(hr)) hr = folder->EnumObjects(nullptr, ShellEnumerationFlags(job.visibility), &enumeration);
     const auto resolve = [&](const NativeRowIdentity& identity, Entry& entry) {
-        return ResolveNativeRowIdentity(identity, entry, folder.Get(), preferFilesystemIdentity,
+        const HRESULT result = ResolveNativeRowIdentity(identity, entry, folder.Get(), preferFilesystemIdentity,
             job.presentation && IsRecycleBinLocation(job.presentation->path));
+        if (SUCCEEDED(result) && !job.presentation) SeedThisPcDriveGroup(entry, folder.Get());
+        return result;
     };
     // UPDATEDIR is an ambiguous hint, often repeated by namespace providers.
     // Check raw identities without resolving 800 names/properties, publishing
@@ -14693,6 +14709,7 @@ void EnumerateNativeRowsJob(TabBackground& work, NativeRowsJob& job,
         Entry entry;
         if (identity.namespaceItem ? SUCCEEDED(resolve(identity, entry)) :
             SeedNativeRow(identity, entry)) {
+            if (!job.presentation) SeedThisPcDriveGroup(entry, folder.Get());
             if (const auto old = cached.find(entry.path);
                 old != cached.end() && SameEntryIdentity(entry, *old->second)) {
                 entry.name = old->second->name;
@@ -54312,7 +54329,7 @@ bool RefreshThisPcRows(ViewState& state, bool requestData) {
         entry.type = L"";
         entry.detailsReady = true;
         entry.columnEpoch = state.columnEpoch;
-        bool mappedNetworkDrive = false;
+        bool mappedNetworkDrive = entry.mappedNetworkDrive;
         for (const auto& capacity : state.thisPcCapacities) {
             if (_wcsicmp(capacity.root.c_str(), entry.path.c_str()) != 0) continue;
             mappedNetworkDrive = capacity.mappedNetworkDrive;

@@ -20,6 +20,8 @@ inline std::atomic<unsigned> calls{0}, uiCalls{0};
 inline std::atomic<ULONGLONG> freeBytes{600};
 // The synthetic volume's drive type (a mapped network drive is DRIVE_REMOTE).
 inline std::atomic<UINT> driveType{DRIVE_FIXED};
+// Read-only This PC enumeration can exercise mappings on a machine without shares.
+inline std::atomic<bool> mapFixedRoots{false};
 inline DWORD owner = 0;
 inline HANDLE gate = nullptr;
 inline bool Matches(PCWSTR path) { return enabled && path && wcscmp(path,L"Z:\\")==0; }
@@ -36,7 +38,10 @@ inline HRESULT Store(REFIID iid,void** output) {
     hr=store->QueryInterface(iid,output); store->Release(); return hr;
 }
 inline UINT WINAPI DriveType(PCWSTR path) {
-    if (!Matches(path)) return ::GetDriveTypeW(path);
+    if (!Matches(path)) {
+        const UINT type=::GetDriveTypeW(path);
+        return type==DRIVE_FIXED && mapFixedRoots ? DRIVE_REMOTE : type;
+    }
     Observe(); return driveType.load();
 }
 inline BOOL WINAPI Space(PCWSTR path,PULARGE_INTEGER available,PULARGE_INTEGER total,PULARGE_INTEGER remaining) {

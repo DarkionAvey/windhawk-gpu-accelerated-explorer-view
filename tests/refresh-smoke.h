@@ -392,6 +392,42 @@ static void TestDriveSpaceRefresh(const std::wstring& fixture) {
     std::cout<<"PASS: coalesced disk changes, nonblocking queue retry, independent capacity generations, stale Shell/late results, This PC F5 and zero UI volume/provider calls\n";
 }
 
+// Read-only Shell integration. Stop before the first frame starts capacity work.
+static void TestThisPcInitialDriveGroups() {
+    for (bool mapFixed : {false,true}) {
+        CapacityFixture::mapFixedRoots=mapFixed;
+        PresentationFixture::Tab tab(L"initial drive groups",0,false,true,true);
+        auto& s=tab.state;
+        s.token=g_nextToken.fetch_add(1); s.thisPcGpu=true; s.folderPath=kThisPcLocation;
+        s.loaded=false; s.firstContentSubmittedAt=0;
+        s.grouping.key=PKEY_ItemTypeText;
+        ApplyViewLayout(s,{FVM_TILE,48},false);
+        ComPtr<IShellItem> computer;
+        Check(SUCCEEDED(SHGetKnownFolderItem(FOLDERID_ComputerFolder,KF_FLAG_DEFAULT,nullptr,IID_PPV_ARGS(&computer))) &&
+            SUCCEEDED(computer->BindToHandler(nullptr,BHID_SFObject,IID_PPV_ARGS(&s.folder))),"PRECONDITION: This PC");
+        RequestNativeRows(s);
+        Check(Eventually([&]{ReceiveDirectoryResults(s); return !s.nativeRowsPending;}) && s.nativeRowsComplete,
+            "This PC enumeration did not complete");
+        Check(s.thisPcCapacities.empty() && s.thisPcSpaceRequestedPaths.empty(),"capacity ran before initial layout");
+        unsigned local=0, network=0;
+        for (const auto& entry : s.entries) {
+            if (!IsDriveRoot(entry.path)) continue;
+            const UINT type=GetDriveTypeW(entry.path.c_str());
+            if (type!=DRIVE_FIXED && type!=DRIVE_REMOTE) continue;
+            const bool mapped=mapFixed || type==DRIVE_REMOTE;
+            const wchar_t* caption=nullptr;
+            const int length=LoadStringW(GetModuleHandleW(L"shell32.dll"),mapped ? 9340 : 9339,
+                reinterpret_cast<LPWSTR>(&caption),0);
+            Check(length>0 && entry.groupTitle==std::wstring_view(caption,size_t(length)),
+                "wrong drive group before capacity delivery");
+            if (mapped) ++network; else ++local;
+        }
+        Check(local+network>0 && (!mapFixed || network>0),"PRECONDITION: no drive roots");
+        std::cout<<"Initial groups (map fixed="<<mapFixed<<"): local="<<local<<" network="<<network<<"\n";
+    }
+    CapacityFixture::mapFixedRoots=false;
+}
+
 // This PC grouped by Type: a mapped network drive goes under Network
 // locations, as in Explorer's own view, and moves there when its drive type
 // changes; a local or missing drive stays under Devices and drives (PR #69).

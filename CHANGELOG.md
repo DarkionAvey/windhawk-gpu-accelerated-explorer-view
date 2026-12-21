@@ -9,6 +9,7 @@
 - **FIXED** Pinching with two fingers on a touch screen below or beside a few items, such as the drives in This PC, made the items jump off screen instead of growing smoothly.
 - **FIXED** In Miller view, after zooming (pinch or Ctrl+wheel), taps and clicks in columns with groups, such as This PC, now land on the items you see. Before, they followed the item sizes before the zoom, and a selection rectangle could flicker at the old end of the list. Changing the theme, the group heading size or the selection checkboxes had the same problem.
 - **FIXED** Zooming (pinch or Ctrl+wheel) while files were added, removed or changed could leave stripes from the old zoom beside the new ones, so a short list such as This PC showed more stripes than items, and rows overlapped or jumped. Rows that were moving now go straight to their places when the zoom changes.
+- **FIXED** In This PC, mapped drives appear under Network locations from the start when grouped by type. They no longer move there as free space loads.
 
 ## 1.2.3
 - **IMPROVED** Explorer starts a little faster with the mod on: functions that only write log lines are now looked up only when Log verbosity is on.

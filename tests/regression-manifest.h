@@ -589,6 +589,7 @@ static const Regression::Test kRegressions[] = {
     REGRESSION("miller-open-folder-shrinks-beside-selection", PARALLEL, TestMillerOpenFolderShrinksBesideSelection(fixture)),
     REGRESSION("miller-column-waits-for-listing", PARALLEL, TestMillerColumnWaitsForListing(fixture)),
     REGRESSION("miller-selection-query-focused-column", PARALLEL, TestMillerSelectionQueryAnswersFocusedColumn(fixture)),
+    REGRESSION("this-pc-initial-drive-groups", PARALLEL, TestThisPcInitialDriveGroups()),
     REGRESSION("this-pc-mapped-drive-group", PARALLEL, TestThisPcMappedDriveGroup(fixture)),
     REGRESSION("divider-double-click-fits-one-column", PARALLEL, TestDividerDoubleClickFitsOneColumn(fixture)),
     REGRESSION("divider-double-click-counts-hidden-names", PARALLEL, TestDividerDoubleClickCountsHiddenNames(fixture)),
