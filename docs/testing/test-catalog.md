@@ -858,6 +858,9 @@ case-sensitive holds `REPORT` and `report`.
 - `miller-right-after-late-listing`: Right enters a column before its listing
   arrives; after the listing, Right selects its first row and opens that
   folder as the next column.
+- `this-pc-initial-drive-groups`: checks the group captions after read-only
+  This PC enumeration, before any capacity request. A second pass treats
+  fixed drives as mapped so this also covers machines without network shares.
 - `this-pc-mapped-drive-group`: This PC grouped by Type, the synthetic Z:
   volume (substituted drive type): fixed under shell32's Devices and drives
   caption, DRIVE_REMOTE under Network locations and back; a drive with no
