@@ -463,10 +463,11 @@ properties and light/dark overrides.
 |---|---|
 | `background` | A color; defaults to the Windows accent color. A gradient uses its first color. |
 | `background-color` | A solid color |
-| `border-color` | A color; defaults to the file name's own text color |
+| `border-color` | A color; defaults to the letters' automatic black or white |
 | `border-width` | A nonnegative length such as `1px`; defaults to `1px`; use `0` to remove the border |
+| `border-style` | `solid`, `dashed`, `dotted`, or `none`. Defaults to `solid`. |
 | `border-radius` | One nonnegative length, or a percentage for a pill shape. Defaults to `3px`. |
-| `text-color` | The marked letters; defaults to black or white, whichever reads on the background |
+| `text-color` | The marked letters, drawn in exactly this color; defaults to black or white, whichever reads on the background |
 
 The box briefly grows and settles each time you type a letter. Search results
 do not animate. The animation follows the animation speed setting. High-contrast

@@ -11,12 +11,18 @@ using namespace GroupLayoutFixture;
 struct Frames {
     ViewState& s;
     LONGLONG frame=0;
-    struct Pose { float top=0.f,left=0.f; bool painted=false; };
+    struct Pose { float top=0.f,left=0.f; bool painted=false; float height=0.f,opacity=0.f; };
     std::map<std::wstring,Pose> last;
     float lastScroll=0.f;
     int lastView=0;
     float lastMax=0.f;
     float lastPad=0.f;
+    // The row motion the last look saw, and how far along it was.
+    float lastProgress=1.f;
+    LONGLONG lastStarted=0;
+    bool lastActive=false;
+    bool lastZoom=false; // A list zoom ran in the last frame.
+    int column=-1; // The Miller column judged, for a failure.
     explicit Frames(ViewState& state) : s(state) {
         LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency);
         s.qpcFrequency=double(frequency.QuadPart); frame=frequency.QuadPart/125;
@@ -30,14 +36,31 @@ struct Frames {
         std::map<std::wstring,Pose> poses;
         for(int i=0;i<s.total;++i) {
             const auto visual=LayoutRowVisual(s,i,progress);
-            poses[s.entries[size_t(i)].path]={visual.top,visual.left,painted.contains(i) && visual.opacity>.05f};
+            poses[s.entries[size_t(i)].path]={visual.top,visual.left,painted.contains(i) && visual.opacity>.05f,visual.height,visual.opacity};
         }
         return poses;
     }
-    void Restart() { last=Now(); lastScroll=s.scrollNow; lastView=ViewHeight(s); lastMax=MaxScrollPx(s); lastPad=ScrollBottomPadding(s); }
+    void Restart() {
+        last=Now(); lastScroll=s.scrollNow; lastView=ViewHeight(s); lastMax=MaxScrollPx(s); lastPad=ScrollBottomPadding(s);
+        lastProgress=CurrentRowProgress(s); lastStarted=s.rowTransitionStartedQpc.QuadPart; lastActive=s.rowTransitionActive;
+        lastZoom=s.zoomAnimating;
+    }
+    // A row in a motion of its own: where its way starts and ends now.
+    std::optional<std::pair<float,float>> Way(const std::wstring& path) const {
+        if(!s.rowTransitionActive) return std::nullopt;
+        int index=-1;
+        for(int i=0;i<s.total;++i) if(s.entries[size_t(i)].path==path) index=i;
+        if(index<0) return std::nullopt;
+        for(size_t i=0;i<s.rowMotion.size();++i)
+            if((s.groupingLayoutTransition ? s.rowMotion[i].newIndex : s.rowMotionFirst+int(i))==index)
+                return std::pair{LayoutRowVisual(s,index,0.f).top,LayoutRowVisual(s,index,1.f).top};
+        return std::nullopt;
+    }
     // still: no time passed, so nothing on screen may move. Otherwise one 8 ms
-    // frame, in which no row may cross more than about a third of the view,
-    // past what the scroll itself moved the view in that frame.
+    // frame: a row moves exactly with the scroll, and a row in a motion of its
+    // own also by as much of its way as the motion advanced in that frame
+    // (however long the way, and whenever the change that started it landed).
+    // A motion that began in this frame advanced from its start.
     void Look(bool still) {
         auto now=Now();
         const float low=s.headerPx,high=low+float(ViewHeight(s));
@@ -48,25 +71,38 @@ struct Frames {
         const bool atEnd=shorter>0.f && s.scrollNow>=MaxScrollPx(s)-.5f && lastScroll-s.scrollNow<=shorter+.5f &&
             shorter<=lastPad-ScrollBottomPadding(s)+.5f;
         const float step=(still ? 1.f : (high-low+s.rowPx)*.35f+fabsf(s.scrollNow-lastScroll))+(atEnd && still ? lastScroll-s.scrollNow : 0.f);
+        const float progress=CurrentRowProgress(s);
+        const bool sameMotion=lastActive && s.rowTransitionActive && lastStarted==s.rowTransitionStartedQpc.QuadPart;
+        const float advanced=still ? 0.f : std::max(0.f,progress-(sameMotion ? lastProgress : 0.f));
+        const float scrolled=fabsf(s.scrollNow-lastScroll)+(atEnd && still ? lastScroll-s.scrollNow : 0.f);
         RECT client{};
         ViewClientRect(s,&client);
         const float wide=still ? 1.f : float(client.right-client.left)*.35f;
-        const auto shown=[&](float top) { return top+s.rowPx>low+1.f && top<high-1.f; };
+        // As tall as it is drawn: during a zoom that is not the list's row height yet.
+        const auto shown=[&](const Pose& at) { return at.top+at.height>low+1.f && at.top<high-1.f; };
         for(const auto& [path,old]:last) {
             const auto found=now.find(path);
             if(found==now.end()) continue;
             const auto& at=found->second;
-            const bool was=old.painted && shown(old.top),is=at.painted && shown(at.top);
-            const bool leaving=old.top+s.rowPx<low+step || old.top>high-step;
-            const bool gone=was && !at.painted && (shown(at.top) || !leaving);
-            const bool jumped=was && at.painted && (fabsf(at.top-old.top)>step || fabsf(at.left-old.left)>wide);
+            const bool was=old.painted && shown(old),is=at.painted && shown(at);
+            const bool leaving=old.top+old.height<low+step || old.top>high-step;
+            const bool gone=was && !at.painted && (shown(at) || !leaving);
+            // A motion that began or ended in this frame may also take its row from or to where the scroll alone puts it.
+            const auto way=Way(path);
+            const float own=way ? fabsf(way->second-way->first)*(sameMotion ? advanced : 1.f) : (lastActive && !s.rowTransitionActive ? step : 0.f);
+            const float allowed=scrolled+own+1.f;
+            // A frame of a list zoom spreads every row by the new row height, which
+            // this judge does not model; a listing arriving (no time passed) is
+            // judged in full during the zoom too.
+            const bool zoomFrame=!still && (s.zoomAnimating || lastZoom);
+            const bool jumped=was && at.painted && !zoomFrame && (fabsf(at.top-old.top)>allowed || fabsf(at.left-old.left)>wide);
             // A row that fades in where it already is (a new or renamed item) did not come from elsewhere.
-            const bool popped=!was && is && at.top>low+step && at.top+s.rowPx<high-step && !(shown(old.top) && fabsf(at.top-old.top)<=step);
+            const bool popped=!was && is && at.top>low+step && at.top+s.rowPx<high-step && !(shown(old) && fabsf(at.top-old.top)<=step);
             if(gone || jumped || popped)
-                std::cout<<"ROW "<<Ascii(PathFindFileNameW(path.c_str()))<<" was="<<old.left<<","<<old.top<<" now="<<at.left<<","<<at.top<<" still="<<still
-                    <<" scroll="<<lastScroll<<"->"<<s.scrollNow<<" range="<<lastMax<<"->"<<MaxScrollPx(s)<<" view="<<lastView<<"->"<<ViewHeight(s)<<" target="<<s.scrollTarget<<" progress="<<CurrentRowProgress(s)<<std::endl;
+                std::cout<<"ROW column="<<column<<" same="<<sameMotion<<" lastProgress="<<lastProgress<<" allowed="<<allowed<<" own="<<own<<" "<<Ascii(PathFindFileNameW(path.c_str()))<<" was="<<old.left<<","<<old.top<<" now="<<at.left<<","<<at.top<<" still="<<still
+                    <<" scroll="<<lastScroll<<"->"<<s.scrollNow<<" range="<<lastMax<<"->"<<MaxScrollPx(s)<<" view="<<lastView<<"->"<<ViewHeight(s)<<" target="<<s.scrollTarget<<" progress="<<CurrentRowProgress(s)<<" oldHeight="<<old.height<<" oldOpacity="<<old.opacity<<" newHeight="<<at.height<<" newOpacity="<<at.opacity<<" header="<<s.headerPx<<" row="<<s.rowPx<<" gone="<<gone<<" motions="<<s.rowMotion.size()<<std::endl;
             if(jumped || popped) {
-                // Temporary (fails only under full-suite load): the row's motion record.
+                // The row's motion record, for the failure.
                 int index=-1;
                 for(int i=0;i<s.total;++i) if(s.entries[size_t(i)].path==path) index=i;
                 const RowMotion* motion=nullptr;
@@ -90,6 +126,8 @@ struct Frames {
         lastView=ViewHeight(s);
         lastMax=MaxScrollPx(s);
         lastPad=ScrollBottomPadding(s);
+        lastProgress=progress; lastStarted=s.rowTransitionStartedQpc.QuadPart; lastActive=s.rowTransitionActive;
+        lastZoom=s.zoomAnimating;
     }
     // What a drawn frame does to the motion: its clock starts with the first one.
     void Drawn() {
@@ -212,8 +250,11 @@ struct Actors {
     bool calm=false; // The view's thread only.
     bool stop=false;
     unsigned random;
+    // Their own items one folder holds at most: then new ones replace old ones. A
+    // sweep's length follows the list's, and a list growing as it scrolls has no end.
+    size_t most;
     std::thread threads[kinds];
-    explicit Actors(const std::wstring& root,unsigned seed) : binFolder(root+L"-bin"),random(seed*747796405u+1u) {
+    explicit Actors(const std::wstring& root,unsigned seed,size_t limit=SIZE_MAX) : binFolder(root+L"-bin"),random(seed*747796405u+1u),most(limit) {
         InlineDirs::MakeFolder(binFolder);
         for(int k=0;k<kinds;++k) threads[k]=std::thread([this,k] { Run(Kind(k)); });
     }
@@ -311,7 +352,10 @@ struct Actors {
                 }
             } else {
                 const unsigned what=mine.empty() ? 0 : chance(8);
-                if(what==4) {
+                if(mine.size()>=most && (what<2 || what==5 || what==6)) {
+                    std::error_code error;
+                    did=std::filesystem::remove_all(mine[chance(unsigned(mine.size()))],error)>0 && !error;
+                } else if(what==4) {
                     // Moved to another shown folder (or kept, if that is this one).
                     const auto& path=mine[chance(unsigned(mine.size()))];
                     did=MoveFileW(path.c_str(),JoinPath(elsewhere,PathFindFileNameW(path.c_str())).c_str());
@@ -368,6 +412,18 @@ struct Actors {
         }
     }
 };
+// A point over the part of Miller column `c` that is on screen, where a user
+// would turn the wheel; none while the strip has scrolled it out of view.
+inline std::optional<POINT> OverColumn(ViewState& s,size_t c) {
+    RECT client{};
+    GetClientRect(s.hwnd,&client);
+    float left=0.f,opacity=1.f,end=0.f;
+    MillerColumnPlace(s,s.miller.columns[c],left,opacity,end);
+    const float origin=MillerColumnOriginX(s,c);
+    const float from=std::max(origin,float(client.left)),to=std::min(origin+(end-left),float(client.right));
+    if(to-from<40.f) return std::nullopt;
+    return POINT{LONG(from+20.f),LONG(s.headerPx+60.f)};
+}
 // What the view lists is what the disk holds: the open folder's own rows and
 // every expanded folder's. A change that was missed, or an item that stays
 // after it went away, fails here.
@@ -399,11 +455,11 @@ namespace MillerChain { inline void CheckChain(ViewState& s,const char* when); }
 // frame on a held clock, rows never jump; once they stop, the view lists
 // exactly what each folder holds.
 static void TestScrollSweep(const std::wstring& fixture,int height,int zoom,const PROPERTYKEY& group,const char* name,
-    UINT mode=FVM_DETAILS,int width=1000) {
+    UINT mode=FVM_DETAILS,int width=1000,bool zooming=false) {
     using namespace ViewportLayout;
-    Regression::Scope size("window="+std::to_string(height)+" zoom="+std::to_string(zoom)+" grouped by "+name);
+    Regression::Scope size("window="+std::to_string(height)+" zoom="+std::to_string(zoom)+" grouped by "+name+(zooming ? " zooming" : ""));
     List list(fixture,L"scroll-sweep-"+std::to_wstring(mode)+L"-"+std::to_wstring(width)+L"-"+std::to_wstring(height)+L"-"+
-        std::to_wstring(zoom)+L"-"+std::wstring(name,name+strlen(name)));
+        std::to_wstring(zoom)+L"-"+std::wstring(name,name+strlen(name))+(zooming ? L"-zooming" : L""));
     auto& live=list.live;
     auto& s=list.s;
     AnimationClockFixture::Freeze clock;
@@ -419,7 +475,7 @@ static void TestScrollSweep(const std::wstring& fixture,int height,int zoom,cons
     s.selectedFlags.Fill(0); s.selected=s.anchor=-1;
     Check(MaxScrollPx(s)>float(ViewHeight(s)),"PRECONDITION: the list is not longer than two views");
     frames.Restart();
-    Actors actors(live.root,unsigned(height*31+zoom+mode));
+    Actors actors(live.root,unsigned(height*31+zoom+mode),24);
     actors.Where({live.root,live.Path(L"alpha"),live.Path(L"alpha\\sub"),live.Path(L"gamma\\inner"),live.Path(L"beta")});
     // One drawn 8 ms frame.
     const auto frame=[&] {
@@ -446,10 +502,14 @@ static void TestScrollSweep(const std::wstring& fixture,int height,int zoom,cons
     POINT middle{client.right/2,client.bottom/2};
     ClientToScreen(s.hwnd,&middle);
     int down=1,ends=0,changes=0;
-    // A bound only: six passes, each with twice the notches the length needs
+    // Down and back three times; with a zoom before every change, once (each
+    // pass already meets every kind of change many times during a zoom).
+    const int passes=zooming ? 1 : 3;
+    // A bound only: the passes, each with twice the notches the length needs
     // (the length now: the other programs add files while the list scrolls).
-    const auto ticks=[&] { return 12*int(MaxScrollPx(s)/std::max(1.f,WheelTravel(s,false)))+60; };
-    for(int tick=0;tick<ticks() && ends<6;++tick) {
+    // Twice that with a zoom, which ends the scroll of every other notch early.
+    const auto ticks=[&] { return (zooming ? 8 : 4)*passes*int(MaxScrollPx(s)/std::max(1.f,WheelTravel(s,false)))+60; };
+    for(int tick=0;tick<ticks() && ends<2*passes;++tick) {
         Regression::Scope at("scroll="+std::to_string(int(s.scrollNow))+(down>0 ? " down" : " up"));
         actors.Allow(3);
         // One wheel notch to the mod's window procedure, as the mouse sends it; it
@@ -462,6 +522,14 @@ static void TestScrollSweep(const std::wstring& fixture,int height,int zoom,cons
             ++changes;
             Regression::Scope what(std::to_string(changes%4)+" "+Ascii(PathFindFileNameW(path.c_str())));
             frames.Look(true);
+            // Ctrl+wheel, one detent in or out, so the zoom is still running when the
+            // listing arrives: rows on screen keep their places through both.
+            if(zooming) {
+                const short detent=short((changes/2)%2 ? WHEEL_DELTA : -WHEEL_DELTA);
+                OverlayProc(s.hwnd,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,WORD(detent)),MAKELPARAM(middle.x,middle.y));
+                Check(s.zoomAnimating,"PRECONDITION: Ctrl+wheel did not start a zoom");
+                frames.Look(true);
+            }
             if(changes%4==0) Grow(path,DWORD(100+changes*991%40000));
             else if(changes%4==1) Check(MoveFileW(path.c_str(),JoinPath(InlineTreeParent(path),L"~"+std::wstring(PathFindFileNameW(path.c_str()))).c_str()),
                 "PRECONDITION: rename the file");
@@ -475,7 +543,7 @@ static void TestScrollSweep(const std::wstring& fixture,int height,int zoom,cons
         }
         for(int f=0;f<12;++f) frame();
     }
-    Check(ends==6,"the scroll did not go to both ends of the list three times");
+    Check(ends==2*passes,"the scroll did not go to both ends of the list as often as asked");
     quiet("at the end");
     Check(actors.Done()>=12,"PRECONDITION: the other programs changed too little");
     std::cout<<"PASS: "<<height<<" px window, zoom "<<zoom<<", grouped by "<<name<<": rows never jump through "<<changes<<" changes and "
@@ -528,6 +596,162 @@ static void TestExpandManyItems(const std::wstring& fixture) {
     std::cout<<"PASS: a folder of 90 items expands with no rows drawn over each other\n";
 }
 
+// A row whose motion ends exactly at an edge of the view, one row above it or
+// just below it, starts from far away: it is out of view at both ends. While
+// the list scrolls by fractions of a pixel during the motion, the row's way
+// never changes, however the scrolled places round.
+static void TestRowTravelAtViewEdge(const std::wstring& fixture) {
+    using namespace ViewportLayout;
+    const auto root=InlineLive::MakeTree(fixture,L"row-travel-edge");
+    Fill(root,60,1);
+    Live live(root,64); // The 60 files and the tree's own 4 items.
+    auto& s=live.state;
+    s.startupAnimationsSuppressed=false;
+    AnimationClockFixture::Freeze clock;
+    live.keepMotion=true;
+    struct Smooth {bool previous=g_smooth.exchange(true); ~Smooth() {g_smooth=previous;}} smooth;
+    Check(SetWindowPos(s.hwnd,nullptr,0,0,900,400,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE),"PRECONDITION: resize");
+    UpdateMetrics(s); UpdateColumns(s); ClampScroll(s);
+    const float view=float(ViewHeight(s));
+    for(const bool below:{false,true}) {
+        Regression::Scope edge(below ? "below the view" : "above the view");
+        const int row=30;
+        // The row's place in the view: its bottom at the top edge, or its top at the bottom edge.
+        const float place=below ? view : -s.rowPx;
+        SetScrollImmediate(s,DocumentRowTop(s,row)-place);
+        Check(s.scrollNow==DocumentRowTop(s,row)-place,"PRECONDITION: the list cannot scroll there");
+        CapturedRow capture;
+        capture.oldIndex=capture.newIndex=row; capture.entry=s.entries[size_t(row)];
+        capture.oldTop=s.headerPx+(below ? view+1885.f : -1885.f); capture.oldHeight=s.rowPx; capture.oldOpacity=1.f;
+        capture.oldLeft=DocumentRowLeft(s,row); capture.oldWidth=s.itemWidth;
+        std::vector<CapturedRow> captures; captures.push_back(std::move(capture));
+        StartGroupingTransition(s,std::move(captures),{},s.rowPx,false,false);
+        Check(s.rowTransitionActive && s.groupingLayoutTransition,"PRECONDITION: no motion started");
+        const float start=s.scrollNow,way=LayoutRowVisual(s,row,1.f).top-LayoutRowVisual(s,row,0.f).top;
+        for(int i=1;i<=2000;++i) {
+            s.scrollNow=start+float(below ? i : -i)*.0337f;
+            const float now=LayoutRowVisual(s,row,1.f).top-LayoutRowVisual(s,row,0.f).top;
+            if(fabsf(now-way)>=1.f) std::cout<<"WAY at first="<<way<<" now="<<now<<" scroll="<<start<<"->"<<s.scrollNow<<std::endl;
+            Check(fabsf(now-way)<1.f,"a row's way changed while the list scrolled");
+        }
+        s.scrollNow=start;
+        StopRowTransition(s);
+    }
+    std::cout<<"PASS: a row that ends at an edge of the view keeps its way while the list scrolls\n";
+}
+
+// Ctrl+wheel, twice, while rows still move after another program deleted a
+// file: no time passes, so every row stays where it is drawn, and the rows go
+// on to their places through the zoom.
+static void TestZoomWhileRowsMove(const std::wstring& fixture) {
+    using namespace ViewportLayout;
+    const auto root=InlineLive::MakeTree(fixture,L"zoom-rows-move");
+    Fill(root,60,1);
+    Live live(root,64); // The 60 files and the tree's own 4 items.
+    auto& s=live.state;
+    s.startupAnimationsSuppressed=false;
+    ModifierFixture::Session modifiers;
+    AnimationClockFixture::Freeze clock;
+    live.keepMotion=true;
+    struct Smooth {bool previous=g_smooth.exchange(true); ~Smooth() {g_smooth=previous;}} smooth;
+    Frames frames(s);
+    frames.Present(live,900,400,FVM_DETAILS,32);
+    SetScrollImmediate(s,0.f);
+    frames.Restart();
+    const int removed=5;
+    Check(!s.entries[size_t(removed)].folder && DeleteFileW(s.entries[size_t(removed)].path.c_str()),"PRECONDITION: delete a file in view");
+    live.Changed();
+    Check(s.rowTransitionActive,"PRECONDITION: the rows below do not move up");
+    const auto step=[&] { AnimationClockFixture::instant.QuadPart+=frames.frame; AdvanceAnimationFrame(s,false); frames.Drawn(); };
+    RECT client{};
+    GetClientRect(s.hwnd,&client);
+    POINT middle{client.right/2,client.bottom/2};
+    ClientToScreen(s.hwnd,&middle);
+    for(const int notch:{1,2}) {
+        Regression::Scope which("notch "+std::to_string(notch));
+        for(int i=0;i<4;++i) step();
+        const int below=removed+1; // A row that moves up, in view.
+        const float left=fabsf(LayoutRowVisual(s,below,1.f).top-LayoutRowVisual(s,below,CurrentRowProgress(s)).top);
+        Check(s.rowTransitionActive && left>2.f,"PRECONDITION: the rows are already in their places");
+        frames.Restart();
+        OverlayProc(s.hwnd,WM_MOUSEWHEEL,MAKEWPARAM(MK_CONTROL,WORD(short(WHEEL_DELTA))),MAKELPARAM(middle.x,middle.y));
+        Check(s.zoomAnimating,"PRECONDITION: Ctrl+wheel did not start a zoom");
+        frames.Look(true);
+    }
+    for(int i=0;i<100 && (s.rowTransitionActive || s.zoomAnimating);++i) { step(); frames.Look(false); }
+    Check(!s.rowTransitionActive && !s.zoomAnimating,"the motion did not end");
+    std::cout<<"PASS: rows that move when Ctrl+wheel zooms the list go on from where they are\n";
+}
+
+// Another program deletes the last files while a smooth scroll runs to the end
+// of the list, in Details and in a Miller column: the scroll goes on to the new
+// end, on every frame inside the list and never backward. The deleted rows'
+// room can already be in view (near) or still ahead of the view (far).
+static void TestScrollWhileListShrinks(const std::wstring& fixture,bool miller) {
+    using namespace ViewportLayout;
+    std::optional<MillerParity::MillerOn> on;
+    if(miller) on.emplace();
+    const auto root=InlineLive::MakeTree(fixture,miller ? L"scroll-shrink-miller" : L"scroll-shrink-details");
+    Fill(root,60,1);
+    Fill(JoinPath(root,L"alpha"),60,3);
+    Live live(root,64); // The 60 files and the tree's own 4 items.
+    auto& s=live.state;
+    s.startupAnimationsSuppressed=false;
+    AnimationClockFixture::Freeze clock;
+    live.keepMotion=true;
+    struct Smooth {bool previous=g_smooth.exchange(true); ~Smooth() {g_smooth=previous;}} smooth;
+    Check(SetWindowPos(s.hwnd,nullptr,0,0,900,400,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE),"PRECONDITION: resize");
+    UpdateMetrics(s); UpdateColumns(s);
+    if(miller) {
+        MillerParity::PresentList(live);
+        OpenMillerFolder(s,0,MillerParity::Row(s,0,L"alpha"));
+        live.Settle("alpha did not list");
+        Check(s.miller.columns.size()==2,"PRECONDITION: alpha did not open a column");
+    }
+    Frames frames(s); // Sets the clock's frequency; its frame is 8 ms.
+    const auto step=[&] { AnimationClockFixture::instant.QuadPart+=frames.frame; AdvanceAnimationFrame(s,false); };
+    for(int i=0;i<200;++i) step(); // The column's entrance.
+    const auto list=[&](const auto& act) {
+        std::optional<ColumnBinding> bound;
+        if(miller) bound.emplace(s,1,true);
+        act();
+    };
+    for(const float rows:{6.f,30.f}) {
+        Regression::Scope distance(rows<10.f ? "near" : "far");
+        std::vector<std::wstring> last;
+        float at=0.f;
+        list([&] {
+            StopRowTransition(s);
+            SetScrollImmediate(s,MaxScrollPx(s)-rows*s.rowPx);
+            MoveScroll(s,MaxScrollPx(s));
+            Check(s.animationActive,"PRECONDITION: no smooth scroll");
+            for(int i=s.total-1;i>=0 && last.size()<8;--i) if(!s.entries[size_t(i)].folder) last.push_back(s.entries[size_t(i)].path);
+        });
+        for(int i=0;i<4;++i) step();
+        float before=0.f;
+        list([&] { Check(s.animationActive,"PRECONDITION: the scroll ended before the change"); before=MaxScrollPx(s); });
+        for(const auto& path:last) Check(DeleteFileW(path.c_str()),"PRECONDITION: delete the file");
+        live.Changed();
+        list([&] {
+            Check(MaxScrollPx(s)<=before-7.f*s.rowPx,"PRECONDITION: the list did not get shorter");
+            at=s.scrollNow;
+            Check(at<=MaxScrollPx(s)+.5f,"the view is past the end of the list");
+        });
+        for(int i=0;i<100;++i) {
+            step();
+            list([&] {
+                if(s.scrollNow>MaxScrollPx(s)+.5f || s.scrollNow<at-.5f)
+                    std::cout<<"SCROLL frame="<<i<<" was="<<at<<" now="<<s.scrollNow<<" target="<<s.scrollTarget<<" max="<<MaxScrollPx(s)<<std::endl;
+                Check(s.scrollNow<=MaxScrollPx(s)+.5f,"the scroll went past the end of the list");
+                Check(s.scrollNow>=at-.5f,"the scroll went backward");
+                at=s.scrollNow;
+            });
+        }
+        list([&] { Check(!s.animationActive && fabsf(s.scrollNow-MaxScrollPx(s))<.5f,"the scroll did not reach the end of the list"); });
+    }
+    std::cout<<"PASS: a smooth scroll goes on to the new end when the list gets shorter\n";
+}
+
 // Miller columns: three long columns on a strip wider than the window. The
 // wheel turns a notch each 100 ms over each column in turn, up and down its
 // list, and Shift+wheel moves the strip sideways, to its ends and back, while
@@ -571,6 +795,7 @@ static void TestMillerSweep(const std::wstring& fixture,int width,int height,con
     FitMillerColumns(s);
     std::vector<std::unique_ptr<Frames>> frames;
     for(size_t c=0;c<3;++c) frames.push_back(std::make_unique<Frames>(s));
+    for(size_t c=0;c<3;++c) frames[c]->column=int(c);
     const LONGLONG tick8=frames[0]->frame;
     const auto each=[&](const std::function<void(size_t)>& act) {
         for(size_t c=0;c<s.miller.columns.size() && c<3;++c) { ColumnBinding bound(s,c,true); act(c); }
@@ -616,7 +841,7 @@ static void TestMillerSweep(const std::wstring& fixture,int width,int height,con
     };
     constexpr struct { const PROPERTYKEY* key; bool up; } sorts[]={{&PKEY_ItemNameDisplay,true},{&PKEY_Size,false},
         {&PKEY_DateModified,true},{&PKEY_ItemTypeText,false},{&PKEY_ItemNameDisplay,false}};
-    int down[3]={1,1,1},ends[3]={},sideways=1,stripEnds=0,changes=0,tick=0;
+    int down[3]={1,1,1},ends[3]={},sideways=1,stripEnds=0,changes=0,tick=0,turns[3]={};
     for(const auto& sort:sorts) {
         Regression::Scope order("sort "+std::to_string(sort.key->pid)+(sort.up ? " up" : " down"));
         // The sort changes while the columns still scroll and move.
@@ -625,7 +850,20 @@ static void TestMillerSweep(const std::wstring& fixture,int width,int height,con
         RefreshSortFromExplorer(s,true,true,true);
         frame(true);
         live.Changed([&] { frame(true); frame(false); });
-        for(int n=0;n<60;++n,++tick) {
+        // A re-sort reveals the focused item or the folder expanded last, so
+        // a column starts each sort near its top. Sixty ticks give a column
+        // about twenty turns: a long one would never reach its end. Past
+        // them, the sort goes on while a column has not been to both ends,
+        // bounded by the turns its length needs (every third tick turns it).
+        const auto sortTicks=[&] {
+            int need=0;
+            for(size_t k=0;k<3;++k) if(ends[k]<2) {
+                ColumnBinding bound(s,k,true);
+                need=std::max(need,2*int(MaxScrollPx(s)/std::max(1.f,WheelTravel(s,false)))+2);
+            }
+            return 60+3*2*need;
+        };
+        for(int n=0;n<60 || (n<sortTicks() && std::any_of(ends,ends+3,[](int e) {return e<2;}));++n,++tick) {
             const size_t c=size_t(tick%3);
             Regression::Scope at("tick "+std::to_string(tick)+" column "+std::to_string(c));
             actors.Allow(3);
@@ -634,8 +872,12 @@ static void TestMillerSweep(const std::wstring& fixture,int width,int height,con
                 const float target=s.scrollTarget;
                 if(down[c]>0 ? target>=MaxScrollPx(s) : target<=0.f) { down[c]=-down[c]; ++ends[c]; }
             }
-            const POINT over{LONG(MillerColumnOriginX(s,c)+20.f),LONG(s.headerPx+60.f)};
-            HorizontalWheel::Turn(s,WM_MOUSEWHEEL,-down[c]*WHEEL_DELTA,0,over);
+            // A column the strip has scrolled out of view is not turned:
+            // the pointer cannot be over it.
+            const auto onScreen=OverColumn(s,c);
+            // The sideways turn below needs only a point over the strip.
+            const POINT over=onScreen ? *onScreen : POINT{LONG(viewport*.5f),LONG(s.headerPx+60.f)};
+            if(onScreen) { ++turns[c]; HorizontalWheel::Turn(s,WM_MOUSEWHEEL,-down[c]*WHEEL_DELTA,0,over); }
             if(tick%3==2) {
                 if(sideways>0 ? s.horizontalTarget>=HorizontalScrollLimit(s) : s.horizontalTarget<=0.f) { sideways=-sideways; ++stripEnds; }
                 HorizontalWheel::Turn(s,WM_MOUSEWHEEL,-sideways*WHEEL_DELTA,MK_SHIFT,over);
@@ -659,7 +901,14 @@ static void TestMillerSweep(const std::wstring& fixture,int width,int height,con
             for(int f=0;f<12;++f) frame(false);
         }
     }
-    for(size_t c=0;c<3;++c) Check(ends[c]>=2,"PRECONDITION: a column was not scrolled to both ends");
+    for(size_t c=0;c<3;++c) {
+        if(ends[c]<2) {
+            ColumnBinding bound(s,c,true);
+            std::cout<<"ENDS column="<<c<<" ends="<<ends[c]<<" turns="<<turns[c]<<" target="<<s.scrollTarget<<" now="<<s.scrollNow
+                <<" max="<<MaxScrollPx(s)<<" total="<<s.total<<std::endl;
+        }
+        Check(ends[c]>=2,"PRECONDITION: a column was not scrolled to both ends");
+    }
     Check(stripEnds>=2,"PRECONDITION: the strip was not moved to both ends");
     quiet("at the end");
     Check(actors.Done()>=12,"PRECONDITION: the other programs changed too little");
@@ -851,8 +1100,11 @@ static void TestMillerChain(const std::wstring& fixture,int width,int height,uns
             ColumnBinding bound(s,c,true);
             if(down[c]>0 ? s.scrollTarget>=MaxScrollPx(s) : s.scrollTarget<=0.f) down[c]=-down[c];
         }
-        const POINT over{LONG(MillerColumnOriginX(s,c)+20.f),LONG(s.headerPx+60.f)};
-        HorizontalWheel::Turn(s,WM_MOUSEWHEEL,-down[c]*WHEEL_DELTA,0,over);
+        // A column the strip has scrolled out of view is not turned: the pointer
+        // cannot be over it. The sideways turn needs only a point over the strip.
+        const auto onScreen=OverColumn(s,c);
+        const POINT over=onScreen ? *onScreen : POINT{LONG(viewport*.5f),LONG(s.headerPx+60.f)};
+        if(onScreen) HorizontalWheel::Turn(s,WM_MOUSEWHEEL,-down[c]*WHEEL_DELTA,0,over);
         if(chance(3)==0) {
             if(sideways>0 ? s.horizontalTarget>=HorizontalScrollLimit(s) : s.horizontalTarget<=0.f) sideways=-sideways;
             HorizontalWheel::Turn(s,WM_MOUSEWHEEL,-sideways*WHEEL_DELTA,MK_SHIFT,over);

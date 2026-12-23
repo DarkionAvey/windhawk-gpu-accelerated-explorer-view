@@ -34,12 +34,15 @@ enum Resource : unsigned {
     // the physical Shift key, never CMIC_MASK_SHIFT_DOWN), and probes that
     // enumerate the bin see every concurrent recycle.
     RecycleBin = 1u << 4,
+    // The Shell's Undo stack, one for all processes: Undo takes back whatever
+    // was renamed or moved last, another test's rename too.
+    ShellUndo = 1u << 5,
 };
 struct ResourceInfo { Resource bit; const char* name; };
 inline constexpr ResourceInfo kResources[] = {
     {InputDesktop, "input-desktop"}, {Clipboard, "clipboard"},
     {SystemSettings, "system-settings"}, {QuietCpu, "quiet-cpu"},
-    {RecycleBin, "recycle-bin"},
+    {RecycleBin, "recycle-bin"}, {ShellUndo, "shell-undo"},
 };
 inline std::string ResourceNames(unsigned mask) {
     std::string names;

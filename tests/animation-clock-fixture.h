@@ -17,3 +17,21 @@ struct Freeze {
 };
 }
 #define QueryPerformanceCounter AnimationClockFixture::Counter
+
+// Hold the mod's millisecond clock (GetTickCount64): what it times in real
+// milliseconds, such as the typed prefix's expiry, stays at the held instant
+// on every thread of the mod (it reads the clock while painting, off the
+// input thread). Each test is its own process. Test code after the mod's
+// source reads the real clock.
+namespace TickClockFixture {
+inline std::atomic<bool> held{false};
+inline std::atomic<ULONGLONG> instant{0};
+inline ULONGLONG WINAPI Ticks() { return held.load() ? instant.load() : ::GetTickCount64(); }
+struct Hold {
+    bool previous=held.load();
+    ULONGLONG saved=instant.load();
+    Hold() {if (!previous) instant=::GetTickCount64(); held=true;}
+    ~Hold() {held=previous; instant=saved;}
+};
+}
+#define GetTickCount64 TickClockFixture::Ticks

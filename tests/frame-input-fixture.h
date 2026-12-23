@@ -36,8 +36,12 @@ struct Session {
 // Explicit test modifiers must survive nested Shell/window message pumps.
 // SetKeyboardState changes the thread's live queue snapshot, which subsequent
 // messages can replace. Substitute only production calls in a scoped fixture.
+// Every thread starts with a private state with no key held, so a key held on
+// the real keyboard while the tests run (Ctrl turns a wheel turn into a zoom)
+// never reaches the mod. A Session gives a test its own keys to press.
 namespace ModifierFixture {
-inline thread_local BYTE* active=nullptr;
+inline thread_local BYTE released[256]{};
+inline thread_local BYTE* active=released;
 inline SHORT WINAPI Key(int key) {
     if(!active || key<0 || key>=256) return ::GetKeyState(key);
     return SHORT((active[key]&0x80 ? 0x8000 : 0) | (active[key]&1));

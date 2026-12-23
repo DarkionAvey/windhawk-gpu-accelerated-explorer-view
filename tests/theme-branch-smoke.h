@@ -56,18 +56,11 @@ static void TestThemedBranchLines() {
         }
         return line;
     };
-    const auto blank=[](const std::vector<DWORD>& pixels) {
-        return std::all_of(pixels.begin(),pixels.end(),[](DWORD p){return p==0;});
-    };
     for(UINT dpi:{96u,144u,192u}) for(bool rtl:{false,true}) {
         Regression::Scope scope("branch theme dpi="+std::to_string(dpi)+" rtl="+std::to_string(rtl));
         surface.state.presentationDpi=dpi; surface.state.rtlLayout=rtl;
         const int y=MulDiv(60,dpi,96);
         const auto expectWidth=[&](float px) {return std::max(1,int(std::lround(px*dpi/96.f)));};
-        Load(settings,L"");
-        const Line builtIn=measure(render(State::Normal),y);
-        Check(builtIn.width>0 && std::abs(int(Channel(builtIn.color,24))-int(std::lround(.14*255)))<=2,
-            "an unthemed line lost its built-in brightness");
         Load(settings,LR"(<theme>
             <element name="DrawInlineTreeBranch" border-width="3px" border-color="#ff0000" />
             <element name="DrawInlineTreeBranch:hover" border-width="1px" border-color="#0000ff" />
@@ -83,26 +76,6 @@ static void TestThemedBranchLines() {
         const auto centre2=[](const Line& line) {return 2*line.left+line.width;};
         Check(std::abs(centre2(normal)-centre2(hover))<=2 && std::abs(centre2(normal)-centre2(selected))<=2,
             "a state moved the line instead of restyling it");
-        // A state that resolves to no line skips drawing; the others still draw.
-        for(const wchar_t* off:{L"border-width=\"0px\"",L"border-style=\"none\"",L"border-color=\"transparent\"",L"border-opacity=\"0\""}) {
-            Regression::Scope offScope("off="+Regression::Narrow(off));
-            Load(settings,std::wstring(LR"(<theme><element name="DrawInlineTreeBranch" border-width="2px" border-color="#ff0000" )")+off+
-                LR"( /><element name="DrawInlineTreeBranch:hover" border-width="2px" border-style="solid" border-color="#0000ff" border-opacity="100%" /></theme>)");
-            Check(blank(render(State::Normal)),"a line the theme turned off still drew");
-            Check(measure(render(State::Hover),y).color==0xff0000ffu,"turning one state off removed another state's line");
-        }
-        // Patterns along the line (vertical samples through its column).
-        BorderPatterns([&](const wchar_t* pattern) {
-            Load(settings,std::wstring(LR"(<theme><element name="DrawInlineTreeBranch" border-width="2px" border-color="#ff0000" border-style=")")+
-                pattern+LR"(" /></theme>)");
-            const auto pixels=render(State::Normal);
-            int column=-1;
-            for(int x=0;x<int(Surface::width) && column<0;++x)
-                for(int a=MulDiv(15,dpi,96);a<MulDiv(105,dpi,96);++a) if(Channel(At(pixels,x,a),24)>64) {column=x; break;}
-            std::vector<DWORD> run;
-            for(int a=MulDiv(20,dpi,96);a<MulDiv(100,dpi,96);++a) run.push_back(column<0 ? 0 : At(pixels,column,a));
-            return run;
-        });
         surface.state.themeHighContrast=true;
         Load(settings,Element(L"DrawInlineTreeBranch",LR"(border-width="0px")"));
         Check(measure(render(State::Normal),y).width>0,"high contrast did not keep the built-in lines");
@@ -110,6 +83,6 @@ static void TestThemedBranchLines() {
     }
     Load(settings,L"");
     DropTarget(surface.state); BorderCacheReleased(surface.state.themeBorderStrokes);
-    std::cout<<"PASS: branch lines take theme width/color/opacity/style per normal, hover and selected state; "
-        "off values skip only that state; DPI/RTL; built-in look and high contrast\n";
+    std::cout<<"PASS: branch lines parse and inherit per state, keep one position across states at each DPI in LTR/RTL, "
+        "and keep the built-in look in high contrast\n";
 }

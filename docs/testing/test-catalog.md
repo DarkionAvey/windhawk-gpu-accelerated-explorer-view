@@ -716,7 +716,8 @@ case-sensitive holds `REPORT` and `report`.
 - `library-miller-changes`: a Miller column opened from a library follows the
   same reports.
 - `this-pc-expanded-changes`: folders expanded from This PC down to the fixture
-  follow a rename and a delete and stay expanded through the drive's update;
+  follow a rename and a delete (seen by the mod's own watch; the Shell sends
+  This PC no report for a folder in the user's profile) and stay expanded through the drive's update;
   changes by another program show, and a folder above can still be renamed.
 - `folder-new-menu-from-this-pc`, `folder-new-menu-from-drive`,
   `folder-new-menu-miller-column`: with a folder's item menu open, New's
@@ -762,6 +763,16 @@ case-sensitive holds `REPORT` and `report`.
   back three times, while other programs save, rename and delete files in view
   and make new ones in the open and an expanded folder. Frame by frame on a
   held clock, no row jumps, vanishes or appears in the middle of the view.
+- `scroll-sweep-zoom-420-32[-modified]`: the same sweep with one Ctrl+wheel
+  detent, in or out, before each change, so the listings land while the zoom
+  runs. No row jumps when a listing arrives during the zoom.
+- `row-travel-view-edge`: a row motion that ends exactly at an edge of the
+  view keeps its way while the list scrolls by fractions of a pixel.
+- `zoom-while-rows-move`: two Ctrl+wheel notches while rows still move after
+  a deletion; no row jumps when the zoom starts.
+- `scroll-list-shrinks-details`, `-miller`: another program deletes the last
+  files during a smooth scroll to the end; the scroll goes to the new end,
+  never past it and never backward.
 - `expand-many-items`: a folder of 90 items expanded near the top of the view.
   No two rows in view are drawn at the same place during the motion.
 - `grid-layout-<width>-<height>-<icon size>-<down|up>`: the `viewport-layout-*`
@@ -1184,9 +1195,124 @@ own pending state, pumped as Explorer's loop does).
 - `inline-dirs-live-late-drag-new-press`: a drag waiting for a cold
   selection's identities does not start after its press is released and a
   new press lands on the same item.
-- `theme-type-select`: the typed-prefix and search-match marker draws an
-  accent fill, an outline in the row's text color and letters that read on
-  the fill; `DrawTypeSelect` restyles them; a keystroke pop grows and settles.
+- `theme-type-select` (offscreen): what the render scenes do not reach. The
+  marker sits on its letters in left-to-right and right-to-left rows, a
+  keystroke pop grows and settles, letters are white on a midtone blue accent,
+  and the fill never shows past the outline on a black row.
+- `theme-render-type-select-96-light`, `-144-dark`, `-native-rows` (120 DPI):
+  through the [theme render harness](../design/theme-render-harness.md), a
+  private Explorer view in the Impact font marks "ca" on a selected, a hovered
+  and a plain row. In the frame Windows composes, each `DrawTypeSelect` value
+  (fill, `background-color`, gradient, translucent fill, automatic and set text
+  color, solid, dashed, dotted, `none` and transparent borders, automatic border
+  color, rounded and pill corners, light and dark forms, the defaults) draws
+  only its own colors and shape, and nothing outside the markers changes. The
+  themed entries also judge the `FillSelectionRect` row backgrounds and every
+  row's text color; the native-rows entry keeps the mod's own selection.
+- `theme-render-checkboxes-96-light`, `-144-dark`, `-native-rows` (120 DPI):
+  with Folder Options' item check boxes on, a checked (selected) and an
+  unchecked (hovered) row show their boxes at rest, with the pointer on each box
+  and while each is pressed (a press taken away commits nothing). Every
+  `DrawSelectionCheckbox` value (each state's fill, state inheritance, the
+  built-in look, `background-color`, translucent fill, gradient, solid, dashed,
+  dotted, `none` and transparent borders, rounded, capped and 50% radii, light
+  and dark forms) draws only its own colors and shape inside the box; checks
+  read on the fill and stay inside the border. The themed entries also judge the
+  selected, hovered and selected-and-hovered row backgrounds.
+- `theme-checkbox-pixels` (offscreen): what the render scenes do not reach. In
+  right-to-left layouts at 96 to 192 DPI a checkbox gradient keeps its physical
+  direction, color alpha multiplies the reveal fade, warm paint reads no
+  settings, and high contrast or no theme restores the built-in box.
+- `theme-render-marquee-96-light`, `-144-dark`, `-native-rows` (120 DPI): a
+  rectangle dragged from the empty view below the rows up into the middle row
+  lies exactly where the pointer went; where it covers the empty view, every
+  `DrawMarquee` value (the built-in rectangle, omitted properties, fill,
+  `background-color`, translucent fill, gradient, solid, dashed, dotted,
+  `none`, transparent and translucent borders, rounded and capped radii, light
+  and dark forms) draws only its own colors and shape at the marquee opacity.
+  The rows it reaches show the selected background beside it; the row it
+  misses is unchanged.
+- `theme-marquee` (offscreen): physical placement in right-to-left layouts at
+  96 to 192 DPI, a zero-width drag's patterned border, color alpha, option
+  opacity and release fade multiplied, caches and the native fallback.
+- `theme-render-thumbnails-96-light`, `-144-dark`, `-native-rows` (120 DPI):
+  two one-color PNGs drawn by Windows' own thumbnail provider in Large icons.
+  Each `DrawThumbnail` value (square, built-in rounding and shadow, fixed and
+  capped radii, full and half shadow, solid, dashed, dotted, `none`,
+  transparent, accent and rounded borders, light and dark forms) keeps the
+  artwork's place, shape and color, grows its border outward and changes
+  nothing else. The selected image's name shows the selected background.
+- `theme-thumbnail` (offscreen): radii as a percentage of the item height on
+  wide, tall and thin artwork in right-to-left layouts at 96 to 192 DPI;
+  association icons are untouched; high contrast restores the built-in look.
+- `theme-render-column-header-96-light`, `-144-dark`: a private Details view.
+  The header's column dividers and bottom rule (shared, per divider and by
+  their flat names; the usual subtle opacity, opaque and 50%) are their width
+  and color, the last one whole; zero opacity, a transparent color,
+  `border-style="none"` and zero width hide them. Captions show a set color,
+  the accent, light and dark forms exactly, and automatic ink reads at APCA
+  75. Fixed and percentage font sizes size the caption; fixed and automatic
+  heights move the rows by the header's growth. Nothing below the header
+  changes.
+- `theme-render-group-headings-96-light`, `-144-dark`: a private view grouped
+  by name through Explorer's own view. Heading titles show a set color, the
+  accent, light and dark forms exactly, and automatic ink reads; hovered, the
+  heading shows the theme's hover background with its title readable on it.
+  Font sizes size the title; heights move the rows under each heading.
+- `theme-render-group-badge-96-light`, `-144-dark`: a group collapsed by a
+  click on its chevron, two of its items selected through the native view.
+  The chip is the built-in accent pill, or each `PaintGroupBadge` value
+  (fills, gradient, borders and their patterns, radii, light and dark forms)
+  with its count and check in automatic ink; nothing else changes.
+- `theme-render-scrollbar-thumb-96-light`, `-144-dark`,
+  `theme-render-scrollbar-track-96-light`, `-144-dark`: a long private list's
+  vertical scrollbar at rest, with the cursor over its thumb, and with the
+  thumb held. Each part shows its built-in shade per state, each state's own
+  fill and inherited properties, and every `DrawScrollbar` value; the thumb
+  widens when hovered and held, and nothing else changes.
+- `theme-render-drive-bars-96-light`, `-144-dark` (read-only Shell probe):
+  This PC in Tiles. Each drive's fill covers the used share Windows reports
+  for it; the built-in track and fill, each `DrawDriveBar` part value,
+  heights, `height="0px"`, the used-space scale and `background-origin`.
+- `theme-render-tree-branches-96-light`, `-144-dark`: a private folder
+  expanded with the Right key; its branch line at rest, under the cursor and
+  with one of its items clicked. Built-in, per-state and every border value.
+- `theme-render-miller-divider-96-light`, `-144-dark`: a folder's column
+  opened in column view; the built-in rule and every border value.
+- `theme-render-item-tip-96-light`, `-144-dark`: a resting cursor opens a
+  file's tooltip (a layered window, captured with its alpha). The built-in
+  shadow and corners, and every `RenderItemTip` fill, border, corner and
+  shadow value, judged in the text-free margins. The tooltip shows briefly,
+  topmost, on the desktop while the scene runs.
+- `theme-render-swipe-indicator-96-light`, `-144-dark`: a two-finger swipe
+  from a private digitizer held past the commit distance shows the Back
+  indicator; every `DrawSwipeIndicator` fill and border value, then the
+  contacts return and lift, so nothing navigates.
+- `item-tip-typography` (offscreen): the tooltip follows the list font
+  within its legibility bounds. Its shadow pixels moved to the render scene.
+- `theme-render-appearance-options-96-light`, `-144-dark`: the Appearance,
+  Selection and Hover options of the settings page (not theme values),
+  changed live while a theme styles only the column header. Row height,
+  stripe opacity, stripes off or at 0%, stripes below the last file, stripes
+  and highlights sharing the corner rounding inside the side margins,
+  selection color and opacity, hover opacity, font family and size (against
+  DirectWrite's layout of the names) and the secondary text opacity.
+  Also pill corners (-1). Stripes draw at half the stripe opacity option;
+  the reason is unknown and it is kept so existing users see no change.
+- `theme-render-appearance-text-96-light`, `-144-dark`: dotfiles dimmed and
+  not, list thumbnails off and on (waiting for the image's own thumbnail
+  record), the middle ellipsis in Details (off, grid only, always on) and
+  aliased and smooth grayscale text.
+- `theme-render-appearance-grid-96-light`, `-144-dark`: grid view's own
+  corner rounding (0, 6px, pill) on a selected item, with the list's set to 0.
+- `theme-scrollbar-thumb`, `theme-scrollbar-track` (offscreen): horizontal
+  and right-to-left placement, merged definitions, gradient interpolation,
+  percent radii, the dither cache, high contrast and device teardown.
+- `theme-column-header`, `theme-group-heading`, `theme-group-badge`
+  (offscreen): what the render scenes do not reach: automatic font sizes
+  during zoom, headings growing to fit their font, the cached-text path,
+  right-to-left badges, the badge's reveal fade, caches and the high-contrast
+  fallback.
 - `inline-dirs-live-paste-waits-for-copy` (Serial: clipboard): Ctrl+V pressed
   while a Ctrl+C on a cold inline selection waits pastes that copy.
 - `inline-dirs-live-rename-waits-across-sort`: a waiting batch rename survives a
@@ -1263,3 +1389,13 @@ own pending state, pumped as Explorer's loop does).
   folder, centred on a 768 px canvas as the Shell serves it above its cached
   size, is replaced by the folder's icon-only art at 768 px; art filling its
   canvas and a smaller unpadded bitmap fetch nothing.
+- `miller-zoom-lays-out-every-column`: a later Miller column grouped by type,
+  zoomed by Ctrl+wheel's animated path and by a direct pinch over column 0.
+  Its groups hold their rows at the new height (no group starts over the
+  previous one's rows, the list is as tall as its last row) and the centre of
+  every visible row hit-tests to that row.
+- `miller-heading-change-lays-out-every-column`: the same grouped later
+  column after a theme's `PaintGroupHeading` height (the theme settings
+  message) and after high contrast drops that style (the queued system color
+  change). Each group moves by exactly its share of the heading difference
+  (group i by i differences, its end by i+1), and the same checks hold.

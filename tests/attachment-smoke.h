@@ -721,9 +721,7 @@ static void TestAttachedLifecycle(const std::wstring& directory) {
         struct RestoreToggleFixture {
             bool shown=g_showNativeViewToggleButton.load();
             decltype(g_dispatchOriginal) dispatch=g_dispatchOriginal;
-            BYTE keys[256]{};
-            RestoreToggleFixture() {Check(GetKeyboardState(keys),"toggle shortcut key fixture");}
-            ~RestoreToggleFixture() {SetKeyboardState(keys); g_dispatchOriginal=dispatch; g_showNativeViewToggleButton=shown;}
+            ~RestoreToggleFixture() {g_dispatchOriginal=dispatch; g_showNativeViewToggleButton=shown;}
         } restore;
         g_showNativeViewToggleButton=false;
         SendMessageW(overlay,kMsgSettings,0,0);
@@ -731,18 +729,21 @@ static void TestAttachedLifecycle(const std::wstring& directory) {
             "hiding the switch changed view mode or retained button/tooltip visibility");
         g_dispatchOriginal=+[](const MSG*)->LRESULT {return 0;};
         MSG key{}; key.hwnd=frame; key.message=WM_KEYDOWN; key.wParam=VK_F9;
-        BYTE modifiers[256]{}; modifiers[VK_CONTROL]=modifiers[VK_MENU]=0x80;
+        // Ctrl and Alt held in the private key state the mod reads (GetKeyState).
+        ModifierFixture::Session keyboard;
+        const auto hold=[&](bool down) { keyboard.keys[VK_CONTROL]=keyboard.keys[VK_MENU]=down ? 0x80 : 0; };
         for(bool gpu:{false,true}) {
-            Check(SetKeyboardState(modifiers),"toggle shortcut modifiers");
+            hold(true);
             key.lParam=0; DispatchHook(&key);
-            Check(SetKeyboardState(restore.keys),"toggle shortcut key restoration");
+            hold(false);
             Check(Eventually([&]{pump(); return state->visible==gpu && !IsWindowVisible(switchButton);}),
                 "Ctrl+Alt+F9 stopped switching views while its button was hidden");
             Check(bool(GetWindowLongPtrW(host,GWL_STYLE)&WS_VISIBLE)==!gpu,
                 "hidden-button shortcut exposed both native and GPU contents");
-            Check(SetKeyboardState(modifiers),"toggle shortcut repeat modifiers");
+            hold(true);
             key.lParam=1LL<<30; DispatchHook(&key);
-            Check(SetKeyboardState(restore.keys) && state->visible==gpu,
+            hold(false);
+            Check(state->visible==gpu,
                 "held toggle shortcut repeatedly switched views");
         }
         g_showNativeViewToggleButton=true;

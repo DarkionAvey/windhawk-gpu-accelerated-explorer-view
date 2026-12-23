@@ -385,6 +385,7 @@ static void TestInlineDirsLiveParityFileKeys(const std::wstring& fixture) {
 // expanded folder restores its name and row as for the open folder's own.
 static void TestInlineDirsLiveParityUndo(const std::wstring& fixture) {
     using namespace InlineLive;
+    Regression::Claim(Regression::ShellUndo,"runs the Shell's Undo, whose stack every process shares");
     const auto root=MakeTree(fixture,L"live-parity-undo");
     Live live(root,4);
     FocusFixture::Session focus(live.host.frame,live.state.hwnd);
@@ -454,6 +455,22 @@ static void TestInlineDirsLiveParityUndo(const std::wstring& fixture) {
         restored[index]=std::filesystem::exists(live.Path(c.item)) && !std::filesystem::exists(live.Path(c.renamed));
         live.Changed(); live.Settle("re-list after Undo");
         if(restored[index]) Check(live.Row(c.item)>=0 && live.Row(c.renamed)<0,"Undo restored the name but not the row");
+        // The Shell reports the change after the file system does: until then
+        // Explorer's view selects the item under the name it had. The mod's
+        // idle probe reads that selection meanwhile, as on the live view's
+        // timer; it must not clear it.
+        const auto explorerSelects=[&]() -> std::wstring {
+            ComPtr<IFolderView> folder; ComPtr<IShellItemArray> items; ComPtr<IShellItem> item; PWSTR text=nullptr;
+            if(FAILED(view.As(&folder)) || FAILED(folder->Items(SVGIO_SELECTION,IID_PPV_ARGS(&items))) || !items ||
+                FAILED(items->GetItemAt(0,&item)) || FAILED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING,&text))) return {};
+            const std::wstring name=text; CoTaskMemFree(text);
+            return name;
+        };
+        const auto idle=[&] { live.Pump(); ResumeDeferredShellHints(s); ProbeNativeSelectionOnIdle(s,GetTickCount64()); };
+        Check(Eventually([&] {idle(); return explorerSelects()!=PathFindFileNameW(c.renamed);},30000),
+            "Explorer's view never took the restored name");
+        Check(Eventually([&] {idle(); return !s.nativeSelectionDirty && !s.nativeSelectionMessageQueued &&
+            !s.pendingNativeSelection && !s.nativeSelectionImportPending && !s.directoryPending;},30000),"the selection was not read");
         selected[index]=live.Row(c.item)>=0 && s.selectedFlags[size_t(live.Row(c.item))];
         ++index;
     }

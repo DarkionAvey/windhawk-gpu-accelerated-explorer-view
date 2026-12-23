@@ -520,23 +520,23 @@ static void TestMillerCopyAsPath(const std::wstring& fixture) {
     Check(realOpen && realClose, "user32's clipboard functions");
     // PRECONDITION: a clipboard reader (clipboard history) has closed it again;
     // it reads after every change, ours and the Shell's.
-    const auto awaitFree = [&] {
+    const auto hold = [&] {
         const ULONGLONG since = GetTickCount64();
-        bool free = false;
-        while (!(free = realOpen(nullptr) != FALSE) && GetTickCount64() - since < 5000) Sleep(1);
-        if (free) realClose();
-        Check(free, "PRECONDITION: another program kept the clipboard open");
+        bool held = false;
+        while (!(held = realOpen(s.hwnd) != FALSE) && GetTickCount64() - since < 5000) Sleep(1);
+        Check(held, "PRECONDITION: another program kept the clipboard open");
     };
+    const auto awaitFree = [&] { hold(); realClose(); };
+    // Read while holding the clipboard: another reader could open it between a
+    // check that it is free and the read.
     const auto text = [&] {
-        awaitFree();
-        ComPtr<IDataObject> held;
-        FORMATETC format{CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-        STGMEDIUM medium{};
+        hold();
         std::wstring value;
-        if (SUCCEEDED(OleGetClipboard(&held)) && held && SUCCEEDED(held->GetData(&format, &medium))) {
-            value = static_cast<const wchar_t*>(GlobalLock(medium.hGlobal));
-            GlobalUnlock(medium.hGlobal); ReleaseStgMedium(&medium);
+        if (const HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+            value = static_cast<const wchar_t*>(GlobalLock(data));
+            GlobalUnlock(data);
         }
+        realClose();
         while (!value.empty() && (value.back() == L'\n' || value.back() == L'\r')) value.pop_back();
         if (value.size() >= 2 && value.front() == L'"' && value.back() == L'"') value = value.substr(1, value.size() - 2);
         return value;
@@ -556,9 +556,10 @@ static void TestMillerCopyAsPath(const std::wstring& fixture) {
         strip.Select(column, {name});
         if (!column) Check(SyncNativeSelection(s), "PRECONDITION: Explorer's list holds the selection");
         AwaitSelectionIdentities(s);
-        awaitFree();
-        Check(SUCCEEDED(OleSetClipboard(nullptr)) && realOpen(nullptr) && EmptyClipboard() && realClose(),
-            "PRECONDITION: empty the clipboard");
+        hold();
+        const bool emptied = EmptyClipboard() != FALSE;
+        realClose();
+        Check(emptied, "PRECONDITION: empty the clipboard");
         awaitFree();
         const auto [fileKey, handled] = press('C', true);
         Check(fileKey && handled, "Ctrl+Shift+C was not handled as a file command");

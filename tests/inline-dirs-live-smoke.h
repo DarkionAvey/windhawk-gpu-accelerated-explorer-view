@@ -38,6 +38,7 @@ struct Live {
     std::wstring root;
     InlineDirs::OptionScope option{true};
     bool keepMotion=false; // Settle ends the rows' motion, unless the test follows it.
+    std::function<bool(const std::wstring&)> shared; // InlineDirs::TreeSettled.
     Live(const std::wstring& folder,int rows) : root(folder) {
         if(!g_writeFactory)
             Check(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
@@ -90,7 +91,7 @@ struct Live {
             if(work.treeWatchReady!=work.treeWatchWanted || work.treeChangesQueued || !work.treeChanges.Empty()) return false;
         }
         if(state.dirChange!=INVALID_HANDLE_VALUE && WaitForSingleObject(state.dirChange,0)==WAIT_OBJECT_0) return false;
-        return InlineDirs::TreeSettled(state) && state.loaded && !state.directoryPending &&
+        return InlineDirs::TreeSettled(state,shared) && state.loaded && !state.directoryPending &&
             // A change of the open folder is held on purpose while a rename field is open.
             (!state.watchedChangePending || state.rename.editor) &&
             (!state.watchToken || state.watchReceivedToken==state.watchToken);

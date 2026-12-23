@@ -1,5 +1,6 @@
 // Replay physical cursor samples without moving the user's real mouse or
-// injecting input. Threads outside this fixture keep using the system APIs.
+// injecting input. Outside a session the cursor is the real one, but no button
+// or modifier key reads as held.
 #include <windows.h>
 #include <Unknwn.h>
 #ifdef GetCurrentTime
@@ -25,6 +26,11 @@ inline SHORT WINAPI Key(int key) {
     if (enabled && key == VK_LBUTTON) return held ? SHORT(0x8000) : 0;
     if (enabled && (key==VK_RBUTTON || key==VK_MBUTTON || key==VK_XBUTTON1 || key==VK_XBUTTON2))
         return key==otherHeld ? SHORT(0x8000) : 0;
+    // Outside a session no button or modifier is held: the real mouse and
+    // keyboard, in use while the tests run, never reach the mod.
+    if (key==VK_LBUTTON || key==VK_RBUTTON || key==VK_MBUTTON || key==VK_XBUTTON1 || key==VK_XBUTTON2 ||
+        key==VK_CONTROL || key==VK_LCONTROL || key==VK_RCONTROL || key==VK_SHIFT || key==VK_LSHIFT ||
+        key==VK_RSHIFT || key==VK_MENU || key==VK_LMENU || key==VK_RMENU || key==VK_LWIN || key==VK_RWIN) return 0;
     return ::GetAsyncKeyState(key);
 }
 inline void At(HWND hwnd, POINT point) {

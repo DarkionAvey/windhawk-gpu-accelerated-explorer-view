@@ -114,7 +114,7 @@ static void TestStyleEvents(const std::wstring& fixture) {
     const auto blend=RGB((GetRValue(bubble)*(255-alpha)+GetRValue(glyph)*alpha)/255,
         (GetGValue(bubble)*(255-alpha)+GetGValue(glyph)*alpha)/255,
         (GetBValue(bubble)*(255-alpha)+GetBValue(glyph)*alpha)/255);
-    Check(bubble==RGB(0x18,0xA0,0x60) && alpha>0 && alpha<255 && ColorContrast(blend,bubble)>=4.5,
+    Check(bubble==RGB(0x18,0xA0,0x60) && alpha>0 && alpha<255 && std::abs(ApcaContrast(blend,bubble))>=60.,
         "accent event missed the cached bubble or translucent contrasting glyph");
     const auto changed=probes();
     const auto wheel=g_wheelLines.load(), chars=g_wheelChars.load();

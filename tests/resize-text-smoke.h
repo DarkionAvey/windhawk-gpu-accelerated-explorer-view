@@ -194,8 +194,7 @@ static void TestResizeText(HWND frame) {
             Paint(state);
             state.swapChain=std::move(swap);
         };
-        for(int n=0;n<100;++n) { draw(); if(!state.textRasterPending) break; }
-        Check(!state.textRasterPending,"resize text did not warm");
+        WarmText(state,draw,"resize text did not warm");
         const auto body=state.textFormat, header=state.headerFormat, sorted=state.sortedHeaderFormat;
         // Read the same full metadata columns in logical coordinates. RTL
         // moves them with the window; every cell must retain identical pixels.
@@ -252,7 +251,7 @@ static void TestResizeText(HWND frame) {
         const bool zebra=g_zebra.exchange(false);
         for(size_t columnIndex=1;columnIndex<state.columns.size();++columnIndex) {
             state.sort.explicitOrder=true; state.sort.key=state.columns[columnIndex].key;
-            for(int n=0;n<100;++n) {draw(); if(!state.textRasterPending) break;}
+            WarmText(state,draw,"sorted column text did not warm");
             const auto cell=ColumnTextBounds(state,columnIndex,false,ListStartX(state),ViewDpi(state));
             const auto* text=ColumnCellText(state.entries[0],state.columns[columnIndex].key,
                 state.columnEpoch,state.propertyEpoch);
@@ -268,8 +267,7 @@ static void TestResizeText(HWND frame) {
             Check(HorizontalBar(state).usable,"scroll text did not expose the horizontal scrollbar");
             for(float requested:{0.f,span,floorf(span*.5f),0.f}) {
                 SetHorizontalScroll(state,requested);
-                for(int n=0;n<100;++n) {draw(); if(!state.textRasterPending) break;}
-                Check(!state.textRasterPending,"scroll text did not warm");
+                WarmText(state,draw,"scroll text did not warm");
                 const float shifted=first-state.horizontalScroll;
                 const auto shown=pixels(shifted,shifted+span);
                 if(shown!=reference) std::cout<<"SCROLL TEXT rtl="<<rtl<<" column="<<columnIndex

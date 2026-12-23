@@ -13,8 +13,15 @@ if ($bytes.Count -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $byt
 $held = '\b(WindhawkUtils\s*::\s*detail|WH_MOD|Wh_Find(First|Next|Close)Symbol|noUndecoratedSymbols|onlineCacheUrl|' +
     'WH_HOOK_SYMBOLS_OPTIONS|Wh_SetFunctionHookT|__ptr64|__try)\b|(^|,)\s*GWLP?_WNDPROC\b'
 $number = 0
+$inSettings = $false
 foreach ($line in [IO.File]::ReadLines($path)) {
     ++$number
+    # Settings are YAML: an unquoted value with ': ' (or ending in ':') does not parse.
+    if ($line -match '^// ==/?WindhawkModSettings==') { $inSettings = $line -notmatch '==/' }
+    elseif ($inSettings -and $line -match '^\s*(-\s+)?[\w$]+:\s+(?<value>[^''"].*)$' -and
+        ($Matches['value'] -match ':\s' -or $Matches['value'] -match ':\s*(\*/)?$')) {
+        $problems.Add("Line ${number}: a settings value has an unquoted ':' (YAML cannot parse it)")
+    }
     if ($line -cmatch $held -and $line -notmatch 'GetWindowLong(Ptr)?[AW]?\s*\([^,]+,\s*GWLP?_WNDPROC\s*\)') {
         $problems.Add("Line ${number}: '$($Matches[0].Trim())' needs manual review")
     }

@@ -1288,7 +1288,10 @@ struct LiveExplorer {
     BrowserEvents* events=new BrowserEvents;
     DWORD cookie=0;
     std::wstring path;
-    explicit LiveExplorer(const std::wstring& location,UINT mode=FVM_DETAILS,int size=16) : path(location) {
+    HWND tab=nullptr; // With explorerTab: the ShellTabWindowClass host Explorer puts each tab's view in.
+    // explorerTab: host the view in a tab window as Explorer does, so the frame's
+    // children are in Explorer's own shape (the overlay stacks above the tab).
+    explicit LiveExplorer(const std::wstring& location,UINT mode=FVM_DETAILS,int size=16,bool explorerTab=false) : path(location) {
         WNDCLASSW cls{}; cls.hInstance=GetModuleHandleW(nullptr); cls.lpfnWndProc=DefWindowProcW; cls.lpszClassName=L"CabinetWClass";
         RegisterClassW(&cls);
         Check(RegisterOverlayClass() || g_overlayClassRegistered,"live overlay class");
@@ -1297,13 +1300,22 @@ struct LiveExplorer {
         Check(frame!=nullptr,"live Explorer frame");
         Check(SUCCEEDED(CoCreateInstance(CLSID_ExplorerBrowser,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&browser))),"live ExplorerBrowser");
         RECT bounds{0,0,1000,700}; FOLDERSETTINGS settings{mode,FWF_NOBROWSERVIEWSTATE};
-        Check(SUCCEEDED(browser->Initialize(frame,&bounds,&settings)),"live browser initialization");
+        if(explorerTab) {
+            WNDCLASSW tabClass{}; tabClass.hInstance=cls.hInstance; tabClass.lpfnWndProc=DefWindowProcW;
+            tabClass.lpszClassName=L"ShellTabWindowClass"; RegisterClassW(&tabClass);
+            tab=CreateWindowExW(0,L"ShellTabWindowClass",L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN,0,0,1000,700,
+                frame,nullptr,cls.hInstance,nullptr);
+            Check(tab!=nullptr,"live Explorer tab window");
+        }
+        Check(SUCCEEDED(browser->Initialize(tab ? tab : frame,&bounds,&settings)),"live browser initialization");
         browser->SetOptions(EBO_NOBORDER|EBO_NOTRAVELLOG);
         Check(SUCCEEDED(browser->Advise(events,&cookie)),"live browser events");
         PIDLIST_ABSOLUTE raw=nullptr;
         Check(SUCCEEDED(SHParseDisplayName(path.c_str(),nullptr,&raw,0,nullptr)),"live folder PIDL");
         OwnedPidl pidl(raw);
         Check(SUCCEEDED(browser->BrowseToIDList(pidl.get(),SBSP_ABSOLUTE)),"live navigation");
+        // A namespace folder (This PC) reaches the mod by its location name, as the hook resolves it.
+        if(const wchar_t* location=NamespaceLocation(pidl.get())) path=location;
         Check(Eventually([&] {Pump(); return events->complete;},30000),"live navigation did not complete");
         ComPtr<IShellView> view;
         Check(SUCCEEDED(browser->GetCurrentView(IID_PPV_ARGS(&view))) && SUCCEEDED(view.As(&folderView)) &&
@@ -1316,7 +1328,7 @@ struct LiveExplorer {
         Check(bool(shell),"live Shell browser");
         folderView->SetViewModeAndIconSize(FOLDERVIEWMODE(mode),size);  // Explorer opened in this view.
         AttachView(native,folderView,folder,shell,path);
-        overlay=OverlayForTab(frame); state=overlay ? State(overlay) : nullptr;
+        overlay=OverlayForTab(tab ? tab : frame); state=overlay ? State(overlay) : nullptr;
         Check(state!=nullptr,"production attachment rejected the private Explorer view");
         if(!Eventually([&] {Pump(); return state->loaded && state->firstContentSubmittedAt && Presented();},30000))
             std::cout<<"LIVE attach loaded="<<state->loaded<<" content="<<state->firstContentSubmittedAt

@@ -440,23 +440,26 @@ static void TestCommandBarModuleReleased(const std::wstring&) {
 }
 
 // The least opaque ink meets its contrast with the ink's real color. The
-// expectation blends each channel and measures WCAG contrast on its own.
+// expectation blends each channel and measures APCA lightness contrast
+// (APCA-W3 0.0.98G-4g reference constants) on its own.
 static void TestContrastInkChannels(const std::wstring&) {
-    const auto contrast=[](const double (&a)[3],const double (&b)[3]) {
-        const auto luminance=[](const double (&rgb)[3]) {
-            const auto linear=[](double c) {c/=255; return c<=.04045 ? c/12.92 : std::pow((c+.055)/1.055,2.4);};
-            return .2126*linear(rgb[0])+.7152*linear(rgb[1])+.0722*linear(rgb[2]);
+    const auto contrast=[](const double (&text)[3],const double (&back)[3]) {
+        const auto screen=[](const double (&rgb)[3]) {
+            double y=.2126729*std::pow(rgb[0]/255,2.4)+.7151522*std::pow(rgb[1]/255,2.4)+.0721750*std::pow(rgb[2]/255,2.4);
+            return y<.022 ? y+std::pow(.022-y,1.414) : y;
         };
-        const double first=luminance(a)+.05,second=luminance(b)+.05;
-        return std::max(first,second)/std::min(first,second);
+        const double t=screen(text),b=screen(back);
+        if(std::abs(b-t)<.0005) return 0.;
+        const double sapc=b>t ? (std::pow(b,.56)-std::pow(t,.57))*1.14 : (std::pow(b,.65)-std::pow(t,.62))*1.14;
+        return std::abs(sapc)<.1 ? 0. : (std::abs(sapc)-.027)*100.;
     };
-    const struct { COLORREF surface,ink; double ratio; } cases[]{
-        {RGB(255,255,255),RGB(0,0,255),4.5},{RGB(255,255,255),RGB(160,0,0),4.5},
-        {RGB(32,32,32),RGB(255,255,0),7.},{RGB(32,32,32),RGB(0,255,0),4.5},
-        {RGB(255,255,255),RGB(0,0,0),4.5},{RGB(32,32,32),RGB(255,255,255),4.5},
+    const struct { COLORREF surface,ink; double lightness; } cases[]{
+        {RGB(255,255,255),RGB(0,0,255),60.},{RGB(255,255,255),RGB(160,0,0),60.},
+        {RGB(32,32,32),RGB(255,255,0),75.},{RGB(32,32,32),RGB(0,255,0),60.},
+        {RGB(255,255,255),RGB(0,0,0),60.},{RGB(32,32,32),RGB(255,255,255),60.},
     };
     for(const auto& item:cases) {
-        const auto result=ContrastInk(item.surface,item.ratio,255,item.ink);
+        const auto result=ContrastInk(item.surface,item.lightness,255,item.ink);
         const double surface[]{double(GetRValue(item.surface)),double(GetGValue(item.surface)),double(GetBValue(item.surface))};
         const double ink[]{double(GetRValue(item.ink)),double(GetGValue(item.ink)),double(GetBValue(item.ink))};
         const auto at=[&](double alpha) {
@@ -466,8 +469,8 @@ static void TestContrastInkChannels(const std::wstring&) {
         };
         Regression::Scope scope("surface="+std::to_string(item.surface)+" ink="+std::to_string(item.ink));
         Check(result.rgb==item.ink,"the ink's color changed");
-        Check(at(result.alpha)>=item.ratio-.1,"the ink is too faint for its contrast");
-        Check(at(result.alpha-3./255)<item.ratio,"the ink is more opaque than its contrast needs");
+        Check(at(result.alpha)>=item.lightness-.5,"the ink is too faint for its contrast");
+        Check(at(result.alpha-3./255)<item.lightness,"the ink is more opaque than its contrast needs");
     }
     std::cout<<"PASS: contrast inks are measured with all three color channels\n";
 }

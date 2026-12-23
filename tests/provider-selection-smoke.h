@@ -102,7 +102,7 @@ struct Browser {
         if (travelLog) { RegisterTabOverlay(frame,frame,state.hwnd); registered=true; }
         Check(SetWindowSubclass(state.hwnd, +[](HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data)->LRESULT {
             if (message==kMsgNativeCatalog || message==kMsgReleaseShellNotify || message==kMsgThisPcRows ||
-                message==kMsgTreeFoldersChanged ||
+                message==kMsgTreeFoldersChanged || message==kMsgNativeSelectionChanged ||
                 // Posted once until it is handled: lost here (a Shell call that runs its own
                 // message loop dispatches it), the folder would never be listed again.
                 message==kMsgFlushDirectoryChanges) return OverlayProc(hwnd,message,wp,lp);
@@ -206,12 +206,16 @@ struct Browser {
                 <<" catalog="<<state.nativeCatalogCount<<" namespace="<<bool(result.namespaceIdentities)<<std::endl;
         Check(result.error == ERROR_SUCCESS && result.entries.size() == size_t(expected), "provider GPU model population");
         PublishDirectoryResult(*state.background, std::move(result)); ReceiveDirectoryResults(state);
-        Check(Eventually([&] {
+        const bool ready = Eventually([&] {
             Pump(); ReceiveDirectoryResults(state);
             return state.directoryWatch && !state.directoryPending && !state.namespaceCheckPending &&
                 // The folder's own rows; reopened inline folders add their children.
                 !state.watchedChangePending && state.loaded && state.rootTotal == expected;
-        }, 30000), "provider watch/model did not settle after navigation");
+        }, 30000);
+        if (!ready) std::cout<<"PROVIDER SETTLE watch="<<bool(state.directoryWatch)<<" pending="<<state.directoryPending
+            <<" namespaceCheck="<<state.namespaceCheckPending<<" watchedChange="<<state.watchedChangePending
+            <<" loaded="<<state.loaded<<" rows="<<state.rootTotal<<"/"<<expected<<std::endl;
+        Check(ready, "provider watch/model did not settle after navigation");
     }
     ~Browser() {
         CancelNativeCatalog(state);

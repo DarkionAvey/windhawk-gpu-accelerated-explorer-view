@@ -170,8 +170,7 @@ static void TestDenseProviderFrames() {
             ViewState& state; ComPtr<IDXGISwapChain1> swap; HANDLE latency;
             ~Offscreen() {state.swapChain=std::move(swap); state.frameLatencyWaitable=latency;}
         } offscreen{s,std::move(s.swapChain),std::exchange(s.frameLatencyWaitable,nullptr)};
-        for(int n=0;n<300;++n) {Paint(s); if(!s.textRasterPending) break;}
-        Check(!s.textRasterPending,"provider frame text did not warm");
+        WarmText(s,[&] { Paint(s); },"provider frame text did not warm");
         const auto bytes=GlyphCacheBytes(s), icons=s.icons.size();
         QueryPerformanceCounter(&begin);
         for(int n=0;n<24;++n) {
@@ -243,8 +242,7 @@ static void TestDenseGridDrawing() {
             s.frameProfile.textHits=s.frameProfile.textMisses=s.frameProfile.textDeferred=0;
             Paint(s);
         };
-        for(int n=0;n<300;++n) {draw(); if(!s.textRasterPending) break;}
-        Check(!s.textRasterPending,"dense grid text did not warm within its existing budget");
+        WarmText(s,draw,"dense grid text did not warm");
         std::cout<<"PROFILE: dense grid warm pending="<<s.textRasterPending
             <<" hits/misses="<<s.frameProfile.textHits<<"/"<<s.frameProfile.textMisses
             <<" glyph-bytes="<<GlyphCacheBytes(s)<<std::endl;

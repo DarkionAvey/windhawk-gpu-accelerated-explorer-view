@@ -35,7 +35,10 @@ inline int RowAt(const ViewState& s,const std::wstring& path) {
 }
 // One synchronous Shell operation, then its own reports delivered and the
 // mod's completion state reached. No refresh of any folder is forced.
-template<class Queue> void Perform(Live& live,const char* what,Queue queue) {
+// reported=false: the Shell sends the open folder no report of its own (a
+// profile folder's change is not reported below This PC; another program's
+// change in Temp would be taken for it), so the mod must see it by its watch.
+template<class Queue> void Perform(Live& live,const char* what,Queue queue,bool reported=true) {
     Regression::Scope scope(what);
     ComPtr<IFileOperation> operation;
     Check(SUCCEEDED(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&operation))) &&
@@ -46,6 +49,7 @@ template<class Queue> void Perform(Live& live,const char* what,Queue queue) {
     BOOL aborted=FALSE; operation->GetAnyOperationsAborted(&aborted);
     Check(!aborted,"PRECONDITION: the Shell aborted the operation");
     SHChangeNotify(0,SHCNF_FLUSH,nullptr,nullptr);
+    if(!reported) { live.Changed(); return; }
     Check(Eventually([&] {live.Pump(); return live.host.shellHints>hints;},30000),"the Shell's report never arrived");
     live.Settle("the view did not settle after the Shell's report");
 }
@@ -180,6 +184,11 @@ static void TestThisPcExpandedChanges(const std::wstring& fixture) {
     auto& s=live.state;
     Check(s.thisPcGpu,"PRECONDITION: This PC did not open as This PC");
     Check(s.visibility.showHidden,"PRECONDITION: the view does not show hidden items in this process");
+    // The folders above the fixture are the machine's own: every process writes
+    // into Temp, so the view may never be done listing them. The fixture's own
+    // folders must be.
+    const auto own=InlineTreeParent(alpha);
+    live.shared=[own](const std::wstring& path) { return _wcsnicmp(path.c_str(),own.c_str(),own.size())!=0; };
     // Its drive, then each folder down to alpha.
     std::wstring path=alpha.substr(0,3); // "X:\"
     int row=RowAt(s,path);
@@ -201,16 +210,21 @@ static void TestThisPcExpandedChanges(const std::wstring& fixture) {
         return ChildNames(s,owner);
     };
     const auto compare=[&](const char* what) {
-        Check(Sorted(listed())==Sorted(ShellNames(Parse(alpha).get())),what);
+        const auto shown=Sorted(listed()), shell=Sorted(ShellNames(Parse(alpha).get()));
+        if(shown!=shell) {
+            for(const auto& n:shown) std::cout<<"  shown "<<Narrow(n)<<std::endl;
+            for(const auto& n:shell) std::cout<<"  shell "<<Narrow(n)<<std::endl;
+        }
+        Check(shown==shell,what);
     };
     compare("the fixture lists differently from the Shell under This PC");
     Perform(live,"rename",[&](IFileOperation* op) {
         Check(SUCCEEDED(op->RenameItem(Item(JoinPath(alpha,L"a.txt")).Get(),L"a2.txt",nullptr)),"PRECONDITION: queue the rename");
-    });
+    },false);
     compare("after a rename under This PC the folder lists differently from the Shell");
     Perform(live,"delete",[&](IFileOperation* op) {
         Check(SUCCEEDED(op->DeleteItem(Item(JoinPath(alpha,L"a2.txt")).Get(),nullptr)),"PRECONDITION: queue the delete");
-    });
+    },false);
     compare("after a delete under This PC the folder lists differently from the Shell");
     // By another program: no report is sent.
     const auto made=JoinPath(alpha,L"made.txt"), named=JoinPath(alpha,L"named.txt");

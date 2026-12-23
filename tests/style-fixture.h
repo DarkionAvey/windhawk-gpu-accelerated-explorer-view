@@ -27,6 +27,10 @@ inline thread_local bool showHidden=false, showProtected=false;
 inline thread_local bool singleClick=false;
 // Folder Options' "Always show icons, never thumbnails".
 inline thread_local bool iconsOnly=false;
+// Folder Options' "Use check boxes to select items".
+inline thread_local bool checkSelect=false;
+// Folder Options' "Show pop-up description for folder and desktop items" (on by default).
+inline thread_local bool infoTips=true;
 inline thread_local DWORD iconUnderline=2;
 inline thread_local std::wstring browserUnderline=L"yes";
 inline thread_local unsigned clickQueries=0;
@@ -50,6 +54,8 @@ inline void WINAPI ShellSettings(LPSHELLSTATE value,DWORD mask,BOOL set) {
     }
     if(!enabled || set) {::SHGetSetSettings(value,mask,set); return;}
     if(mask & SSF_ICONSONLY) value->fIconsOnly=iconsOnly;
+    if(mask & SSF_AUTOCHECKSELECT) value->fAutoCheckSelect=checkSelect;
+    if(mask & SSF_SHOWINFOTIP) value->fShowInfoTip=infoTips;
     if(mask & (SSF_SHOWALLOBJECTS|SSF_SHOWSUPERHIDDEN)) ++visibilityQueries;
     if(mask & SSF_DOUBLECLICKINWEBVIEW) {++clickQueries; value->fDoubleClickInWebView=singleClick ? 0:-1;}
     if(mask & SSF_SHOWALLOBJECTS) value->fShowAllObjects=showHidden;
@@ -178,7 +184,7 @@ struct Session {
     Session() {enabled=true; highContrast=failApp=failSystem=false; dpi=96; wheel=wheelChars=3;
         activations=fontQueries=fillQueries=0; accentStatus=S_OK; accent=0xFF0078D7;
         themeQueries=systemColorQueries=accentQueries=0;
-        visibilityQueries=clickQueries=0; showHidden=showProtected=singleClick=newWindow=iconsOnly=false;
+        visibilityQueries=clickQueries=0; showHidden=showProtected=singleClick=newWindow=iconsOnly=checkSelect=false; infoTips=true;
         iconUnderline=2; browserUnderline=L"yes";
         window=RGB(255,255,255); text=RGB(0,0,0);
         appBg={255,24,24,24}; appFg={255,240,240,240}; appAccent={255,0x2E,0x7D,0x32};

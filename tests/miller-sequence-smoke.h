@@ -237,6 +237,140 @@ static void TestMillerRegroupTransition(const std::wstring& fixture) {
     Check(s.rowTransitionActive,"grouping a later column did not animate its rows and headings");
     std::cout<<"PASS: grouping a later column animates its layout as the open folder's does\n";
 }
+// Row height and group heading height are the tab's, but every Miller column
+// owns its group sections. Shared by the tests below.
+namespace MillerColumnSections {
+// A later column (root\alpha, column 1) grouped by type, at rest.
+inline void GroupColumn(MillerParity::Pair& pair) {
+    auto& s=pair.nested.state;
+    for(auto& column:s.miller.columns) column.motionStarted={};
+    ShellGroupSpec grouping; grouping.enabled=true; grouping.key=PKEY_ItemTypeText; grouping.ascending=TRUE;
+    // No folder identity: the choice is not saved to Explorer's view state.
+    ApplyMillerArrangement(s,nullptr,pair.Scope(),{SORTCOLUMN{PKEY_ItemNameDisplay,SORT_ASCENDING}},grouping);
+    pair.nested.Settle("the column's grouping did not complete");
+    ColumnBinding bound(s,1,true);
+    StopRowTransition(s);
+    Check(s.grouping.enabled && s.sections.size()>=2,"PRECONDITION: the column has no groups to lay out");
+}
+// Column 1's groups hold their rows at the current metrics: no group starts
+// before the previous one's last row ends, each ends after its last row, the
+// list is at least as tall as its last row (the scroll limit), and the centre
+// of every visible row hit-tests to that row.
+inline void CheckSectionsFollowRows(ViewState& s,const char* change) {
+    Regression::Scope scope(change);
+    ColumnBinding bound(s,1,true);
+    StopRowTransition(s);
+    s.scrollNow=s.scrollTarget=0.f;
+    float bottom=0.f;
+    for(const auto& section:s.sections) {
+        Check(section.documentTop>=bottom-.5f,"a group starts over the previous group's rows");
+        for(int row=section.first;row<section.end;++row) {
+            Check(InlineDirs::Near(DisplayRowHeight(s,row),s.rowPx),"PRECONDITION: a row is not at the tab's height");
+            bottom=std::max(bottom,DocumentRowTop(s,row)+DisplayRowHeight(s,row));
+        }
+        Check(section.documentEnd>=bottom-.5f,"a group ends before its last row");
+    }
+    Check(DocumentHeight(s)>=bottom-.5f,"the column's scroll limit stops before its last row");
+    const float view=float(ViewHeight(s));
+    int tested=0;
+    for(int row=0;row<s.total;++row) {
+        const float centre=DocumentRowTop(s,row)+DisplayRowHeight(s,row)*.5f;
+        if(centre>=view) continue;
+        const auto visual=LayoutRowVisual(s,row,1.f);
+        const int x=int(ListStartX(s)+visual.left+visual.width*.5f);
+        Check(RowFromPoint(s,int(s.headerPx+centre),x)==row,"a tap on a row of a later column missed it");
+        ++tested;
+    }
+    Check(tested>=2,"PRECONDITION: no rows of the column are visible");
+}
+} // namespace MillerColumnSections
+
+// After a zoom (Ctrl+wheel's animated path and a direct-touch pinch), a later
+// grouped column's groups follow the new row height. Sections laid out only
+// for the bound list kept the previous height, so taps missed the rows and
+// the scroll limit stopped at the old end.
+static void TestMillerZoomLaysOutEveryColumn(const std::wstring& fixture) {
+    for(bool pinch : {false,true}) {
+        Regression::Scope scope(pinch ? "direct pinch" : "wheel zoom");
+        MillerParity::Pair pair(fixture,pinch ? L"miller-zoom-pinch" : L"miller-zoom-wheel");
+        auto& s=pair.nested.state;
+        MillerColumnSections::GroupColumn(pair);
+        const float before=s.rowPx;
+        const double target=double(ZoomHeight96(s))*1.8;
+        if(pinch) {
+            // Fingers over column 0 (the strip starts at the client's left).
+            const POINT contact{20,LONG(s.headerPx)+10};
+            Check(MillerColumnAt(s,float(contact.x))==0,"PRECONDITION: the pinch is not over column 0");
+            ApplyManipulationPinch(s,0.f,&contact);
+            ApplyManipulationPinch(s,float(std::log(target/s.touchpadPinchHeight96)),&contact);
+        } else {
+            AnimationClockFixture::Freeze clock;
+            ApplyRowHeight(s,target);
+            AdvanceRowHeight(s,true);
+        }
+        Check(s.rowPx>before*1.5f,"PRECONDITION: the zoom did not grow the rows");
+        MillerColumnSections::CheckSectionsFollowRows(s,"after the zoom");
+    }
+    std::cout<<"PASS: a zoom lays out every Miller column's groups, so taps and scroll limits follow the new rows\n";
+}
+
+// The group heading's height changes without a zoom: a theme's
+// PaintGroupHeading height (the settings message Windhawk's settings change
+// posts) and high contrast, which drops the theme's heading style (the
+// queued system color change). A later grouped column's groups follow the
+// new heading as the open folder's do.
+static void TestMillerHeadingChangeLaysOutEveryColumn(const std::wstring& fixture) {
+    using namespace ThemeRegression;
+    // Listed under the machine's own Shell settings, as the other Miller
+    // parity tests list it; the substitutions start once the column is open.
+    MillerParity::Pair pair(fixture,L"miller-heading-change");
+    OptionEffects::Settings settings;
+    StyleFixture::Session style;
+    auto& s=pair.nested.state;
+    MillerColumnSections::GroupColumn(pair);
+    // Only the heading changes (rows and the spacing below each group stay):
+    // group i moves by i heading differences, and ends after i+1 of them.
+    const auto moved=[&](const auto& change,const char* what) {
+        std::vector<std::pair<float,float>> before;
+        float heading=0.f;
+        {
+            ColumnBinding bound(s,1,true);
+            for(const auto& section:s.sections) before.emplace_back(section.documentTop,section.documentEnd);
+            heading=GroupHeadingHeight(s);
+        }
+        change();
+        ColumnBinding bound(s,1,true);
+        const float delta=GroupHeadingHeight(s)-heading;
+        Check(fabsf(delta)>=1.f,"PRECONDITION: the change did not resize the group heading");
+        Check(s.sections.size()==before.size(),"PRECONDITION: the change regrouped the column");
+        for(size_t g=0;g<before.size();++g) {
+            Regression::Scope scope(std::string(what)+" group="+std::to_string(g));
+            Check(InlineDirs::Near(s.sections[g].documentTop,before[g].first+float(g)*delta),
+                "a group of a later column did not move with the heading");
+            Check(InlineDirs::Near(s.sections[g].documentEnd,before[g].second+float(g+1)*delta),
+                "a group of a later column kept its previous heading's height");
+        }
+        return delta;
+    };
+    const float normal=GroupHeadingHeight(s);
+    const float grown=moved([&] {
+        settings.Set(L"theme",Element(L"PaintGroupHeading",L"height=\"" + std::to_wstring(int(normal*4.f)) + L"px\""));
+        LoadSettings();
+        OverlayProc(s.hwnd,kMsgThemeSettings,0,0);
+    },"theme");
+    Check(grown>0.f,"PRECONDITION: the theme did not grow the group heading");
+    MillerColumnSections::CheckSectionsFollowRows(s,"theme heading height");
+    const float shrunk=moved([&] {
+        StyleFixture::highContrast=true;
+        QueueStyleChange(s,kStyleColors);
+        MSG message{};
+        while(PeekMessageW(&message,nullptr,kMsgStyleChanged,kMsgStyleChanged,PM_REMOVE))
+            OverlayProc(message.hwnd,message.message,message.wParam,message.lParam);
+    },"high contrast");
+    Check(shrunk<0.f,"PRECONDITION: high contrast kept the theme's heading");
+    MillerColumnSections::CheckSectionsFollowRows(s,"high contrast heading");
+    std::cout<<"PASS: a theme or high contrast heading change lays out every Miller column's groups\n";
+}
 // A finger on the Miller strip, delivered as the window's own WM_POINTER
 // messages. Windows' pointer queries for it answer from its latest packet
 // (TouchFixture::contacts), calibrated on a private digitizer.

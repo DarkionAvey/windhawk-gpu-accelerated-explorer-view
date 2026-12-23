@@ -143,9 +143,9 @@ see Verified). Left out of them, on purpose or for later:
   themselves are covered by `inline-dirs-live-clipboard-commands`.
 - Undo after a delete or move: a delete recycles; a move needs the clipboard.
 - Undo after a rename (`inline-dirs-live-parity-undo`, focused only): the
-  folder menu offers "Undo Rename" and invoking it succeeds, but the file is
-  not renamed back within 30 s in the test host (it did pass earlier runs).
-  Cause unknown; probe Ctrl+Z on a nested rename in live Explorer. Windows
+  folder menu offers "Undo Rename" and invoking it renames the file back,
+  nested or not. It failed at times because the Shell has one Undo stack for
+  all processes and another test's rename was on top: it is serial now. Windows
   can also stop recording renames until a restart (native Explorer too):
   `run-regressions.ps1` now checks this first (`--check-shell-undo`) and
   asks for a restart.

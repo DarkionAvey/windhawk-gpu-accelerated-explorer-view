@@ -100,7 +100,7 @@ itself (`Eventually(outcome, 30000)` turns every wrong result into a stall).
 - Assertions never depend on elapsed time; print timings as `PROFILE`.
 
 **Serial only for machine-wide state:** `SERIAL(Regression::InputDesktop |
-Clipboard | SystemSettings | QuietCpu | RecycleBin)`. This is enforced: an
+Clipboard | SystemSettings | QuietCpu | RecycleBin | ShellUndo)`. This is enforced: an
 undeclared claim or an unused declaration fails the test. If a test fails only
 in parallel, find and isolate the shared state; don't declare Serial.
 

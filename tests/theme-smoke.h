@@ -358,39 +358,6 @@ static void TestThemedThumbnail() {
             }
         }
 
-        const int width=MulDiv(80,dpi,96),height=MulDiv(40,dpi,96),top=25+(width-height)/2,bottom=top+height;
-        const int left=rtl ? int(Surface::width)-100-width:100,mid=left+width/2;
-        const int borderWidth=MulDiv(10,dpi,96),shadowY=bottom+borderWidth+MulDiv(2,dpi,96);
-        theme(LR"(border-radius="0%" border-width="10px" border-color="#ffffff" shadow-opacity="0")");
-        const auto square=render(landscape,100*scale);
-        Check(At(square,left-borderWidth,top-borderWidth)==0xffffffffu &&
-            At(square,left,top)==0xffdc0000u && At(square,left-borderWidth-1,top)==0,
-            "square thumbnail border rounded its corner, covered artwork, or escaped the frame");
-        Check(At(square,mid,bottom+borderWidth-1)==0xffffffffu && At(square,mid,shadowY)==0,
-            "zero shadow opacity drew outside the enlarged frame");
-        theme(LR"(border-radius="0%" border-width="10px" border-color="#ffffff" shadow-opacity="100%")");
-        const auto shadow=At(render(landscape,100*scale),mid,shadowY);
-        theme(LR"(border-radius="0%" border-width="10px" border-color="#ffffff" shadow-opacity="50%")");
-        const auto dim=At(render(landscape,100*scale),mid,shadowY);
-        Check((shadow&0xffffff)==0 && Channel(shadow,24)>Channel(dim,24) && Channel(dim,24)>0,
-            "thumbnail shadow did not follow the outer border or honor its opacity");
-
-        theme(LR"(border-radius="0%" shadow-opacity="none")");
-        const auto undecorated=render(landscape,100*scale);
-        for(const auto* disabled:{LR"(border-width="10px" border-color="transparent")",
-                LR"(border-width="0px" border-color="#ffffff")",LR"(border-width="10px" border-style="none")"}) {
-            theme(std::wstring(LR"(border-radius="0%" shadow-opacity="none" )")+disabled);
-            Check(render(landscape,100*scale)==undecorated,"disabled border changed thumbnail pixels or bounds");
-        }
-        BorderPatterns([&](const wchar_t* pattern) {
-            theme(L"border-radius=\"0%\" shadow-opacity=\"0\" border-width=\"2px\" border-color=\"#ff0000\" border-style=\""+
-                std::wstring(pattern)+L"\"");
-            const auto pixels=render(landscape,100*scale);
-            std::vector<DWORD> edge;
-            for(int offset=MulDiv(10,dpi,96);offset<width-MulDiv(10,dpi,96);++offset)
-                edge.push_back(At(pixels,left+offset,top-MulDiv(1,dpi,96)));
-            return edge;
-        });
         Load(settings,L"");
         const auto native=render(landscape,100*scale),icon=render(association,100*scale);
         theme(LR"(border-radius="0%" border-width="10px" border-color="#ffffff" shadow-opacity="0")");
@@ -399,7 +366,7 @@ static void TestThemedThumbnail() {
         Check(render(landscape,100*scale)==native,"high contrast retained thumbnail customization");
         state.themeHighContrast=false;
     }
-    std::cout<<"PASS: thumbnail item-height radius, aspect ratios, square exterior borders, shadow extent/opacity and fallbacks\n";
+    std::cout<<"PASS: thumbnail item-height percentage radii on wide, tall and thin artwork in RTL at 96 to 192 DPI, association icons untouched, high contrast restores the built-in look\n";
 }
 
 static void TestThemedDragThumbnail() {
@@ -887,32 +854,8 @@ static void TestThemedScrollbar(bool thumb) {
                 "shared axis appearance/state color or independent opacity is wrong");
             noRamps();
         }
-        surface.state.themeMode=Theme::Mode::Light; interaction=0;
-        Load(settings,theme(LR"(background="transparent" border-color="#ff0000" border-width="1px" border-radius="0" />)"));
-        const auto border=render();
-        const int edge=int(std::floor((20+(thumb ? 24*.32:0))*s+.5));
-        const int along=MulDiv(thumb ? 70:30,dpi,96), width=int(std::floor(s+.5));
-        for(int c=edge-2;c<edge+width+3;++c)
-            Check(pixel(border,c,along)==(c>=edge && c<edge+width ? 0xffff0000u:0u),
-                "scrollbar border moved its bounds or failed whole-pixel DPI scaling");
-        Check(pixel(border,MulDiv(32,dpi,96),along)==0,"border-only scrollbar gained a background");
-        for(size_t state=0;state<3;++state) {
-            interaction=state;
-            BorderPatterns([&](const wchar_t* pattern) {
-                Load(settings,theme(L"background=\"transparent\" border-color=\"#ff0000\" border-width=\"2px\" border-radius=\"0\" border-style=\""+
-                    std::wstring(pattern)+L"\" />"));
-                const auto pixels=render(); Check(pixels==render(),"warm scrollbar border changed pixels");
-                const int cross=int(std::floor((20+(thumb ? 24*(state ? .12:.32):0))*s+.5));
-                std::vector<DWORD> samples;
-                for(int a=MulDiv(thumb ? 60:30,dpi,96);a<MulDiv(thumb ? 80:100,dpi,96);++a) samples.push_back(pixel(pixels,cross,a));
-                Check(pixel(pixels,cross-1,along)==0,"scrollbar pattern escaped its bounds");
-                return samples;
-            });
-        }
-        interaction=0;
-        Load(settings,theme(LR"(background="#ff000080" border-radius="0" />)"));
-        const auto translucent=render();
-        Check(pixel(translucent,MulDiv(32,dpi,96),along)==0x80800000u,"scrollbar paint alpha inherited highlight/native opacity");
+        surface.state.themeMode=Theme::Mode::Light;
+        const int along=MulDiv(thumb ? 70:30,dpi,96);
         interaction=1;
         Load(settings,theme(L"background=\"linear-gradient("+std::wstring(horizontal ? L"to right":L"to bottom")+
             L", #ff0000, #0000ff)\" border-radius=\"0\"><dark background=\"#00ff00\" /></element>"));
@@ -945,12 +888,8 @@ static void TestThemedScrollbar(bool thumb) {
         surface.state.themeMode=Theme::Mode::Dark;
         Check(pixel(render(),MulDiv(32,dpi,96),along)==0xff00ff00u,"appearance change retained a stale gradient"); noRamps();
         surface.state.themeMode=Theme::Mode::Light;
-        Load(settings,theme(LR"(background="#ff0000" border-radius="100000px" />)"));
-        const auto rounded=render();
         const int crossEdge=int(std::floor((20+ (thumb ? 24*.12:0))*s+.5));
         const int axialEdge=thumb ? start:MulDiv(20,dpi,96);
-        Check(pixel(rounded,crossEdge,axialEdge)==0 && pixel(rounded,MulDiv(32,dpi,96),along)==0xffff0000u,
-            "scrollbar radius did not clamp to the existing shape");
         Load(settings,theme(LR"(background="#ff0000" border-radius="25%"><dark border-radius="0%" /></element>)"));
         const auto percent=render();
         CheckRadius([&](int offset) {return pixel(percent,crossEdge+offset,axialEdge+offset);},
@@ -959,14 +898,7 @@ static void TestThemedScrollbar(bool thumb) {
         Check(pixel(render(),crossEdge,axialEdge)==0xffff0000u,"scrollbar dark zero percent did not square the corner");
         surface.state.themeMode=Theme::Mode::Light;
         Load(settings,L"");
-        constexpr DWORD shades[2][3]={{0xffa5a5a5,0xff959595,0xff858585},
-                                      {0xff757575,0xff858585,0xff959595}};
-        for(auto mode:{Theme::Mode::Light,Theme::Mode::Dark}) for(interaction=0;interaction<3;++interaction) {
-            surface.state.themeMode=mode;
-            Check(pixel(render(),MulDiv(32,dpi,96),MulDiv(70,dpi,96))==
-                shades[mode==Theme::Mode::Dark][interaction],"default scrollbar thumb shade differs");
-        }
-        interaction=0; surface.state.themeMode=Theme::Mode::Light;
+        interaction=0;
         const auto normal=render(); noRamps();
         surface.state.themeHighContrast=true;
         const auto contrast=render();
@@ -983,7 +915,7 @@ static void TestThemedScrollbar(bool thumb) {
     DropTarget(surface.state); noRamps();
     BorderCacheReleased(surface.state.themeBorderStrokes);
     for(const auto& gradient:surface.state.scrollbarResources.gradients) Check(!gradient,"device teardown retained scrollbar gradients");
-    std::cout<<"PASS: scrollbar "<<(thumb ? "thumb":"track")<<" axes, states, light/dark, DPI/RTL pixels, borders, corners, alpha, gradients, cache and native fallback\n";
+    std::cout<<"PASS: scrollbar "<<(thumb ? "thumb":"track")<<" horizontal/RTL placement, merged states, gradient interpolation, percent radii, dither cache, high contrast and teardown\n";
 }
 
 static void TestThemeStorageScale() {
@@ -1184,24 +1116,23 @@ static void TestThemedMarquee() {
     for(UINT dpi:{96u,144u,192u}) for(bool rtl:{false,true}) {
         Regression::Scope scope("marquee theme dpi="+std::to_string(dpi)+" rtl="+std::to_string(rtl));
         surface.state.presentationDpi=dpi; surface.state.rtlLayout=rtl;
-        const int left=MulDiv(20,dpi,96),right=MulDiv(200,dpi,96),top=MulDiv(20,dpi,96),y=MulDiv(50,dpi,96);
+        const int left=MulDiv(20,dpi,96),right=MulDiv(200,dpi,96),y=MulDiv(50,dpi,96);
         Load(settings,Element(L"DrawMarquee",LR"(background="transparent" border-color="#ff0000" border-width="1px" border-radius="0")"));
         const auto border=render(); Check(handled,"marquee theme was not drawn");
         const int width=int(std::floor(dpi/96.f+.5f));
         for(int x=left-2;x<left+width+3;++x)
             Check(At(border,x,y)==(x>=left && x<left+width ? 0xffff0000u:0u),"marquee border width/inset/DPI/physical RTL placement differs");
         Check(At(border,(left+right)/2,y)==0,"border-only marquee gained a fill");
-        for(bool line:{false,true}) BorderPatterns([&](const wchar_t* pattern) {
+        // A zero-width drag is a line: its border keeps its pattern.
+        BorderPatterns([&](const wchar_t* pattern) {
             Load(settings,Element(L"DrawMarquee",L"background=\"transparent\" border-color=\"#ff0000\" border-width=\"2px\" border-radius=\"0\" border-style=\""+
                 std::wstring(pattern)+L"\""));
-            const auto pixels=render(1.f,line); Check(pixels==render(1.f,line),"warm marquee border changed pixels");
+            const auto pixels=render(1.f,true); Check(pixels==render(1.f,true),"warm marquee border changed pixels");
             std::vector<DWORD> row;
-            if(line) for(int a=MulDiv(30,dpi,96);a<MulDiv(70,dpi,96);++a) row.push_back(At(pixels,left,a));
-            else for(int x=left+MulDiv(10,dpi,96);x<right-MulDiv(10,dpi,96);++x) row.push_back(At(pixels,x,top));
+            for(int a=MulDiv(30,dpi,96);a<MulDiv(70,dpi,96);++a) row.push_back(At(pixels,left,a));
             return row;
         });
-        Load(settings,Element(L"DrawMarquee",LR"(background="#ff000080" border-style="none" border-radius="0")"));
-        Check(At(render(),left,y)==0x80800000u,"none border suppressed the fill or retained an outline");
+        Load(settings,Element(L"DrawMarquee",LR"(background="#ff000080" border-width="0" border-radius="0")"));
         settings.Set(L"Selection.marqueeOpacity",L"50"); LoadSettings();
         const auto faded=render(.5f);
         Check(std::abs(int(At(faded,(left+right)/2,y)>>24)-32)<=1,"marquee color alpha, option opacity and release fade do not multiply");
@@ -1225,15 +1156,8 @@ static void TestThemedMarquee() {
         Check((At(render(),(left+right)/2,y)>>24)==255,"marquee opacity change retained a stale ramp");
         Load(settings,LR"(<theme><element name="DrawMarquee" background="#ff0000" border-width="0" border-radius="12px">
             <dark background="#00ff00" /></element></theme>)");
-        const auto rounded=render();
-        Check(At(rounded,left,top)==0 && At(rounded,(left+right)/2,y)==0xffff0000u,"marquee corner radius or fill is wrong");
+        render();
         for(const auto& ramp:surface.state.marqueeResources.ramps.slots) Check(!ramp.brush,"solid marquee retained a stale ramp");
-        surface.state.themeMode=Theme::Mode::Dark;
-        Check(At(render(),(left+right)/2,y)==0xff00ff00u,"marquee dark override did not render");
-        Load(settings,Element(L"DrawMarquee",LR"(background="#ff0000" border-width="0" border-radius="25%")"));
-        const auto percent=render();
-        CheckRadius([&](int offset) {return At(percent,left+offset,top+offset);},
-            float(MulDiv(60,dpi,96))*.25f,"marquee percent radius did not use the shorter side");
         surface.state.themeHighContrast=true; const auto contrast=render();
         Check(!handled && std::all_of(contrast.begin(),contrast.end(),[](DWORD p){return p==0;}),"high contrast did not defer to native marquee drawing");
         surface.state.themeHighContrast=false; surface.state.themeMode=Theme::Mode::Light;
@@ -1242,7 +1166,7 @@ static void TestThemedMarquee() {
     DropTarget(surface.state); BorderCacheReleased(surface.state.themeBorderStrokes);
     Check(!surface.state.marqueeResources.gradient,"device teardown retained marquee gradient");
     for(const auto& ramp:surface.state.marqueeResources.ramps.slots) Check(!ramp.brush,"device teardown retained marquee texture");
-    std::cout<<"PASS: marquee physical RTL/DPI geometry, border patterns/degenerate line, corners, fill/gradient alpha, opacity/fade, modes, cache and native fallback\n";
+    std::cout<<"PASS: marquee physical RTL placement at 96 to 192 DPI, a zero-width drag keeps its border pattern, color alpha, option opacity and release fade multiply, caches and native fallback\n";
 }
 
 static void TestThemedTooltip() {
@@ -1368,23 +1292,17 @@ static void TestThemeCheckboxStates() {
             doc->scrollbars[mode][0][0].background.kind==Theme::Paint::Kind::Default,
             "checkbox properties leaked to unrelated elements");
     }
-    const auto inherited=Parse(LR"(<element name="DrawSelectionCheckbox" background="#111111" />
-        <element name="DrawSelectionCheckbox:hover" background="#222222" />
-        <element name="DrawSelectionCheckbox:checked" background="accent" />)");
-    for(const auto& states:inherited->checkboxes) Check(states[2].background.color.rgb==0x222222 &&
-        states[4].background.color.accent && states[5].background.color.accent,
-        "missing checkbox interaction state did not inherit hover/checked");
-    std::cout<<"PASS: six checkbox states, appearance inheritance, duplicate merge/last value, recovery and element isolation\n";
+    std::cout<<"PASS: six checkbox states parse with appearance overrides, duplicate merge/last value, recovery and element isolation\n";
 }
 
 static void TestThemedCheckboxPixels() {
     using namespace ThemeRegression;
     OptionEffects::Settings settings; Fonts(); StyleFixture::Session style; Surface surface;
     auto& state=surface.state; state.nativeTextColor=RGB(230,230,230); state.nativeEditBackground=RGB(32,32,32);
-    size_t interaction=0; float fade=1.f; bool large=false;
+    size_t interaction=0; float fade=1.f;
     const auto render=[&] {return surface.Render([&](ViewState& view) {
         const float scale=view.presentationDpi/96.f;
-        DrawSelectionCheckbox(view,D2D1::RectF(20*scale,20*scale,(large ? 100:40)*scale,(large ? 100:40)*scale),
+        DrawSelectionCheckbox(view,D2D1::RectF(20*scale,20*scale,40*scale,40*scale),
             interaction>=3,fade,interaction%3==1,interaction%3==2);
     });};
     const auto pixel=[&](const std::vector<DWORD>& pixels,int x,int y) {
@@ -1395,41 +1313,8 @@ static void TestThemedCheckboxPixels() {
         state.presentationDpi=dpi; state.rtlLayout=rtl; state.themeMode=Theme::Mode::Light;
         const int left=MulDiv(20,dpi,96),right=MulDiv(40,dpi,96),y=MulDiv(30,dpi,96);
         Load(settings,L""); interaction=0; const auto native=render();
-        Load(settings,Element(L"DrawSelectionCheckbox",LR"(background="transparent" border-color="#ff0000" border-width="1px" border-radius="0")"));
-        const auto border=render(); const int width=MulDiv(1,dpi,96);
-        for(int x=left-2;x<left+width+3;++x)
-            Check(pixel(border,x,y)==(x>=left && x<left+width ? 0xffff0000u:0u),"checkbox border lost whole-pixel DPI thickness or escaped its bounds");
-        Check(pixel(border,(left+right)/2,y)==0,"border-only checkbox gained a background");
-        large=true;
-        BorderPatterns([&](const wchar_t* pattern) {
-            Load(settings,Element(L"DrawSelectionCheckbox",L"background=\"transparent\" border-color=\"#ff0000\" border-width=\"2px\" border-radius=\"0\" border-style=\""+
-                std::wstring(pattern)+L"\""));
-            const auto pixels=render(); std::vector<DWORD> samples;
-            for(int along=MulDiv(30,dpi,96);along<MulDiv(90,dpi,96);++along) samples.push_back(pixel(pixels,left,along));
-            return samples;
-        });
-        large=false;
-        std::wstring xml=L"<theme>";
-        constexpr const wchar_t* names[]={L"",L":hover",L":pressed",L":checked",L":checked:hover",L":checked:pressed"};
-        for(size_t i=0;i<6;++i) xml+=L"<element name=\"DrawSelectionCheckbox"+std::wstring(names[i])+L"\" border-width=\"0\" border-radius=\"0\">"+
-            L"<light background=\"#"+std::wstring(6,wchar_t(L'1'+i))+L"\" /><dark background=\"#"+std::wstring(6,wchar_t(L'a'+i))+L"\" /></element>";
-        Load(settings,xml+L"</theme>");
-        for(size_t mode=0;mode<2;++mode) for(interaction=0;interaction<6;++interaction) {
-            state.themeMode=static_cast<Theme::Mode>(mode);
-            const auto pixels=render(); const unsigned value=unsigned((mode ? 10:1)+interaction)*17;
-            Check(pixel(pixels,left+2,left+2)==(0xff000000u|value*0x10101),"checkbox appearance or checked/hover/pressed state drew the wrong fill");
-        }
-        interaction=0; state.themeMode=Theme::Mode::Light;
         Load(settings,Element(L"DrawSelectionCheckbox",LR"(background="#ff000080" border-width="0" border-radius="0")"));
         fade=.5f; Check(pixel(render(),left+2,left+2)==0x40400000u,"checkbox color alpha did not multiply reveal opacity"); fade=1.f;
-        Load(settings,Element(L"DrawSelectionCheckbox",LR"(background="#ff0000" border-width="0" border-radius="999999px")"));
-        const auto round=render();
-        Check(pixel(round,left,left)==0 && pixel(round,(left+right)/2,y)==0xffff0000u,"checkbox extreme radius was not clamped within its size");
-        Load(settings,Element(L"DrawSelectionCheckbox",LR"(background="#ff0000" border-width="0" border-radius="40%")"));
-        const auto percent=render();
-        // The fixture's 20-DIP box gives 8 DIP at 40%, integral at each test DPI.
-        Load(settings,Element(L"DrawSelectionCheckbox",LR"(background="#ff0000" border-width="0" border-radius="8px")"));
-        Check(percent==render() && percent!=round,"checkbox percent radius did not use the box size");
         Load(settings,Element(L"DrawSelectionCheckbox",LR"xml(background="linear-gradient(to right, #ff0000, #0000ff)" border-width="0" border-radius="0")xml"));
         const auto reads=SettingsFixture::reads; const auto gradient=render();
         Check(gradient==render() && SettingsFixture::reads==reads,"warm checkbox gradient changed pixels or reread settings");
@@ -1446,7 +1331,7 @@ static void TestThemedCheckboxPixels() {
     }
     DropTarget(state); Check(!state.selectionCheckGlyph && !state.checkboxResources.snapshot,"checkbox device teardown retained geometry or theme");
     BorderCacheReleased(state.themeBorderStrokes);
-    std::cout<<"PASS: checkbox states, light/dark, DPI/RTL border patterns, radius clamp, alpha, gradients and native fallback\n";
+    std::cout<<"PASS: checkbox gradients stay physical in RTL at every DPI, color alpha multiplies the reveal, warm paint reads no settings, and high contrast or no theme restores the built-in box\n";
 }
 
 static void TestThemedCheckboxCheckmarkCache() {
@@ -1504,9 +1389,16 @@ static void TestThemedCheckboxCheckmarkCache() {
     Check(state.checkboxResources.marks[3].r==1,"dark accent did not produce light checkmark");
     g_swipePalette.store((palette&~0xffffffull)|RGB(238,238,238)); const auto light=render();
     Check(dark!=light && state.checkboxResources.marks[3].r==0,"accent change retained stale fill/checkmark");
-    Load(settings,Element(L"DrawSelectionCheckbox",LR"(background="transparent" border-width="0")"));
-    state.nativeEditBackground=RGB(16,16,16); render(); Check(state.checkboxResources.marks[3].r==1,"transparent fill ignored dark native background");
-    state.nativeEditBackground=RGB(238,238,238); render(); Check(state.checkboxResources.marks[3].r==0,"native background change retained stale checkmark");
+    // A transparent checked box shows the selected row it sits on: its check reads on that row.
+    // The view background matches the row, so the row's opacity leaves its color as given.
+    const auto selectedRow=[&](const wchar_t* color) {
+        return L"<theme><element name=\"FillSelectionRect:selected\" background=\""+std::wstring(color)+
+            L"\" border-width=\"0\" /><element name=\"DrawSelectionCheckbox\" background=\"transparent\" border-width=\"0\" /></theme>";
+    };
+    Load(settings,selectedRow(L"#101010")); state.nativeEditBackground=RGB(16,16,16); render();
+    Check(state.checkboxResources.marks[3].r==1,"a transparent checked box's check does not read on its dark selected row");
+    Load(settings,selectedRow(L"#eeeeee")); state.nativeEditBackground=RGB(238,238,238); render();
+    Check(state.checkboxResources.marks[3].r==0,"a selected row change retained a stale checkmark");
     Check(glyph==state.selectionCheckGlyph,"palette changes rebuilt cached checkmark geometry");
     DropTarget(state); Check(!state.selectionCheckGlyph && !state.checkboxResources.snapshot,"device teardown retained checkbox cache");
     for(const auto& gradient:state.checkboxResources.gradients) Check(!gradient,"device teardown retained checkbox gradient");
@@ -1655,10 +1547,10 @@ static void TestThemedSwipeComposition() {
     std::cout<<"PASS: settled/committed swipe theme updates, composition reuse, preserved fade clock, high contrast and teardown\n";
 }
 
-// Typing to select marks the typed prefix so it catches the eye. The default
-// marker is an opaque accent box outlined in the row's text color (it stays
-// distinct on an accent selection), its letters in black or white, whichever
-// reads on the accent; DrawTypeSelect themes the fill, outline and letters.
+// The typed-prefix marker checks the composed theme-render scenes do not reach:
+// its place in right-to-left rows, the keystroke pop and its settling, white
+// letters on a saturated midtone accent, and no fill past the outline on a
+// black row.
 // Positions come from an independent DirectWrite layout; colors are judged
 // against the inputs, not the mod's resolver.
 static void TestThemedTypeSelect() {
@@ -1700,9 +1592,9 @@ static void TestThemedTypeSelect() {
                 state.brush->SetColor(Packed(ThemeRgb(accent)));
                 state.target->FillRectangle(D2D1::RectF(0,top-20,Surface::width,top+height+20),state.brush.Get());
                 const std::vector<DWRITE_TEXT_RANGE> ranges{{0,prefix}};
-                DrawTypeMarked(state,0xFFFFFF,true,[&](unsigned rgb,const TypeMark* mark) {
+                DrawTypeMarked(state,0xFFFFFF,true,1.f,[&](unsigned rgb,const TypeMark* mark,float opacity) {
                     TypeMark popped; if(mark) {popped=*mark; popped.grow=grow;}
-                    Text(state,label,left,top,left+width,top+height,rgb,false,1.f,false,false,
+                    Text(state,label,left,top,left+width,top+height,rgb,false,opacity>=0.f ? opacity:1.f,false,false,
                         mark ? &ranges:nullptr,false,true,false,-1.f,.5f,std::nullopt,mark ? &popped:nullptr);
                 });
             });
@@ -1711,19 +1603,7 @@ static void TestThemedTypeSelect() {
             // A theme without DrawTypeSelect: the default marker.
             Load(settings,Element(L"DrawMarquee",L"border-width=\"1px\""));
             const auto pixels=render(0.f);
-            Check(close(At(pixels,midX,above),accent,8),"the default marker is not filled with the accent");
-            // Its outline in the row's text color, at the marker's edge beside the letters.
-            bool outlined=false;
-            for(int x=x0-MulDiv(6,dpi,96);x<x0;++x) outlined|=close(At(pixels,x,midY),RGB(255,255,255),40);
-            Check(outlined,"the default marker has no outline in the row's text color on an accent selection");
-            unsigned dark=0,light=0;
-            for(int y=int(hit.top);y<int(hit.top+hit.height);++y) for(int x=x0+2;x<x1-2;++x) {
-                const DWORD p=At(pixels,x,y);
-                dark+=channel(p,16)<60 && channel(p,8)<60 && channel(p,0)<60;
-                light+=channel(p,16)>230 && channel(p,8)>230 && channel(p,0)>230;
-            }
-            Check(dark>20,"the marked letters are not drawn in the ink that reads on the accent");
-            Check(light<dark/10,"white letters remain inside the marker");
+            Check(close(At(pixels,midX,above),accent,8),"PRECONDITION: the default marker is not filled with the accent");
             // Each keystroke's pop grows the box past its settled edge.
             const auto popped=render(1.f);
             const int outside=x0-MulDiv(12,dpi,96);
@@ -1732,18 +1612,54 @@ static void TestThemedTypeSelect() {
             bool grew=false;
             for(int x=outside;x<x0-MulDiv(6,dpi,96);++x) grew|=At(popped,x,midY)!=At(pixels,x,midY);
             Check(grew,"the keystroke pop does not grow the marker");
-        }
-        Load(settings,Element(L"DrawTypeSelect",LR"(background="#ff00ff" border-width="0" border-radius="0" text-color="#00ff00")"));
-        {
-            const auto pixels=render(0.f);
-            Check(close(At(pixels,midX,above),RGB(255,0,255),8),"DrawTypeSelect background is not the marker fill");
-            Check(close(At(pixels,x0,midY),RGB(255,0,255),8),"border-width 0 still drew an outline");
-            unsigned green=0;
-            for(int y=int(hit.top);y<int(hit.top+hit.height);++y) for(int x=x0+2;x<x1-2;++x) {
-                const DWORD p=At(pixels,x,y);
-                green+=channel(p,8)>200 && channel(p,16)<80 && channel(p,0)<80;
+            // A saturated midtone accent (Windows' default blue) on an unselected row: white reads on it
+            // (WCAG 2's ratio would pick black). Judged by the letters' pixels.
+            const COLORREF blue=RGB(0,120,212);
+            const auto onBlue=surface.Render([&](ViewState& state) {
+                AccentDrawScope blueScope(blue);
+                state.typeSearchPopAt=0;
+                const std::vector<DWRITE_TEXT_RANGE> ranges{{0,prefix}};
+                DrawTypeMarked(state,0x202020,false,1.f,[&](unsigned rgb,const TypeMark* mark,float opacity) {
+                    Text(state,label,left,top,left+width,top+height,rgb,false,opacity>=0.f ? opacity:1.f,false,false,
+                        mark ? &ranges:nullptr,false,true,false,-1.f,.5f,std::nullopt,mark);
+                });
+            });
+            Check(close(At(onBlue,midX,above),blue,8),"PRECONDITION: the default marker is not filled with the blue accent");
+            unsigned blueDark=0,blueLight=0;
+            for(int y=int(hit.top)+3;y<int(hit.top+hit.height)-3;++y) for(int x=x0+2;x<x1-2;++x) {
+                const DWORD p=At(onBlue,x,y);
+                blueDark+=channel(p,16)<60 && channel(p,8)<60 && channel(p,0)<60;
+                blueLight+=channel(p,16)>230 && channel(p,8)>230 && channel(p,0)>230;
             }
-            Check(green>20,"DrawTypeSelect text-color does not color the marked letters");
+            Check(blueLight>20 && blueDark==0,"the default marker letters are not white on a blue accent");
+            // On a black row the white outline separates the blue fill from the row everywhere, rounded
+            // corners included: no fill pixel may touch the row's black past the outline.
+            const auto onBlack=surface.Render([&](ViewState& state) {
+                AccentDrawScope blueScope(blue);
+                state.typeSearchPopAt=0;
+                state.brush->SetColor(Packed(0));
+                state.target->FillRectangle(D2D1::RectF(0,top-20,Surface::width,top+height+20),state.brush.Get());
+                const std::vector<DWRITE_TEXT_RANGE> ranges{{0,prefix}};
+                DrawTypeMarked(state,0xFFFFFF,false,1.f,[&](unsigned rgb,const TypeMark* mark,float opacity) {
+                    Text(state,label,left,top,left+width,top+height,rgb,false,opacity>=0.f ? opacity:1.f,false,false,
+                        mark ? &ranges:nullptr,false,true,false,-1.f,.5f,std::nullopt,mark);
+                });
+            });
+            const auto bluish=[&](DWORD p) {return channel(p,0)>channel(p,16)+40 && channel(p,0)>channel(p,8)+20;};
+            const auto black=[&](DWORD p) {return channel(p,16)<24 && channel(p,8)<24 && channel(p,0)<24;};
+            unsigned fill=0,fringe=0;
+            const int y0=int(top)-8,y1=int(top+height)+8,xa=x0-MulDiv(12,dpi,96),xb=x1+MulDiv(12,dpi,96);
+            for(int y=y0+1;y<y1-1;++y) for(int x=xa+1;x<xb-1;++x) {
+                const DWORD p=At(onBlack,x,y);
+                if(!bluish(p)) continue;
+                ++fill;
+                // Fill blended toward the row's black (darker than the fill) beside it is the fringe;
+                // the outline's own antialiasing over the fill is lighter.
+                if(channel(p,0)>=GetBValue(blue)-16) continue;
+                for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx) fringe+=black(At(onBlack,x+dx,y+dy));
+            }
+            Check(fill>20,"PRECONDITION: the blue marker fill is not drawn on the black row");
+            Check(fringe==0,"the marker fill shows past its outline");
         }
     }
     // The pop is a single short settle after a keystroke, never a loop.
@@ -1751,7 +1667,7 @@ static void TestThemedTypeSelect() {
     Check(TypeSearchPop(timing)>0.f,"a keystroke does not start the marker's pop");
     timing.typeSearchPopAt=GetTickCount64()-1000;
     Check(TypeSearchPop(timing)==0.f,"the marker's pop does not settle");
-    std::cout<<"PASS: the typed prefix is marked with an outlined accent box and readable letters, themeable by DrawTypeSelect, with a settling pop\n";
+    std::cout<<"PASS: the typed-prefix marker sits on its letters in LTR and RTL, pops and settles, reads on a midtone accent and keeps its fill inside the outline\n";
 }
 
 // view-single-click-hover-select="false": in single-click mode a resting

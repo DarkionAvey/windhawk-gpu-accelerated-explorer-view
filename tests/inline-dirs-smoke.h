@@ -34,14 +34,16 @@ inline std::wstring MakeTree(const std::wstring& fixture,const wchar_t* name) {
 // either lane (a running job is in no queue; received!=request covers it until
 // it publishes), no result waiting, every node listed in its final order, and
 // no re-sort reveal still waiting for the folders' new order.
-inline bool TreeSettled(ViewState& state) {
+// shared: folders other programs write into all the time (the user's Temp
+// folder on the way to a fixture). They are listed; they need not be at rest.
+inline bool TreeSettled(ViewState& state,const std::function<bool(const std::wstring&)>& shared={}) {
     {
         ExclusiveSrwLock lock(state.background->directoryLock);
         if(!state.background->treeJobs.empty() || !state.background->treeSortJobs.empty() ||
            !state.background->treeResults.empty()) return false;
     }
     for(const auto& node:state.inlineTree)
-        if(!node.loaded || node.received!=node.request || node.orderPending) return false;
+        if(!node.loaded || ((node.received!=node.request || node.orderPending) && !(shared && shared(node.path)))) return false;
     return !state.inlineTreeSortRevealPending;
 }
 

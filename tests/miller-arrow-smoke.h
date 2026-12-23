@@ -465,6 +465,8 @@ static void TestMillerOpenFolderClearOfName(const std::wstring& fixture) {
         settings.Set(L"Selection.selectionRadius",L"0");
         settings.Set(L"Selection.filenameOnlySelection",filenameOnly ? L"alwaysOn" : L"alwaysOff");
         settings.Set(L"Appearance.edgeMargin",L"12"); // With square corners: drawn past it, to the edge.
+        // A named face, not Explorer's system font: where the cut name ends must not follow the machine's font.
+        settings.Set(L"Appearance.fontFamily",L"Arial");
         if(rtl) UiLocaleFixture::language=MAKELANGID(LANG_ARABIC,SUBLANG_ARABIC_SAUDI_ARABIA);
         else UiLocaleFixture::language=language.value;
         LoadSettings();

@@ -4,11 +4,34 @@
 - **ADDED** With "Single-click to open an item", themes can stop a resting mouse from selecting items with `view-single-click-hover-select="false"`. See THEMING.md.
 
 - **IMPROVED** Log verbosity 2 no longer writes two Miller lines on every frame.
+- **IMPROVED** Automatic black or white text, such as on the type-to-select box and on themed highlights, is now chosen by how readable each one really is (the APCA contrast method). White is now used on more mid-tone colors where it reads better than black.
+- **IMPROVED** The type-to-select box's outline now matches its letters' automatic color instead of the file name's color, so it stays visible on a selected item.
 
+- **FIXED** A theme's `text-color` for `DrawTypeSelect` now shows exactly that color. On a selected item the letters and the box mixed with the selection color, and the file name's color showed through around the letters.
+- **FIXED** `border-style="dashed"` and `"dotted"` now work on `DrawTypeSelect`; they drew a solid outline before.
+- **FIXED** The type-to-select box no longer shows a light fringe at its outlined corners, and with `border-radius="0"` its corners are square at every display scale.
+- **FIXED** On a themed selection checkbox with a thick border, the checkmark no longer runs over the border.
+- **FIXED** On a see-through themed checkbox, the checkmark is now black or white depending on the selected item behind it. Before, it followed the folder background, so it could be hard to read.
+- **FIXED** A theme's `text-color` for the Details header (`DrawColumnHeader`) now shows exactly that color. Before, it was faded on every column except the sorted one. Without a `text-color`, captions keep their usual soft look.
+- **FIXED** A theme's `text-color` for group headings (`PaintGroupHeading`) now shows exactly that color; it was slightly faded. The automatic heading color is now as strong as other automatic text, so it is a little darker on light backgrounds and a little brighter on dark ones.
+- **FIXED** A thick themed column divider in the Details header was cut in half at the end of the last column. It now shows at its full width.
+- **FIXED** The selection badge of a collapsed group no longer has blurry edges. This was most visible with square corners or a border.
 - **FIXED** At large zoom levels, some folder icons stayed small while the others grew. Windows sometimes sends such a folder's picture with a wide empty border, and the mod now uses the folder's own icon instead.
 - **FIXED** Pinching with two fingers on a touch screen below or beside a few items, such as the drives in This PC, made the items jump off screen instead of growing smoothly.
 - **FIXED** In Miller view, after zooming (pinch or Ctrl+wheel), taps and clicks in columns with groups, such as This PC, now land on the items you see. Before, they followed the item sizes before the zoom, and a selection rectangle could flicker at the old end of the list. Changing the theme, the group heading size or the selection checkboxes had the same problem.
-- **FIXED** Zooming (pinch or Ctrl+wheel) while files were added, removed or changed could leave stripes from the old zoom beside the new ones, so a short list such as This PC showed more stripes than items, and rows overlapped or jumped. Rows that were moving now go straight to their places when the zoom changes.
+- **FIXED** Zooming (pinch or Ctrl+wheel) while files were added, removed or changed could leave stripes from the old zoom beside the new ones, so a short list such as This PC showed more stripes than items, and rows overlapped or jumped. When you pinch, or zoom in Miller view, rows that were moving now go straight to their places.
+- **FIXED** Files added, removed or changed while zooming a list with Ctrl+wheel made the rows on screen jump by a row. The rows now keep their places, and the ones that move glide there.
+- **FIXED** When a file renamed or changed by another program moved far in the sort order, rows near it could fly in from the middle of the list instead of sliding from where they were.
+- **FIXED** Starting a Ctrl+wheel zoom while rows were still sliding made them jump to their places. In Details they now keep sliding through the zoom.
+- **FIXED** While zooming out a list, a row with only its last pixels showing below the header could disappear at once when files changed. It now slides out like the others.
+- **FIXED** On a busy PC, a folder or file icon could show slightly small and blurry until the folder was refreshed. It is now sharp from the start.
+- **FIXED** When files were removed while a list was smoothly scrolling to its end, the scroll could run past the last item and then snap back.
+- **FIXED** A row that was moving out of view could flash into view for a frame when the list was scrolled at the same moment.
+- **FIXED** After Undo of a rename, the restored file could lose its selection, most often on a slow or busy PC. It now stays selected, as in Explorer.
+- **FIXED** In Miller view, when a column's list refreshed while the column was still sliding in, its rows jumped to their new places instead of moving there smoothly.
+- **FIXED** Expanded folder lines no longer show faint dots where one item's row meets the next; lines also end on whole pixels in column view and the drag rectangle's edge.
+- **FIXED** A themed tooltip shadow with a spread now has a crisp edge at every display scale; at 150% it was soft.
+- **FIXED** The swipe Back/Forward bubble no longer has one jagged edge with a thinner border on one side.
 
 ## 1.2.3
 - **IMPROVED** Explorer starts a little faster with the mod on: functions that only write log lines are now looked up only when Log verbosity is on.

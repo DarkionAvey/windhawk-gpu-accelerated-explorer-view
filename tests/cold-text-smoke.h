@@ -1,3 +1,19 @@
+// Text is prepared for a limited time per paint, so how many paints it takes
+// depends on the machine. Every paint must prepare some of it until none waits.
+inline size_t TextMasks(const ViewState& state) {
+    size_t count=0;
+    for(const auto& cache:state.textLayouts) for(const auto& [text,layout]:cache.layouts) count+=layout.rasters.size();
+    return count;
+}
+template<class Draw> void WarmText(const ViewState& state,Draw draw,const char* what) {
+    for(;;) {
+        const size_t before=TextMasks(state);
+        draw();
+        if(!state.textRasterPending) return;
+        Check(TextMasks(state)>before,what);
+    }
+}
+
 // Isolate cold metadata drawing from Shell/worker time. Every cell is already
 // available, but the text/glyph caches start empty, as during a first traversal.
 static void TestColdTextDrawing(HWND frame) {
@@ -38,8 +54,7 @@ static void TestColdTextDrawing(HWND frame) {
     const bool registered=std::any_of(g_activeFrames.begin(),g_activeFrames.end(),[&](const auto& f) { return f.hwnd==state.hwnd; });
     ReleaseSRWLockShared(&g_frameLock);
     Check(registered,"unpaced text deferral had no frame wake to finish missing metadata");
-    for(int n=0;n<100 && state.textRasterPending;++n) Paint(state);
-    Check(!state.textRasterPending,"idle text continuation did not finish without input/provider results");
+    WarmText(state,[&] { Paint(state); },"idle text continuation did not finish without input/provider results");
     state.draggingScrollbar=true;
     for(bool warm : {false,true}) {
         std::vector<double> times;
@@ -59,7 +74,7 @@ static void TestColdTextDrawing(HWND frame) {
         std::cout<<"PROFILE: 793 rows/six populated columns warm="<<warm
             <<" CPU p50="<<times[times.size()/2]<<" p95="<<times[times.size()*95/100]
             <<" max="<<times.back()<<" ms text="<<hits<<"/"<<misses<<std::endl;
-        if(warm) Check(!state.textRasterPending,"metadata raster preparation did not settle while the thumb remained held");
+        if(warm) WarmText(state,[&] { Paint(state); },"metadata raster preparation did not settle while the thumb remained held");
     }
     state.frameProfile.recording=false;
     state.swapChain=std::move(swap);

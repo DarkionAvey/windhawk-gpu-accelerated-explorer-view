@@ -6235,6 +6235,11 @@ struct ViewState : FolderModel {
     ULONGLONG nativeSelectionWarmUntil = 0;
     int nativeSelectionObservedCount = -1;
     std::vector<std::wstring> nativeSelectionObservedPaths;
+    // Selected items a listing no longer had (renamed or deleted by another
+    // program, or by Undo). The Shell reports such a change after the file
+    // system does, and until then Explorer's view keeps the item selected
+    // under its old name: its selection is read once the report is in.
+    std::vector<std::wstring> nativeSelectionLeftPaths;
     // A native Select All can involve hundreds of thousands of items. Never
     // materialize their Shell objects/paths on Explorer's STA. Only promote it
     // to GPU when native and GPU row counts prove both lists are identical.
@@ -8304,20 +8309,23 @@ float CurrentRowProgress(const ViewState& state) {
 // A row or heading moves at most one view's height: past that its one end is
 // out of sight, and a longer way only makes it race through the view (a row
 // from far away would show on the last frame alone, as a jump). The end on
-// screen is kept. `oldTop` is the place in the window when the motion started.
+// screen is kept. `oldTop` is the place in the window when the motion started,
+// `oldHeight` the height drawn there: during a zoom not the list's row height,
+// and a row whose last pixels still show below the header counts as in view.
 // Both ends are judged in the view as it was then, and the way found scrolls
 // with the document: a scroll during the motion moves the row, but never
-// changes which end is kept (that change would make the row jump).
-void LimitRowTravel(const ViewState& state, float oldTop, float& from, float& to) {
+// changes which end is kept (that change would make the row jump). `travel`
+// is the whole way, the same on every frame of the motion (RowTravel): taken
+// from the scrolled ends, its rounding changes with the scroll, and an end
+// exactly at an edge of the view would count as in view on some frames only.
+void LimitRowTravel(const ViewState& state, float oldTop, float oldHeight, float travel, float& from, float& to) {
     if (state.zoomLayoutTransition) return; // The viewport itself moves there.
     RECT client{};
     ViewClientRect(state, &client);
     const float bottom = static_cast<float>(client.bottom);
     const float limit = std::max(0.f, bottom - state.headerPx) + state.rowPx;
-    const float travel = to - from;
-    const float scrolled = from - oldTop;
-    const float end = to - scrolled;
-    const bool startShown = oldTop + state.rowPx > state.headerPx && oldTop < bottom;
+    const float end = oldTop + travel;
+    const bool startShown = oldTop + oldHeight > state.headerPx && oldTop < bottom;
     const bool endShown = end + state.rowPx > state.headerPx && end < bottom;
     // Out of view at both ends: it does not move through the view.
     if (!startShown && !endShown) {
@@ -8325,12 +8333,21 @@ void LimitRowTravel(const ViewState& state, float oldTop, float& from, float& to
         return;
     }
     if (fabsf(travel) <= limit) return;
-    // The nearer end stays out of the view as it is now (a scroll during the
+    // The nearer end stays out of the view as it was then (a scroll during the
     // motion can bring one view's length back into it): past the edge it
     // leaves by, or the row would stop in view and then jump to its place.
-    const float before = state.headerPx - state.rowPx;
+    // The edges are those of the view when the motion started, like both ends:
+    // the moved end is placed there and then scrolls with the document. Placed
+    // against the window's edges as they are now, it would stay pinned to the
+    // window while the list scrolls, and the row would race through the view.
+    const float before = state.headerPx - (startShown ? state.rowPx : std::max(state.rowPx, oldHeight));
     if (startShown) to = travel > 0.f ? std::max(from + limit, bottom) : std::min(from - limit, before);
     else from = travel > 0.f ? std::min(to - limit, before) : std::max(to + limit, bottom);
+}
+// The way of a row or heading from `oldTop`, where the motion started, to its
+// place in the document, in the view the motion started in.
+float RowTravel(const ViewState& state, float oldTop, float documentTop) {
+    return state.headerPx + documentTop - state.rowTransitionOldScroll - oldTop;
 }
 RowVisual LayoutGroupHeader(const ViewState& state, size_t section, float progress,
                             bool sticky = true) {
@@ -8343,7 +8360,9 @@ RowVisual LayoutGroupHeader(const ViewState& state, size_t section, float progre
             [](const GroupHeaderMotion& motion, int id) { return motion.sectionIndex < id; });
         if (it != state.groupHeaderMotion.end() && it->sectionIndex == static_cast<int>(section)) {
             float from = it->oldTop - RowTransitionScrollDelta(state);
-            LimitRowTravel(state, it->continued ? it->shownTop : it->oldTop, from, visual.top);
+            LimitRowTravel(state, it->continued ? it->shownTop : it->oldTop,
+                it->oldHeight >= 0.f ? it->oldHeight : visual.height,
+                RowTravel(state, it->oldTop, state.sections[section].documentTop), from, visual.top);
             visual.top = from + (visual.top - from) * progress;
             if(it->oldHeight>=0.f) {
                 visual.height=it->oldHeight+(visual.height-it->oldHeight)*progress;
@@ -8465,6 +8484,11 @@ void ClearPostDeletionCaret(ViewState& state) {
 void StopRowTransition(ViewState& state);
 bool AdvanceRowHeight(ViewState& state, bool finish = false);
 void StopHoverAnimation(ViewState& state);
+// The item a running list zoom keeps at the view's center.
+struct ZoomAnchorItem { std::wstring path; float within = 0.f; int index = -1; };
+ZoomAnchorItem CaptureZoomAnchorItem(const ViewState& state);
+void FollowZoomAnchorItem(ViewState& state, const ZoomAnchorItem& item);
+bool ListZoomAnimating(const ViewState& state);
 
 // Miller columns' own lists (each pane), and columns still entering. A bound
 // pane's fields are in the state, checked by the callers themselves.
@@ -8959,12 +8983,14 @@ void StopTouch(ViewState& state) {
     if (feedback) Redraw(state); // Retire the preview on the independent render owner too.
 }
 void SetTouchHotItem(ViewState& state, int row);
-void ResetMouseGestureForNavigation(ViewState& state) {
+// inPlace: the same folder listed again (its rows refreshed). A list zoom
+// then goes on: the listing follows it instead of ending it.
+void ResetMouseGestureForNavigation(ViewState& state, bool inPlace = false) {
     StopShellDropAutoscroll(state);
     SetTouchHotItem(state, -1); // A new listing starts without a touched item.
     StopTouch(state);
     CancelNativeSelectionPreparation(state);
-    AdvanceRowHeight(state, true);
+    if (!inPlace || !ListZoomAnimating(state)) AdvanceRowHeight(state, true);
     StopSelectionFade(state);
     StopHoverAnimation(state);
     ItemTipHoverMoved(state, -1);
@@ -9048,6 +9074,11 @@ public:
         DIRECTMANIPULATION_STATUS previous) override {
         WindowCallbackGuard callback;
         if (current == previous) return S_OK;
+        // Every transition, so a gesture that restarts mid-swipe (INERTIA and
+        // RUNNING flipping while the fingers stay down) shows in the log.
+        if (DiagnosticsEnabled())
+            ModLog(L"[GPU touchpad] status %d -> %d active=%d resetting=%d x=%.2f y=%.2f",
+                int(previous), int(current), int(active_), int(resettingTransform_), lastX_, lastY_);
         // ZoomToRect can emit RUNNING/READY notifications as it restores the
         // identity transform. Do not treat those as user contacts.
         if (resettingTransform_) {
@@ -10262,15 +10293,43 @@ double ColorContrast(COLORREF a, COLORREF b) {
     return (std::max(x, y) + .05) / (std::min(x, y) + .05);
 }
 
+// Perceptual lightness contrast (APCA-W3 0.0.98G-4g, the WCAG 3 draft model,
+// constants from its public reference implementation). Positive is dark text
+// on a light surface, negative light text on a dark one; |Lc| ranks legibility.
+// The WCAG 2 ratio overrates black on saturated midtones (blues, purples,
+// reds), where white reads better; APCA's polarity-aware curves do not.
+double ApcaContrast(COLORREF text, COLORREF surface) {
+    const auto screen = [](COLORREF color) {
+        const auto channel = [](BYTE value) { return std::pow(value / 255., 2.4); };
+        double y = .2126729 * channel(GetRValue(color)) + .7151522 * channel(GetGValue(color)) +
+            .0721750 * channel(GetBValue(color));
+        if (y < .022) y += std::pow(.022 - y, 1.414); // Soft clamp near black.
+        return y;
+    };
+    const double yText = screen(text), ySurface = screen(surface);
+    if (std::abs(ySurface - yText) < .0005) return 0.;
+    if (ySurface > yText) {
+        const double sapc = (std::pow(ySurface, .56) - std::pow(yText, .57)) * 1.14;
+        return sapc < .1 ? 0. : (sapc - .027) * 100.;
+    }
+    const double sapc = (std::pow(ySurface, .65) - std::pow(yText, .62)) * 1.14;
+    return sapc > -.1 ? 0. : (sapc + .027) * 100.;
+}
+// Black or white, whichever APCA rates more legible on an opaque surface.
+COLORREF PolarityForeground(COLORREF surface) {
+    return std::abs(ApcaContrast(RGB(255,255,255), surface)) >= std::abs(ApcaContrast(RGB(0,0,0), surface)) ?
+        RGB(255,255,255) : RGB(0,0,0);
+}
+
 // Only use this on an opaque surface we paint ourselves (the status button).
 // Explorer's inherited background cannot be inferred from a theme fill or the
 // app palette, so neither may veto a successful native text-color lookup.
 COLORREF ReadableForeground(COLORREF background, std::initializer_list<COLORREF> candidates) {
     if (!ValidRgb(background)) background = RGB(255,255,255);
     for (const auto color : candidates)
-        if (ValidRgb(color) && ColorContrast(color, background) >= 2.) return color;
-    return ColorContrast(RGB(0,0,0), background) >= ColorContrast(RGB(255,255,255), background) ?
-        RGB(0,0,0) : RGB(255,255,255);
+        // A native candidate is kept from APCA Lc 30, the model's stated minimum for any text.
+        if (ValidRgb(color) && std::abs(ApcaContrast(color, background)) >= 30.) return color;
+    return PolarityForeground(background);
 }
 
 D2D1_COLOR_F Packed(unsigned rgb, float alpha = 1.f) {
@@ -10298,9 +10357,10 @@ bool ReadSystemAccent(COLORREF& accent) {
     return true;
 }
 
-// Find the least opaque ink
+// Find the least opaque ink (an APCA lightness contrast |Lc|: 60 is the
+// content-text level its author pairs with WCAG 2 4.5:1, 75 with 7:1, 45 with 3:1)
 // that meets the requested contrast against the resting surface.
-ContrastPalette::Ink ContrastInk(COLORREF surface,double ratio=4.5,unsigned steps=255,
+ContrastPalette::Ink ContrastInk(COLORREF surface,double lightness=60.,unsigned steps=255,
                                  std::optional<COLORREF> foreground=std::nullopt) {
     const unsigned ink=foreground ? *foreground : ReadableForeground(surface,{});
     unsigned low=0,high=steps;
@@ -10309,7 +10369,7 @@ ContrastPalette::Ink ContrastInk(COLORREF surface,double ratio=4.5,unsigned step
         const auto channel=[&](BYTE under,BYTE over) { return (under*(steps-mid)+over*mid)/steps; };
         const auto blended=RGB(channel(GetRValue(surface),GetRValue(ink)),channel(GetGValue(surface),GetGValue(ink)),
             channel(GetBValue(surface),GetBValue(ink)));
-        if(ColorContrast(blended,surface)>=ratio) high=mid; else low=mid+1;
+        if(std::abs(ApcaContrast(blended,surface))>=lightness) high=mid; else low=mid+1;
     }
     // If the target is unreachable, the search saturates at full opacity.
     return {ink,float(high)/steps};
@@ -10545,15 +10605,13 @@ std::shared_ptr<const ContrastPalette> ResolveContrastPalette(const PaletteReque
     palette->surfaceRevision=job.revision;
     palette->theme=job.theme;
     const auto addTextSurface=[&](const Theme::SurfaceStyle* style,COLORREF surface) {
-        // Prefer light text on midtone fills when it meets the polarity cutoff.
-        // The separate contrast targets still control how opaque the ink is.
-        constexpr double lightTextCutoff=3.8;
-        const COLORREF foreground=ColorContrast(RGB(255,255,255),surface)>=lightTextCutoff ?
-            RGB(255,255,255) : RGB(0,0,0);
-        auto ink=ContrastInk(surface,7.,255,foreground);
+        // The perceptual polarity picks black or white; the separate contrast
+        // targets still control how opaque the ink is.
+        const COLORREF foreground=PolarityForeground(surface);
+        auto ink=ContrastInk(surface,75.,255,foreground);
         // Preserve the softened look, including when neither target is attainable.
         ink.alpha=std::min(ink.alpha,.98f);
-        ink.minimumAlpha=std::min(ink.alpha,ContrastInk(surface,4.5,255,foreground).alpha);
+        ink.minimumAlpha=std::min(ink.alpha,ContrastInk(surface,60.,255,foreground).alpha);
         palette->foregrounds.emplace(style,ink);
     };
     const auto& opacity=job.opacity;
@@ -10584,16 +10642,24 @@ std::shared_ptr<const ContrastPalette> ResolveContrastPalette(const PaletteReque
             composite(state.background->background,selectionColor,state.opacity,job.background) : job.background);
     }
     if(job.theme) {
-        const auto addMark=[&](const Theme::SurfaceStyle& style,bool unchecked=false) {
+        // `base` is what a translucent surface is composed over.
+        const auto addMark=[&](const Theme::SurfaceStyle& style,bool unchecked=false,COLORREF base=CLR_INVALID) {
             const bool plain=unchecked && style.background.kind==Theme::Paint::Kind::Default;
             auto ink=ContrastInk(composite(style.background,plain ? job.foreground : accent,
-                plain ? .08f : 1.f,job.background),3.,100);
+                plain ? .08f : 1.f,base==CLR_INVALID ? job.background : base),45.,100);
             ink.alpha=std::min(.95f,ink.alpha);
             palette->foregrounds.emplace(&style,ink);
         };
         if(job.theme->checkboxEnabled[mode]) {
+            // A checked box sits on its selected row (hovered or pressed: selected
+            // and hovered), so its check is read against that row's highlight.
+            const auto row=[&](Theme::Highlight kind) {
+                const size_t i=static_cast<size_t>(kind);
+                return composite(highlights[i].background,selectionColor,opacity[i],job.background);
+            };
+            const COLORREF selectedRow=row(Theme::Highlight::Selected), hotRow=row(Theme::Highlight::SelectedHover);
             const auto& styles=job.theme->checkboxes[mode];
-            for(size_t i=0;i<styles.size();++i) addMark(styles[i],i<3);
+            for(size_t i=0;i<styles.size();++i) addMark(styles[i],i<3,i==3 ? selectedRow : i>3 ? hotRow : CLR_INVALID);
         }
         if(job.theme->elements.contains(L"PaintGroupBadge")) addMark(job.theme->groupBadges[mode][0]);
         if(job.theme->elements.contains(L"DrawSwipeIndicator")) addMark(job.theme->swipeIndicators[mode][0]);
@@ -11636,8 +11702,19 @@ DWORD WINAPI IconWorkerProc(LPVOID context) {
                 pixels = DecodeShellIcon(factory.Get(), firstIcon.get(), &decodeResult, job.pixelSize, true);
             }
             if (memoryReady && !pixels.Ready() && !job.useAttributes && IconJobCurrent(work, job)) {
+                // The Shell's image list has no icon yet (cold). The factory's
+                // icon stays for good, so it is the list's artwork: asked for at
+                // the list's size and trimmed alike, never a padded, softer copy.
                 auto fallback=job; fallback.allowThumbnail=false;
-                pixels = LoadShellItemIcon(factory.Get(), fallback, lane, &decodeResult);
+                ComPtr<IImageList> images;
+                int width=0,height=0;
+                if (SUCCEEDED(ShellImageListForSize(job.pixelSize, images)) &&
+                    SUCCEEDED(images->GetIconSize(&width,&height)) && width>0 && height>0)
+                    fallback.pixelSize=std::max(job.pixelSize,UINT(std::max(width,height)));
+                pixels = FitShellIconPixels(LoadShellItemIcon(factory.Get(), fallback, lane, &decodeResult));
+                if (g_perf.load(std::memory_order_relaxed))
+                    ModLog(L"[GPU icons] no image-list icon; using the image factory at %u px path=%s",
+                        fallback.pixelSize, job.path.c_str());
             }
         }
         IconResult result{job.hwnd, job.token, job.key, job.requestId, std::move(pixels), job.useAttributes,
@@ -19672,6 +19749,7 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
     // not shift what the user is looking at.
     // The folder expanded last, while in view, keeps its place instead: what
     // the user is working in never moves for a change elsewhere or inside it.
+    const ZoomAnchorItem zoomAnchor = CaptureZoomAnchorItem(state);
     int topOld = state.total > 0 ? RowAtDocument(state, state.scrollNow) : -1;
     if (const int last = InlineTreeLastExpandedRow(state); last >= 0 && state.rowPx > 0.f) {
         const float top = DocumentRowTop(state, last);
@@ -19831,6 +19909,9 @@ void RegraftInlineTree(ViewState& state, bool present = true) {
             state.scrollNow += shift; state.scrollTarget += shift;
         }
     }
+    // A list zoom in progress sets the scroll on every frame: it follows its
+    // own center item instead.
+    if (!sortReveal) FollowZoomAnchorItem(state, zoomAnchor);
     if (sortReveal) RevealAfterSort(state);
     if (!state.millerReturnAnchor.empty() && InlineTreeLayout(state)) {
         int row = childRowByPath(state.millerReturnAnchor);
@@ -20506,13 +20587,12 @@ void FillMillerPane(ViewState& state, ListPane& pane, ViewState::InlineTreeNode&
     // A re-listing of the folder this column already shows (its sort or
     // grouping changed, its contents changed) moves the presented rows and
     // headings as the open folder's own listing commit does; a column's
-    // first listing arrives inside its shared-axis entrance instead. Only the
-    // entrance (a sliding, fading column) carries the rows: a column that
-    // only changes width (fitted to its names) still moves them.
-    const bool entering = column < state.miller.columns.size() && state.miller.columns[column].motion.Slides() &&
-        MillerColumnProgress(state, column) < 1.f;
+    // first listing arrives inside its shared-axis entrance instead (it has
+    // no rows on screen to move). A re-listing while the column still slides
+    // in moves its rows too: they are already on screen, and the rows' motion
+    // is drawn inside the moving column.
     const bool relist = pane.folder == node.path && pane.listingLoaded && state.total > 0 &&
-        state.visible && !state.startupAnimationsSuppressed && g_smooth.load(std::memory_order_relaxed) && !entering;
+        state.visible && !state.startupAnimationsSuppressed && g_smooth.load(std::memory_order_relaxed);
     std::vector<CapturedRow> oldViewport;
     std::vector<CapturedGroupHeader> oldHeaders;
     const float oldRowPx = state.rowPx;
@@ -21830,6 +21910,7 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
                 oldViewport.push_back(std::move(old));
         }
     }
+    const ZoomAnchorItem zoomAnchor = CaptureZoomAnchorItem(state);
     StopKeyboardSelectionAnimation(state);
     StopRowTransition(state);
     // Growing prefixes retain the exact same enumeration indices. A completed
@@ -21840,7 +21921,7 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
     // another program made) is read again once these rows are in: the reset
     // below cancels it, and nothing else would bring it back.
     const bool importReading = state.pendingNativeSelection && state.pendingNativeSelectionImport;
-    if (!stablePreviewAppend) ResetMouseGestureForNavigation(state);
+    if (!stablePreviewAppend) ResetMouseGestureForNavigation(state, restoreViewport);
     if (importReading && !state.pendingNativeSelection) {
         state.nativeSelectionDirty = true;
         state.nativeSelectionSignalView = state.nativeHwnd;
@@ -21908,6 +21989,13 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
         if (!focused.empty() && state.selected < 0)
             state.selected = GpuRowForNativePath(state, focused);
     }
+    if (!restoreViewport) state.nativeSelectionLeftPaths.clear(); // Another folder.
+    else if (complete && error == ERROR_SUCCESS && selectedPaths.size() <= kMaxDirectNativeSelectionItems)
+        for (const auto& path : selectedPaths)
+            if (GpuRowForNativePath(state, path) < 0 && state.nativeSelectionLeftPaths.size() < kMaxDirectNativeSelectionItems &&
+                std::find(state.nativeSelectionLeftPaths.begin(), state.nativeSelectionLeftPaths.end(), path) ==
+                    state.nativeSelectionLeftPaths.end())
+                state.nativeSelectionLeftPaths.push_back(path);
     // Remember the former focus through Delete AND Undo. The ordinary
     // refresh may not contain any selected row at all, but that must not
     // erase the keyboard caret left by the deletion.
@@ -21957,7 +22045,10 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
         // folder expanded last, else the new first row. No old top-row/path
         // anchor is valid across a sort.
         RevealAfterSort(state, firstSelectedAfterSort);
-    } else if (complete && restoreViewport && sortRevealIndex < 0 && state.lastFolderToReveal.empty()) {
+    } else if (complete && restoreViewport && sortRevealIndex < 0 && state.lastFolderToReveal.empty() &&
+        // A list zoom in progress owns the scroll (it follows its center item,
+        // below); setting the scroll here would end the zoom at once.
+        !ListZoomAnimating(state)) {
         // The rows in view stay where they are. A scroll that has not moved
         // the view yet (a smooth wheel scroll, the reveal of a selection
         // Explorer made, both just asked for) goes on to its own target,
@@ -22021,15 +22112,36 @@ bool ApplyDirectoryNames(ViewState& state, std::vector<Entry>&& incoming,
         const float target = RevealScrollTarget(state, sortRevealIndex, state.scrollTarget);
         if (fabsf(target - state.scrollNow) > float(ViewHeight(state))) SetScrollImmediate(state, target);
     }
+    // A list zoom in progress stays on the item at its center (it sets the
+    // scroll on every frame; a scroll anchored above would not last).
+    if (!sortChanged) FollowZoomAnchorItem(state, zoomAnchor);
     if (!instantInteraction && complete && error == ERROR_SUCCESS && state.loaded &&
         SameSort(state.displayedSort, state.sort)) {
         // Rows that go far, or a view that went elsewhere with them (a sort
         // reveals its first row): each row moves from its own old place.
         bool farMoves = !oldViewport.empty() && CompleteRowCaptures(state, oldViewport, before);
         farMoves |= !oldViewport.empty() && (!viewportUnmoved || fabsf(state.scrollNow - before.scroll) >= .5f);
-        if (groupingChanged || !state.sections.empty() || !oldHeaders.empty() || farMoves)
+        // A row that moved by more than the rows added and removed explain (a
+        // rename or a new size re-sorted it) says nothing of where the rows
+        // it passed were: the dense motion would place them from it. Each row
+        // then moves from its own old place.
+        if (!farMoves && !oldViewport.empty()) {
+            int removed = 0;
+            for (const auto& capture : oldViewport) removed += capture.newIndex < 0 && capture.oldIndex >= 0;
+            const int added = std::max(0, state.total - oldTotal + removed);
+            farMoves = std::any_of(oldViewport.begin(), oldViewport.end(), [&](const CapturedRow& capture) {
+                return capture.oldIndex >= 0 && capture.newIndex >= 0 && abs(capture.newIndex - capture.oldIndex) > added + removed;
+            });
+        }
+        // The captured rows of an in-place refresh were read where they are
+        // drawn (above). A list zoom running, or one that changed the row
+        // height since the request, moves them from there: a presented motion,
+        // whatever the old row height. A navigation's listing never does.
+        const bool presentedRows = restoreViewport && !oldViewport.empty() && !state.gridView &&
+            (ListZoomAnimating(state) || oldRowPx != state.rowPx);
+        if (groupingChanged || !state.sections.empty() || !oldHeaders.empty() || farMoves || presentedRows)
             StartGroupingTransition(state, std::move(oldViewport),
-                std::move(oldHeaders), oldRowPx);
+                std::move(oldHeaders), oldRowPx, false, presentedRows);
         else if (viewportUnmoved)
             StartRowTransition(state, std::move(oldViewport), oldTotal,
                                oldRowPx, oldScroll);
@@ -23246,14 +23358,60 @@ float MaxScrollPx(ViewState& state) {
     }
     return destination;
 }
+// Every row and ghost of a running row motion, where it is drawn now: a new
+// motion over the same rows starts from there.
+std::vector<CapturedRow> CapturePresentedMotion(ViewState& state, float progress) {
+    std::vector<CapturedRow> captures;
+    for (int i : PresentedRows(state)) {
+        if (i < 0 || i >= state.total) continue;
+        CapturedRow capture;
+        capture.oldIndex = capture.newIndex = i;
+        const RowVisual visual = LayoutRowVisual(state, i, progress);
+        capture.oldTop = visual.top;
+        capture.oldLeft = visual.left;
+        capture.oldWidth = visual.width;
+        capture.oldHeight = visual.height;
+        capture.oldOpacity = visual.opacity;
+        CaptureItemMorph(state, visual, capture);
+        capture.entry = state.entries[size_t(i)];
+        CaptureRowContext(state, i, capture);
+        capture.selected = ModelSelected(state, i);
+        captures.push_back(std::move(capture));
+    }
+    // Ghosts of left rows go on fading from where they are drawn.
+    for (auto ghost : state.disappearingRows) {
+        ghost.oldTop -= RowTransitionScrollDelta(state);
+        ghost.oldHeight *= 1.f - progress;
+        ghost.oldOpacity *= 1.f - progress;
+        ghost.oldIndex = ghost.newIndex = -1;
+        if (ghost.oldHeight > .1f && ghost.oldOpacity > .001f) captures.push_back(std::move(ghost));
+    }
+    return captures;
+}
+void StopScrollAnimation(ViewState& state);
 void ClampScroll(ViewState& state) {
     const float limit = MaxScrollPx(state);
     if (state.scrollTarget>limit || state.scrollNow>limit || state.scrollTarget<0 || state.scrollNow<0)
         PipelineEvent(*state.background,{.operation=L"scroll.clamp[pos,target,limit]",.a=PipelineFlags(state),
             .v={state.scrollNow,state.scrollTarget,limit}});
+    const float wanted = state.scrollTarget;
     state.scrollTarget = std::clamp(state.scrollTarget, 0.f, limit);
     const float before = state.scrollNow;
     state.scrollNow = std::clamp(state.scrollNow, 0.f, limit);
+    // A smooth scroll still running goes on from here to the new end, on its
+    // own clock: its old curve would carry the view past the end of the list,
+    // then snap back.
+    if (state.animationActive && (state.scrollTarget != wanted || state.scrollNow != before)) {
+        const float done = state.smoothDelta != 0.f ? (before - state.smoothStart) / state.smoothDelta : 1.f;
+        const float left = state.scrollTarget - state.scrollNow;
+        if (done >= .999f || fabsf(left) < .35f) {
+            state.scrollNow = state.scrollTarget;
+            StopScrollAnimation(state);
+        } else {
+            state.smoothDelta = left / (1.f - done);
+            state.smoothStart = state.scrollTarget - state.smoothDelta;
+        }
+    }
     // The list became shorter during a row motion (an item left the end):
     // the view moves by itself. The motion starts again from where every row,
     // ghost and heading is drawn now, so nothing on screen moves with the
@@ -23265,32 +23423,8 @@ void ClampScroll(ViewState& state) {
         state.scrollNow = before; // As drawn.
         const float progress = CurrentRowProgress(state);
         if (progress < 1.f) {
-            std::vector<CapturedRow> captures;
+            auto captures = CapturePresentedMotion(state, progress);
             auto headers = CaptureVisibleGroupHeaders(state, progress);
-            for (int i : PresentedRows(state)) {
-                if (i < 0 || i >= state.total) continue;
-                CapturedRow capture;
-                capture.oldIndex = capture.newIndex = i;
-                const RowVisual visual = LayoutRowVisual(state, i, progress);
-                capture.oldTop = visual.top;
-                capture.oldLeft = visual.left;
-                capture.oldWidth = visual.width;
-                capture.oldHeight = visual.height;
-                capture.oldOpacity = visual.opacity;
-                CaptureItemMorph(state, visual, capture);
-                capture.entry = state.entries[size_t(i)];
-                CaptureRowContext(state, i, capture);
-                capture.selected = ModelSelected(state, i);
-                captures.push_back(std::move(capture));
-            }
-            // Ghosts of left rows go on fading from where they are drawn.
-            for (auto ghost : state.disappearingRows) {
-                ghost.oldTop -= RowTransitionScrollDelta(state);
-                ghost.oldHeight *= 1.f - progress;
-                ghost.oldOpacity *= 1.f - progress;
-                ghost.oldIndex = ghost.newIndex = -1;
-                if (ghost.oldHeight > .1f && ghost.oldOpacity > .001f) captures.push_back(std::move(ghost));
-            }
             state.scrollNow = clamped;
             StartGroupingTransition(state, std::move(captures), std::move(headers), state.rowPx, false, true);
         }
@@ -23358,8 +23492,11 @@ void StartRowTransition(ViewState& state, std::vector<CapturedRow>&& captures,
     PipelineScope scopeTiming(state.background, L"rows.transition", state.total);
     const bool shaped = std::any_of(captures.begin(),captures.end(),
         [](const CapturedRow& capture) { return capture.shaped; });
-    if (state.gridView || shaped) {
-        StartGroupingTransition(state, std::move(captures), {}, oldRowPx,false,shaped);
+    // During a list zoom the rows go from where they are drawn to places that
+    // keep changing with the row height: a presented, live-geometry motion.
+    const bool zooming = ListZoomAnimating(state);
+    if (state.gridView || shaped || zooming) {
+        StartGroupingTransition(state, std::move(captures), {}, oldRowPx,false,shaped || zooming);
         return;
     }
     StopSelectionFade(state);
@@ -23478,7 +23615,12 @@ void StartGroupingTransition(ViewState& state,
     // Zoom and reflow captures are presented visuals of the same items, so
     // their row height may differ and cells leaving the viewport keep moving.
     const bool presented = zoomLayout || reflow;
-    if (state.startupAnimationsSuppressed || (state.zoomAnimating && !zoomLayout) || !state.loaded || !state.visible || !state.inScope ||
+    // A list zoom only changes the row metrics: a presented motion keeps
+    // moving through it (StopMotionAtOldRowHeight keeps it), toward the
+    // places the zoom gives the rows on every frame.
+    const bool throughListZoom = reflow && ListZoomAnimating(state);
+    if (state.startupAnimationsSuppressed || (state.zoomAnimating && !zoomLayout && !throughListZoom) ||
+        !state.loaded || !state.visible || !state.inScope ||
         !state.detailsViewActive || (!presented && oldRowPx != state.rowPx) ||
         state.rowPx <= 0 || state.rename.editor || state.marqueePossible ||
         state.marqueeActive) {
@@ -23646,7 +23788,8 @@ RowVisual LayoutRowMotionVisual(const ViewState& state, int index,
     // Movement belongs to document space. Scroll translates BOTH endpoints
     // by the full viewport delta, independently of the collapse's progress.
     float fromTop = motion.oldTop - RowTransitionScrollDelta(state);
-    LimitRowTravel(state, motion.continued ? motion.shownTop : motion.oldTop, fromTop, targetTop);
+    LimitRowTravel(state, motion.continued ? motion.shownTop : motion.oldTop, motion.entering ? row : motion.oldHeight,
+        RowTravel(state, motion.oldTop, DocumentRowTop(state, index)), fromTop, targetTop);
     const float top = fromTop + (targetTop - fromTop) * progress;
     const float oldHeight = motion.entering ? 0.f : motion.oldHeight;
     const float opacity = state.groupingLayoutTransition ?
@@ -27012,9 +27155,16 @@ void StrokeLine(ViewState& state,D2D1_POINT_2F a,D2D1_POINT_2F b,ID2D1SolidColor
                 ID2D1StrokeStyle* style=nullptr) {
     if(!brush || !VisibleOpacity(brush->GetColor().a*brush->GetOpacity())) return;
     width=std::max(1.f,roundf(width));
+    // An odd width centers on a half pixel across the line only: its flat ends stay on
+    // whole pixels, so pieces drawn end to end (a branch line row by row) meet without a seam.
     const float phase=(static_cast<int>(width)&1) ? .5f : 0.f;
-    static_cast<ID2D1RenderTarget*>(state.target.Get())->DrawLine(SnapDrawPoint(state.target.Get(),a,phase),
-        SnapDrawPoint(state.target.Get(),b,phase),brush,width,style);
+    auto* target=static_cast<ID2D1RenderTarget*>(state.target.Get());
+    const bool vertical=a.x==b.x, horizontal=a.y==b.y;
+    const auto snap=[&](D2D1_POINT_2F p) {
+        const auto across=SnapDrawPoint(target,p,phase), along=SnapDrawPoint(target,p);
+        return vertical ? D2D1::Point2F(across.x,along.y) : horizontal ? D2D1::Point2F(along.x,across.y) : across;
+    };
+    target->DrawLine(snap(a),snap(b),brush,width,style);
 }
 // A Miller column's divider: a vertical rule inside the column against its
 // trailing edge `edgeX` (the left edge in RTL), from `top` to `bottom`. Built
@@ -27623,7 +27773,11 @@ void ResolveContentAsideLabels() {
 struct TypeMark {
     D2D1_COLOR_F fill{}, border{};
     float borderPx = 0.f, radiusPx = 0.f, grow = 0.f;
+    Theme::BorderStyle borderStyle = Theme::BorderStyle::Solid; // Dashed and dotted use the shared theme patterns.
     unsigned ink = 0;
+    // The item's own fade. Not the row ink's alpha: a selected row's ink is
+    // translucent to blend into the selection, the marker and its ink are opaque.
+    float opacity = -1.f; // Negative: the text's opacity.
 };
 TypeMark ResolveTypeMark(ViewState& state, unsigned rowInk, bool pop);
 void Text(ViewState& state, const std::wstring& text, float l, float t,
@@ -27636,9 +27790,16 @@ void Text(ViewState& state, const std::wstring& text, float l, float t,
     // Every marked range uses the one marker (DrawTypeSelect or its default).
     std::optional<TypeMark> defaultMark;
     if (highlight && !mark) mark = &defaultMark.emplace(ResolveTypeMark(state, hex, false));
+    // A caller's marker repaints the matched letters in its ink, so this pass
+    // leaves its boxes empty: antialiased row ink under them would bleed
+    // through the ink and tint the configured text color.
+    const bool recolored = highlight && !defaultMark;
+    const size_t firstMarkBox = state.typeMarkRects.size();
     if (header && !sortedHeader) {
         const auto* theme=PaintedHighlightTheme(state);
-        if(!theme || !theme->columnHeaders[size_t(PaintedHighlightMode(state))].header.autoTextColor) opacity*=kMutedHeaderOpacity;
+        // Only the Windows color is muted: a theme's text color, set or automatic, shows as given.
+        const auto* caption=theme ? &theme->columnHeaders[size_t(PaintedHighlightMode(state))].header : nullptr;
+        if(!caption || !(caption->autoTextColor || caption->textColor)) opacity*=kMutedHeaderOpacity;
     }
     if (text.empty() || r <= l || b <= t || !VisibleOpacity(opacity)) return;
     RefreshTextRendering(state);
@@ -27719,16 +27880,27 @@ void Text(ViewState& state, const std::wstring& text, float l, float t,
                         box = SnapDrawRect(state.target.Get(), box); // A crisp outline on whole pixels.
                         const float radius = std::min(mark->radiusPx, std::min(box.right-box.left, box.bottom-box.top)*.5f);
                         const auto rc = D2D1::RoundedRect(box, radius, radius);
-                        auto fill = mark->fill; fill.a *= opacity;
-                        if (fill.a > 0.f) { state.brush->SetColor(fill); state.target->FillRoundedRectangle(rc, state.brush.Get()); }
-                        auto edge = mark->border; edge.a *= opacity;
-                        if (mark->borderPx > 0.f && edge.a > 0.f) {
-                            // Inside the box, as theme borders are.
-                            const float half = mark->borderPx*.5f;
-                            const auto inner = D2D1::RoundedRect(D2D1::RectF(box.left+half, box.top+half, box.right-half, box.bottom-half),
-                                std::max(0.f, radius-half), std::max(0.f, radius-half));
+                        const float markOpacity = mark->opacity >= 0.f ? mark->opacity : opacity;
+                        auto fill = mark->fill; fill.a *= markOpacity;
+                        auto edge = mark->border; edge.a *= markOpacity;
+                        const bool outlined = mark->borderPx > 0.f && edge.a > 0.f;
+                        // The outline is inside the box, as theme borders are; its centerline.
+                        const float half = mark->borderPx*.5f;
+                        const auto inner = D2D1::RoundedRect(D2D1::RectF(box.left+half, box.top+half, box.right-half, box.bottom-half),
+                            std::max(0.f, radius-half), std::max(0.f, radius-half));
+                        // An outlined fill ends under the outline's centerline: sharing the box's
+                        // antialiased edge would let the fill fringe past the outline at the corners.
+                        if (fill.a > 0.f) {
+                            state.brush->SetColor(fill);
+                            state.target->FillRoundedRectangle(outlined ? inner : rc, state.brush.Get());
+                        }
+                        if (outlined) {
                             state.brush->SetColor(edge);
-                            state.target->DrawRoundedRectangle(inner, state.brush.Get(), mark->borderPx);
+                            auto* pattern = ThemeBorderStroke(state.target.Get(), state.themeBorderStrokes, mark->borderStyle);
+                            // A rounded outline's joins are round (half the stroke wide), so square
+                            // corners use a rectangle's mitered joins.
+                            if (inner.radiusX > 0.f) state.target->DrawRoundedRectangle(inner, state.brush.Get(), mark->borderPx, pattern);
+                            else state.target->DrawRectangle(inner.rect, state.brush.Get(), mark->borderPx, pattern);
                         }
                         state.typeMarkRects.push_back(box);
                     }
@@ -27737,35 +27909,76 @@ void Text(ViewState& state, const std::wstring& text, float l, float t,
             state.target->PopAxisAlignedClip();
             state.brush->SetColor(Packed(hex, opacity));
         }
-        if (!DrawTextRaster(state,text,layout,l,t,r-l,b-t,hex,opacity,header,sortedHeader,wrapped,deferCold,filename,groupFontSize)) {
-            // Same canonical box and whole-pixel origin as the cached mask.
-            float boxLeft=l, boxWidth=r-l;
-            const bool intrinsic=IntrinsicTextBox(state,text,layout,boxLeft,boxWidth,b-t,header,sortedHeader,wrapped,filename,groupFontSize);
-            const auto origin=SnapDrawPoint(state.target.Get(),D2D1::Point2F(boxLeft,t));
-            if (intrinsic) layout->SetMaxWidth(boxWidth);
-            // A translucent brush changes Direct2D's grayscale text alpha
-            // correction; masks scale opaque coverage instead. Draw translucent
-            // text opaque in a bounded layer so both paths match (muted headers,
-            // secondary text, dimmed items, fades).
-            const bool translucent=opacity<1.f;
-            if (translucent) {
-                state.brush->SetColor(Packed(hex,1.f));
-                state.target->PushLayer(D2D1::LayerParameters1(D2D1::RectF(origin.x,t,origin.x+boxWidth,b),nullptr,
-                    D2D1_ANTIALIAS_MODE_ALIASED,D2D1::IdentityMatrix(),opacity),nullptr);
+        const auto drawText = [&] {
+            if (!DrawTextRaster(state,text,layout,l,t,r-l,b-t,hex,opacity,header,sortedHeader,wrapped,deferCold,filename,groupFontSize)) {
+                // Same canonical box and whole-pixel origin as the cached mask.
+                float boxLeft=l, boxWidth=r-l;
+                const bool intrinsic=IntrinsicTextBox(state,text,layout,boxLeft,boxWidth,b-t,header,sortedHeader,wrapped,filename,groupFontSize);
+                const auto origin=SnapDrawPoint(state.target.Get(),D2D1::Point2F(boxLeft,t));
+                if (intrinsic) layout->SetMaxWidth(boxWidth);
+                // A translucent brush changes Direct2D's grayscale text alpha
+                // correction; masks scale opaque coverage instead. Draw translucent
+                // text opaque in a bounded layer so both paths match (muted headers,
+                // secondary text, dimmed items, fades).
+                const bool translucent=opacity<1.f;
+                if (translucent) {
+                    state.brush->SetColor(Packed(hex,1.f));
+                    state.target->PushLayer(D2D1::LayerParameters1(D2D1::RectF(origin.x,t,origin.x+boxWidth,b),nullptr,
+                        D2D1_ANTIALIAS_MODE_ALIASED,D2D1::IdentityMatrix(),opacity),nullptr);
+                }
+                state.target->DrawTextLayout(origin, layout, state.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                if (translucent) {
+                    state.target->PopLayer();
+                    state.brush->SetColor(Packed(hex,opacity));
+                }
+                if (intrinsic) layout->SetMaxWidth(r-l);
+                if (state.uiTraceDrawItem && filename)
+                    PipelineEvent(*state.background,{.operation=L"ui.text.direct[opacity,width,height,color]",
+                        .a=state.uiTraceItem,.b=state.token,.v={opacity,r-l,b-t,double(hex)}},true);
+                if (state.uiTraceDrawItem && filename)
+                    PipelineEvent(*state.background,{.operation=L"ui.text.origin[x,y,w,h]",
+                        .a=state.uiTraceItem,.b=state.token,.v={l,t,r-l,b-t}},true);
+                cache.layouts.at(text).displayed = true;
             }
-            state.target->DrawTextLayout(origin, layout, state.brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            if (translucent) {
-                state.target->PopLayer();
-                state.brush->SetColor(Packed(hex,opacity));
+        };
+        // The marker boxes stay free of the row's ink: the matched letters are
+        // repainted in the marker's ink, and antialiased row ink under them
+        // would bleed through. The label is drawn once per rectangle of its
+        // area outside the boxes, under aliased axis-aligned clips, which leave
+        // its glyphs' rendering as it is everywhere else (a layer would not).
+        std::vector<D2D1_RECT_F> outside;
+        if (recolored && state.typeMarkRects.size() > firstMarkBox) {
+            const float reach = b-t; // Underline and descenders included.
+            const D2D1_RECT_F area = D2D1::RectF(l-reach, t-reach, r+reach, b+reach);
+            std::vector<float> edges{area.top, area.bottom};
+            for (size_t i = firstMarkBox; i < state.typeMarkRects.size(); ++i) {
+                edges.push_back(std::clamp(state.typeMarkRects[i].top, area.top, area.bottom));
+                edges.push_back(std::clamp(state.typeMarkRects[i].bottom, area.top, area.bottom));
             }
-            if (intrinsic) layout->SetMaxWidth(r-l);
-            if (state.uiTraceDrawItem && filename)
-                PipelineEvent(*state.background,{.operation=L"ui.text.direct[opacity,width,height,color]",
-                    .a=state.uiTraceItem,.b=state.token,.v={opacity,r-l,b-t,double(hex)}},true);
-            if (state.uiTraceDrawItem && filename)
-                PipelineEvent(*state.background,{.operation=L"ui.text.origin[x,y,w,h]",
-                    .a=state.uiTraceItem,.b=state.token,.v={l,t,r-l,b-t}},true);
-            cache.layouts.at(text).displayed = true;
+            std::sort(edges.begin(), edges.end());
+            edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+            for (size_t band = 0; band + 1 < edges.size(); ++band) {
+                const float top = edges[band], bottom = edges[band+1];
+                // The boxes crossing this band, left to right.
+                std::vector<std::pair<float,float>> spans;
+                for (size_t i = firstMarkBox; i < state.typeMarkRects.size(); ++i) {
+                    const auto& box = state.typeMarkRects[i];
+                    if (box.top < bottom && box.bottom > top) spans.push_back({box.left, box.right});
+                }
+                std::sort(spans.begin(), spans.end());
+                float x = area.left;
+                for (const auto& [from, to] : spans) {
+                    if (from > x) outside.push_back(D2D1::RectF(x, top, from, bottom));
+                    x = std::max(x, to);
+                }
+                if (area.right > x) outside.push_back(D2D1::RectF(x, top, area.right, bottom));
+            }
+        }
+        if (outside.empty()) drawText();
+        else for (const auto& part : outside) {
+            state.target->PushAxisAlignedClip(part, D2D1_ANTIALIAS_MODE_ALIASED);
+            drawText();
+            state.target->PopAxisAlignedClip();
         }
     } else
         state.target->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), fmt,
@@ -29918,8 +30131,8 @@ bool DrawMarquee(ViewState& state, D2D1_RECT_F physical, float opacity) {
 }
 // Typing to select (and a search-results folder's matches) mark the text to catch the eye: by default an
 // opaque accent box, its letters in black or white (whichever reads on the
-// accent), outlined in the row's own text color so it stands apart from an
-// accent selection. DrawTypeSelect themes the fill, outline, corners and
+// accent), outlined in that same automatic letter color so it stands apart from
+// the row and from an accent selection alike. DrawTypeSelect themes the fill, outline, corners and
 // letter color. High contrast uses the system highlight colors.
 TypeMark ResolveTypeMark(ViewState& state, unsigned rowInk, bool pop) {
     TypeMark mark;
@@ -29934,7 +30147,8 @@ TypeMark ResolveTypeMark(ViewState& state, unsigned rowInk, bool pop) {
     }
     const COLORREF accent = COLORREF(DrawingAccent()&0xffffff);
     mark.fill = Packed(ThemeRgb(accent));
-    mark.border = Packed(rowInk, .9f);
+    bool borderThemed = false;
+    std::optional<unsigned> themedInk;
     mark.borderPx = std::max(1.f, roundf(scale));
     mark.radiusPx = 3.f*scale;
     const auto snapshot = state.themeSnapshot;
@@ -29945,32 +30159,37 @@ TypeMark ResolveTypeMark(ViewState& state, unsigned rowInk, bool pop) {
         else if (style.background.kind == Theme::Paint::Kind::Linear && !style.background.stops.empty())
             mark.fill = HighlightColor(style.background.stops.front().color);
         if (style.borderWidth >= 0.f) {
+            mark.borderStyle = style.borderStyle;
             mark.borderPx = style.borderStyle == Theme::BorderStyle::None ? 0.f :
                 (style.borderWidth > 0.f ? std::max(1.f, roundf(style.borderWidth*scale)) : 0.f);
-            if (style.borderColorDefined) mark.border = HighlightColor(style.borderColor);
-        } else if (style.borderColorDefined) mark.border = HighlightColor(style.borderColor);
+            if (style.borderColorDefined) { mark.border = HighlightColor(style.borderColor); borderThemed = true; }
+        } else if (style.borderColorDefined) { mark.border = HighlightColor(style.borderColor); borderThemed = true; }
         mark.radiusPx = style.borderRadiusPercent ? 1e6f : style.borderRadius*scale; // Percent: capped to a pill.
         if (style.textColor) {
             const auto ink = HighlightColor(*style.textColor);
-            mark.ink = (unsigned(ink.r*255.f+.5f)<<16) | (unsigned(ink.g*255.f+.5f)<<8) | unsigned(ink.b*255.f+.5f);
-            return mark;
+            themedInk = (unsigned(ink.r*255.f+.5f)<<16) | (unsigned(ink.g*255.f+.5f)<<8) | unsigned(ink.b*255.f+.5f);
         }
     }
     // Readable on the fill (an opaque fill; a translucent one reads over the row).
     const COLORREF fill = RGB(BYTE(mark.fill.r*255.f+.5f), BYTE(mark.fill.g*255.f+.5f), BYTE(mark.fill.b*255.f+.5f));
-    mark.ink = mark.fill.a >= .5f ? ThemeRgb(ReadableForeground(fill, {})) : rowInk;
+    const unsigned automatic = mark.fill.a >= .5f ? ThemeRgb(ReadableForeground(fill, {})) : rowInk;
+    // The outline follows the automatic letter color, not a configured text-color.
+    if (!borderThemed) mark.border = Packed(automatic, .9f);
+    mark.ink = themedInk.value_or(automatic);
     return mark;
 }
 // A label with its typed prefix marked: `draw` paints the label in `rgb`,
 // marking its highlight ranges when given the marker; the matched letters are
 // then painted again in the marker's ink, clipped to the marker boxes.
-template<class Draw> void DrawTypeMarked(ViewState& state, unsigned rowInk, bool pop, Draw&& draw) {
-    const TypeMark marker = ResolveTypeMark(state, rowInk, pop);
+// `markOpacity` is the item's own fade; the marker and its ink ignore the row ink's alpha.
+template<class Draw> void DrawTypeMarked(ViewState& state, unsigned rowInk, bool pop, float markOpacity, Draw&& draw) {
+    TypeMark marker = ResolveTypeMark(state, rowInk, pop);
+    marker.opacity = markOpacity;
     state.typeMarkRects.clear();
-    draw(rowInk, &marker);
+    draw(rowInk, &marker, -1.f);
     for (const auto& box : state.typeMarkRects) {
         state.target->PushAxisAlignedClip(box, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        draw(marker.ink, nullptr);
+        draw(marker.ink, nullptr, markOpacity);
         state.target->PopAxisAlignedClip();
     }
 }
@@ -30774,7 +30993,8 @@ void PaintGroupBadge(ViewState& state, const GroupBadgeLayout& badge, float opac
         return rect;
     };
     const auto palette = DrawingAccent();
-    const auto pill = mirror(badge.pill);
+    // Whole device pixels, as the item checkbox it matches: square or bordered edges stay crisp.
+    const auto pill = SnapDrawRect(state.target.Get(),mirror(badge.pill));
     float radius = (pill.bottom-pill.top)*.5f;
     const auto snapshot=PaintedHighlightTheme(state);
     const bool themed=snapshot && snapshot->elements.contains(L"PaintGroupBadge");
@@ -30950,8 +31170,10 @@ void DrawInlineTreeBranches(ViewState& state, int index, const Entry& e, const I
     for (int ancestor = 0; ancestor < depth && ancestor < 64; ++ancestor) {
         const bool hot = hotSubtree && ancestor == state.inlineGuideHotDepth;
         const bool selected = selectedSubtree && ancestor == state.inlineGuideSelectedDepth;
-        const float y0 = top + (previous > ancestor ? 0.f : gap);
-        const float y1 = top + height - (next > ancestor ? 0.f : gap);
+        // Whole device pixels: each row draws its own piece, and two antialiased
+        // ends meeting at a fractional row edge would leave a faint seam.
+        const float y0 = std::round(top + (previous > ancestor ? 0.f : gap));
+        const float y1 = std::round(top + height - (next > ancestor ? 0.f : gap));
         if (y1 <= y0) continue;
         const float lx = x(InlineTreeChevronCenter(state, base + (ancestor + 1) * level));
         // Built-in look: hover brightens; :selected only exists in themes.
@@ -31053,9 +31275,12 @@ void PaintGroupHeading(ViewState& state, const std::wstring& title,
     PaintGroupBadge(state,badge,opacity);
     text.left += badge.shift;
     const auto ink=TextForeground(state,style,feedback.At(highlights,text.left,centerY),headerColor);
+    // Only the Windows color is softened: a theme's color shows as given, and automatic
+    // ink is already softened as far as its contrast target allows.
+    const float content=style && (style->textColor || style->autoTextColor) ? opacity : .9f*opacity;
 
     Text(state, title, text.left, text.top, text.right, text.bottom,
-        ink.rgb, false, ink.Opacity(opacity,.9f*opacity), false, false, nullptr, false,
+        ink.rgb, false, ink.Opacity(opacity,content), false, false, nullptr, false,
         false, false, -1.f, .5f, ThemedHeadingFontSize(GroupHeadingTheme(state),dpi,state.gridView,state.rowPx,state.fontPx));
 }
 
@@ -31298,6 +31523,7 @@ void DrawSelectionCheckbox(ViewState& state, D2D1_RECT_F rect, bool checked, flo
     const size_t mode=static_cast<size_t>(PaintedHighlightMode(state));
     const bool themed=snapshot && snapshot->checkboxEnabled[mode];
     D2D1_COLOR_F mark{};
+    float themedBorder = 0.f;
     if(themed) {
         auto& cache=state.checkboxResources;
         PrepareContrastSurfaces(state,cache,snapshot->checkboxes[mode]);
@@ -31309,6 +31535,7 @@ void DrawSelectionCheckbox(ViewState& state, D2D1_RECT_F rect, bool checked, flo
         DrawThemeSurface(state,rect,rect,radius,opacity*fillAlpha,style,cache.gradients[index],cache.ramps[index],
             fillAlpha,ThemeRgb(checked ? cache.accent:cache.foreground),opacity,64);
         mark=cache.marks[index]; mark.a*=opacity;
+        themedBorder=ThemeBorderWidth(SnapDrawRect(state.target.Get(),rect),opacity,ViewDpi(state),style);
     } else ReleaseContrastSurfaces(state.checkboxResources);
     if (state.rtlLayout) {
         const float left = state.paintWidth-rect.right;
@@ -31338,9 +31565,13 @@ void DrawSelectionCheckbox(ViewState& state, D2D1_RECT_F rect, bool checked, flo
         opacity*float((palette>>48)&255)/255.f));
     if(themed) state.brush->SetColor(mark);
     if (EnsureSelectionCheckGlyph(state)) {
+        // A themed border wider than the built-in one is drawn inside the box:
+        // the check keeps its built-in margin from the border's inner edge.
+        const float inset = std::max(0.f,themedBorder-border);
+        const float glyphUnit = std::max(0.f,rect.right-rect.left-2.f*inset)/20.f;
         D2D1_MATRIX_3X2_F previous{}; state.target->GetTransform(&previous);
-        state.target->SetTransform(D2D1::Matrix3x2F::Scale(unit,unit)*
-            D2D1::Matrix3x2F::Translation(rect.left,rect.top)*previous);
+        state.target->SetTransform(D2D1::Matrix3x2F::Scale(glyphUnit,glyphUnit)*
+            D2D1::Matrix3x2F::Translation(rect.left+inset,rect.top+inset)*previous);
         state.target->FillGeometry(state.selectionCheckGlyph.Get(),state.brush.Get());
         state.target->SetTransform(previous);
     }
@@ -32848,7 +33079,11 @@ void DrawSwipeIndicator(ViewState& state,const SwipeIndicator& motion,LARGE_INTE
     // curvature without allocating a path geometry on every animation frame.
     for(unsigned side=0;side<2;++side) {
         const float radius=(bool(side)==left ? farRadius:edge);
-        state.target->PushAxisAlignedClip(D2D1::RectF(side ? (l+r)*.5f:l,cy-h*.5f,side ? r:(l+r)*.5f,cy+h*.5f),D2D1_ANTIALIAS_MODE_ALIASED);
+        // Only the shared midline is clipped (the two halves then meet without a seam); the outer
+        // edges stay outside the clip so their antialiasing is kept wherever the spring rests.
+        const float mid=(l+r)*.5f,outerLeft=std::floor(l)-1.f,outerRight=std::ceil(r)+1.f;
+        state.target->PushAxisAlignedClip(D2D1::RectF(side ? mid:outerLeft,std::floor(cy-h*.5f)-1.f,side ? outerRight:mid,
+            std::ceil(cy+h*.5f)+1.f),D2D1_ANTIALIAS_MODE_ALIASED);
         if(themed) {
             auto& cache=state.swipeResources;
             const auto bounds=D2D1::RectF(l,cy-h*.5f,r,cy+h*.5f);
@@ -33181,6 +33416,9 @@ void Paint(ViewState& state) {
     const float xName = static_cast<float>(NameTextOrigin(state));
     const bool details = ColumnsPresented(state);
     const bool zebra = g_zebra.load();
+    // Stripes draw at half the "Stripe opacity" option (both bands below use
+    // zebraAlpha*.5f). The reason is unknown; it stays so that existing users
+    // do not suddenly see stronger stripes.
     const float zebraAlpha = static_cast<float>(g_zebraOpacity.load()) / 100.f;
     const ScrollbarGeometry bar = Scrollbar(state);
     const float listEnd = ListEndX(state);
@@ -33265,8 +33503,11 @@ void Paint(ViewState& state) {
                 if (sorted && to - from >= arrowRoom)
                     DrawHeaderSortChevron(state, to,
                         state.sort.direction == SORT_DESCENDING, captionColor, fade*captionOpacity);
+                // A divider centered on a column that ends at the caption clip would be cut in half:
+                // it moves inside instead, keeping its themed width.
+                const float dividerRight = to <= listEnd ? std::min(to+dividerWidth*.5f,listEnd) : to+dividerWidth*.5f;
                 if (dividerWidth>0.f && (compositionFrame.Widths() || to <= listEnd))
-                    Fill(state, to-dividerWidth*.5f, headerOffset, to+dividerWidth*.5f, headerBottom,
+                    Fill(state, dividerRight-dividerWidth, headerOffset, dividerRight, headerBottom,
                         dividerColor,dividerAlpha*fade);
             }
             if (compositionFrame.Widths()) compositionFrame.Background();
@@ -33977,18 +34218,20 @@ void Paint(ViewState& state) {
             const bool underlined = state.clickPolicy.singleClick && (state.clickPolicy.underlineCold ||
                 (state.clickPolicy.underlineHot && i>=0 && (state.hovered==i || TouchHotRow(state)==i)));
             const float nameOpacity = ink.Opacity(v.opacity,item.opacity);
-            const auto name = [&](unsigned rgb, const std::vector<DWRITE_TEXT_RANGE>* ranges, const TypeMark* marker) {
+            const auto name = [&](unsigned rgb, const std::vector<DWRITE_TEXT_RANGE>* ranges, const TypeMark* marker,
+                                  float opacity) {
                 Text(state, EntryLabel(e), geometry.text.left, geometry.text.top,
-                    nameTextRight, geometry.text.bottom, rgb, false, nameOpacity,
+                    nameTextRight, geometry.text.bottom, rgb, false, opacity >= 0.f ? opacity : nameOpacity,
                     false, geometry.wrapped, ranges,false,true, underlined,
                     v.morph < 1.f ? geometry.textCenter : -1.f, geometry.textVertical, std::nullopt, marker);
             };
             // Typed prefixes and search-result matches share one marker; only
             // typing pops it.
-            if (!highlightRanges.empty()) DrawTypeMarked(state, ink.rgb, typedMatch != 0, [&](unsigned rgb, const TypeMark* marker) {
-                name(rgb, marker ? &highlightRanges : nullptr, marker);
+            if (!highlightRanges.empty()) DrawTypeMarked(state, ink.rgb, typedMatch != 0, v.opacity*item.opacity,
+                [&](unsigned rgb, const TypeMark* marker, float opacity) {
+                name(rgb, marker ? &highlightRanges : nullptr, marker, opacity);
             });
-            else name(ink.rgb, nullptr, nullptr);
+            else name(ink.rgb, nullptr, nullptr, -1.f);
         }
         // A folder's chevron (or busy indicator) in its row's own text color:
         // the name's ink, with selection, hover and theme applied.
@@ -35355,6 +35598,16 @@ void RevealNativeSelection(ViewState& state, int index, bool animate = true) {
     }
 }
 
+// Explorer's view still names a selected item this list no longer has: the
+// Shell has not reported its rename or removal yet (nativeSelectionLeftPaths).
+bool NamesLeftItem(const ViewState& state, const std::vector<std::wstring>& paths) {
+    return std::any_of(paths.begin(), paths.end(), [&](const auto& path) {
+        return GpuRowForNativePath(state, path) < 0 &&
+            std::find(state.nativeSelectionLeftPaths.begin(), state.nativeSelectionLeftPaths.end(), path) !=
+                state.nativeSelectionLeftPaths.end();
+    });
+}
+
 void ApplyImportedNativeSelection(ViewState& state,
                                   bool revealUnchanged) {
     PipelineScope scopeTiming(state.background, L"selection.import", state.total);
@@ -35420,6 +35673,18 @@ void ApplyImportedNativeSelection(ViewState& state,
                 missing = true;
                 break;
             }
+        }
+        // Explorer's view is behind this listing: it still names an item that
+        // left. Neither side is wrong, and the Shell's report of the change
+        // brings the next read (kMsgShellItemCreated); a reset here would
+        // clear the selection Explorer is about to rename.
+        if (missing && NamesLeftItem(state, state.nativeSelectionPaths)) {
+            if (DiagnosticsEnabled())
+                ModLog(L"[GPU selection] Explorer's view still selects an item that left; waiting for the Shell's report");
+            state.nativeSelectionImportPending = state.nativeSelectionAwaitingRefresh = false;
+            state.nativeSelectionPaths.clear();
+            state.nativeFocusedPath.clear();
+            return;
         }
         if (missing) {
             if (!state.nativeSelectionAwaitingRefresh) {
@@ -42245,6 +42510,36 @@ float ZoomScrollTarget(ViewState& state) {
         RevealScrollTarget(state, selected, anchored) : anchored;
 }
 
+// A list zoom (Ctrl+wheel, compact rows) changes only the row metrics, frame
+// by frame, and keeps the view on a fractional document row at its center.
+// A grid zoom moves its cells itself (zoomLayoutTransition); Miller columns
+// keep their own anchors.
+bool ListZoomAnimating(const ViewState& state) {
+    return state.zoomAnimating && !state.gridView && !state.zoomLayoutTransition && !MillerLayout(state);
+}
+// A listing that lands during a list zoom adds or removes rows above the
+// center row: the zoom then follows the item it was centered on, not its old
+// row number, so the rows on screen do not shift by the change.
+ZoomAnchorItem CaptureZoomAnchorItem(const ViewState& state) {
+    ZoomAnchorItem item;
+    if (!ListZoomAnimating(state) || state.total <= 0) return item;
+    const float row = std::clamp(state.zoomAnchorRow, 0.f, float(state.total) - .001f);
+    const int index = int(row);
+    if (index < 0 || size_t(index) >= state.entries.size()) return item;
+    item.path = state.entries[size_t(index)].path;
+    item.within = row - float(index);
+    item.index = index;
+    return item;
+}
+void FollowZoomAnchorItem(ViewState& state, const ZoomAnchorItem& item) {
+    if (item.index < 0 || !ListZoomAnimating(state)) return;
+    const int now = GpuRowForNativePath(state, item.path);
+    if (now < 0 || now == item.index) return; // Gone: the zoom keeps its place.
+    state.zoomAnchorRow = float(now) + item.within;
+    state.scrollNow = state.scrollTarget = ZoomScrollTarget(state);
+    ClampScroll(state);
+}
+
 // Miller columns zoom as one, and every column keeps its own anchor through
 // it (the anchor fields are the column's, LIST_PANE_FIELDS): the item under
 // a pinch in its column, else the viewport center, with a selection kept in
@@ -42338,12 +42633,17 @@ bool AdvanceRowHeight(ViewState& state, bool finish) {
         AnchorMillerColumnsAfterZoom(state, nullptr);
     } else {
         const float anchored = ZoomScrollTarget(state);
+        const float drawnScroll = state.scrollNow;
         // A grid morph already interpolates screen positions. Its destination
         // uses the current packing and anchor; interpolating a document offset
         // across two packings pulls those poses away from the visible viewport.
         state.scrollNow = state.scrollTarget = state.gridView && !state.zoomLayoutTransition ?
             state.zoomFromScroll + (anchored-state.zoomFromScroll)*progress : anchored;
         ClampScroll(state);
+        // A listing's motion through a list zoom starts where its rows were
+        // drawn: the zoom's own scroll is no scroll of theirs (as in a pinch).
+        if (!state.gridView && state.rowTransitionActive && state.reflowLayoutTransition)
+            state.rowTransitionOldScroll += state.scrollNow - drawnScroll;
     }
     if (state.fontPx != beforeFont) {
         state.measuredNameIndex = -1;
@@ -42715,6 +43015,14 @@ void BeginAnimatedZoom(ViewState& state, int height96, const FolderViewMode* req
     auto captures = CapturePresentedGridCells(state,requested && requested->mode!=state.layoutNativeMode);
     auto headers = CaptureVisibleGroupHeaders(state);
     const float oldRow = state.rowPx, oldScroll = state.scrollNow;
+    // Rows still moving in a list (an item came or went, a sort) go on from
+    // where they are drawn, through the zoom: ending their motion here would
+    // make them jump to their places.
+    std::vector<CapturedRow> moving;
+    if (captures.empty() && state.rowTransitionActive && !state.gridView && !MillerLayout(state)) {
+        const float progress = CurrentRowProgress(state);
+        if (progress < 1.f) moving = CapturePresentedMotion(state, progress);
+    }
     StopHoverAnimation(state);
     StopRowTransition(state);
     StopKeyboardSelectionAnimation(state);
@@ -42762,6 +43070,8 @@ void BeginAnimatedZoom(ViewState& state, int height96, const FolderViewMode* req
         state.scrollNow=state.scrollTarget=ZoomScrollTarget(state);
         ClampScroll(state);
     }
+    if (!moving.empty() && ListZoomAnimating(state))
+        StartGroupingTransition(state, std::move(moving), std::move(headers), oldRow, false, true);
     if (state.gridView) QueueVisibleDataFrame(state);
     if (state.visible && g_smooth.load(std::memory_order_relaxed))
         RegisterViewAnimation(state);
@@ -43009,6 +43319,10 @@ void ApplyManipulationPan(ViewState& state, float physicalX, float dy) {
             state.swipeFeedbackDrag = {fabsf(state.swipeEdgeX), state.touchpadPanY};
             state.swipeFeedbackThreshold = SwipeCommitDistance(state);
             state.swipeFeedbackDirection = direction;
+            if (!state.touch.active && DiagnosticsEnabled())
+                ModLog(L"[GPU touchpad] bubble dx=%.2f dy=%.2f edge=%.2f drag=%.2f,%.2f threshold=%.2f moving=%d",
+                    dx, dy, state.swipeEdgeX, state.swipeFeedbackDrag.x, state.swipeFeedbackDrag.y,
+                    state.swipeFeedbackThreshold, int(state.swipeIndicator.moving));
             RetargetSwipeFeedback(state);
         } else if (state.swipeFeedbackActive) {
             // Columns can resume immediately while the spring retracts the
@@ -45096,7 +45410,8 @@ void RenderItemTip(ItemTip& tip) {
         const auto& shadow = *tip.style.shadow;
         hasShadow = shadow.enabled;
         shadowColor = HighlightColor(shadow.color);
-        sigma = shadow.blur*scale*.5f; spread = shadow.spread*scale;
+        // Spread and offset land on whole pixels, as borders do; only the blur is soft.
+        sigma = shadow.blur*scale*.5f; spread = roundf(shadow.spread*scale);
         offset = D2D1::Point2F(roundf(shadow.x*scale),roundf(shadow.y*scale));
     }
     hasShadow &= shadowColor.a > 0.f;
@@ -49889,7 +50204,8 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         // inline rows) follow these reports as under any other root.
         const bool observed = s && s->inScope && (!s->thisPcGpu || !s->inlineTree.empty());
         if (observed && pidls && pidls[0] &&
-            (namespaceChange || updatedItem || structural || inlineRefresh))
+            (namespaceChange || updatedItem || structural || inlineRefresh ||
+             ((event & SHCNE_UPDATEDIR) && !s->nativeSelectionLeftPaths.empty())))
             identity.reset(ILCloneFull(pidls[0]));
         if (observed &&
             (event & (SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER)) && pidls && pidls[1])
@@ -49974,6 +50290,15 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             auto& path = pathStorage->value;
             if (ShellPathFromIDList(identity.get(), path, ARRAYSIZE(path), GPFIDL_DEFAULT))
                 created = path;
+        }
+        // The report for a selected item that had left the list: Explorer's
+        // view handles it now too, so its selection can be read again.
+        if (s && !s->nativeSelectionLeftPaths.empty() && !created.empty() &&
+            (event & (SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER | SHCNE_DELETE | SHCNE_RMDIR | SHCNE_UPDATEDIR))) {
+            const bool folder = (event & SHCNE_UPDATEDIR) != 0; // A burst reported as one refresh.
+            if (std::erase_if(s->nativeSelectionLeftPaths, [&](const auto& path) {
+                    return !_wcsicmp((folder ? InlineTreeParent(path) : path).c_str(), created.c_str()); }))
+                QueueNativeSelectionHint(*s);
         }
         if (s && updatedItem && !created.empty())
             QueueShellItemUpdate(*s, created);
@@ -50206,8 +50531,10 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             // The re-list asked for a lagging selection is done: the mod's
             // selection is applied again (not replaced by Explorer's old one).
+            // Not when a selected item left the list meanwhile (Undo of the
+            // rename): that would clear what Explorer is about to rename back.
             if (enumerated && std::exchange(s->nativeSelectionRefreshPending, false) &&
-                s->nativeSelectionLagging && s->folderView && s->inScope && TabOwnsActiveView(*s))
+                s->nativeSelectionLagging && s->nativeSelectionLeftPaths.empty() && s->folderView && s->inScope && TabOwnsActiveView(*s))
                 SyncNativeSelection(*s);
             else if (s->folderView && s->inScope && TabOwnsActiveView(*s))
                 QueueNativeSelectionHint(*s);
@@ -50432,7 +50759,9 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     if (row >= 0) ContextMenu(*live, row,
                         POINT{GET_X_LPARAM(point), GET_Y_LPARAM(point)}, keyboard);
                 }
-            } else if (!s->nativeSelectionImportPending) ReconcileFailedNativeSelection(*s);
+            } else if (!s->nativeSelectionImportPending &&
+                !(prepared->imported && NamesLeftItem(*s, s->nativeSelectionObservedPaths)))
+                ReconcileFailedNativeSelection(*s);
         }
         return 0;
     case kMsgNativeRowsHint:
@@ -50668,6 +50997,9 @@ LRESULT CALLBACK OverlayListProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         break;
     case kMsgManipulationStatus:
+        if (s && DiagnosticsEnabled())
+            ModLog(L"[GPU touchpad] gesture %d (1 begin, 2 release, 0 end) bubble=%d edge=%.2f released=%d",
+                int(wParam), int(s->swipeFeedbackActive), s->swipeEdgeX, int(s->swipeReleased));
         if (s && s->manipulationEnabled && !s->touch.active) ApplyManipulationStatus(*s, wParam);
         return 0;
     case kMsgManipulationPan:
@@ -57546,13 +57878,16 @@ bool HandleNativeFileKey(const MSG& msg, ViewState* owner) {
             }
             return true;
         }
-        if (!paste && !direct && !state.pendingNativeSelection && !state.nativeSelectionUnsafe &&
+        // Explorer's view still selects an item that left this list: its
+        // Delete or Cut would act on what is not shown as selected.
+        const bool behind = !paste && !state.pendingNativeSelection && NamesLeftItem(state, state.nativeSelectionObservedPaths);
+        if (!paste && !direct && !behind && !state.pendingNativeSelection && !state.nativeSelectionUnsafe &&
             !state.nativeSelectionImportPending && !state.nativeSelectionAwaitingRefresh) return false;
         if (msg.lParam & (1LL<<30)) return true;
         NativeFileKeyClaim claim(state,msg,index);
         if (pasteWaits) { queuePaste(); return true; }
-        if (!paste && !state.pendingNativeSelection && (state.nativeSelectionUnsafe ||
-            state.nativeSelectionImportPending || state.nativeSelectionAwaitingRefresh)) return true;
+        if (behind || (!paste && !state.pendingNativeSelection && (state.nativeSelectionUnsafe ||
+            state.nativeSelectionImportPending || state.nativeSelectionAwaitingRefresh))) return true;
         ViewState::DeferredSelectionKey key;
         key.key=msg.wParam;
         if (GetKeyState(VK_CONTROL)&0x8000) key.modifiers|=CMIC_MASK_CONTROL_DOWN;

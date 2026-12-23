@@ -33,6 +33,8 @@
 #include GPU_OVERLAY_SOURCE
 // Only the mod's own repaint requests are recorded; test code calls USER directly.
 #undef InvalidateRect
+// Only the mod reads the held millisecond clock; test code uses the real one.
+#undef GetTickCount64
 #undef RedrawWindow
 #undef ShellExecuteExW
 #undef CreateInteractionContext
@@ -2100,6 +2102,8 @@ static void TestPreviewInput() {
 #include "miller-ink-smoke.h"
 #include "miller-switch-smoke.h"
 #include "miller-new-smoke.h"
+#include "theme-render-harness.h"
+#include "theme-render-smoke.h"
 #include "native-selection-target-smoke.h"
 #include "miller-sequence-smoke.h"
 #include "miller-audit-smoke.h"

@@ -29,10 +29,20 @@ once its cause is fixed.
 | `icon-queue-isolation` | Intermittent. | Seen once. |
 | `graphics-isolation` | Identical text in different columns loses its geometry variants. | Intermittent across versions (1.1.28 draft: failed once, passed on the next full run). |
 | `miller-rename-open-column` | After the test passes, a handle on the fixture root (access `0x00100081`, most likely the Shell's change watch) stays open and cleanup fails. | Parallel load only. Fails on 1.1.33 too (2 of 4 loaded runs), on 1.1.34 2 of 4. Cause not found. |
-| `inline-dirs-live-parity-undo` | Undo puts the old name back on disk, but the row keeps the new name ("Undo restored the name but not the row", `zeta.txt` case). | Fails alone on the published 1.1.39 (`latest.cpp`) 3 of 3 runs and on every 1.1.40 commit, on 2026-12-11; it passed on 1.1.39 earlier that day. Uses the Shell's Undo history, which the whole user session shares. Cause not found. |
 
 ## Resolved
 
+- `miller-copy-as-path` (23 Dec 2026): the copy was right, but another program
+  had the clipboard open when the test read it (`CLIPBRD_E_CANT_OPEN`). The
+  test now reads while it holds the clipboard itself.
+- `theme-render-tree-branches-*` (23 Dec 2026): under load `SHGetFileInfo` gave
+  no icon and the mod kept a softer stand-in; a mod bug (1.2.4). If several
+  `theme-render-*` tests time out together, look in the System log for
+  DistributedCOM 10010 naming `Windows.Graphics.Capture.Server`: Windows'
+  capture service did not start, and every capture waits for it.
+- `inline-dirs-live-parity-undo` (23 Dec 2026): the Shell has one Undo stack for
+  all processes, so beside other rename tests it undid their rename. It is
+  serial now. The lost selection it also showed was a mod bug (1.2.4).
 - `new-item-edit-request` (1.1.26): not machine state. Explorer's own view kept
   a directory handle after the test asked it to refresh the open folder just
   before closing it. See [probes/shell/new-item-directory-handle.md](../probes/shell/new-item-directory-handle.md).
